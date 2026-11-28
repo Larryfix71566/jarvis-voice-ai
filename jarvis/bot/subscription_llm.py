@@ -29,7 +29,7 @@ from pipecat.services.settings import LLMSettings
 
 from jarvis.agents.base import _model_context_messages
 from jarvis.model_execution import (
-    ModelExecutionRequest, ModelToolReference, execute_chat,
+    ModelExecutionInputError, ModelExecutionRequest, ModelToolReference, execute_chat,
 )
 from jarvis.model_routing import ModelRouteError, ResolvedModelRoute, make_route_client
 from jarvis.privacy_policy import DataPolicy, assert_route_allowed, strictest
@@ -47,7 +47,9 @@ _logger = logging.getLogger(__name__)
 # These errors carry fixed, host-written messages (route, policy and runtime
 # contract names), never model input or provider output, so their text is safe
 # to log. Every other exception is logged by class name only.
-_SAFE_MESSAGE_ERRORS = (SubscriptionRuntimeError, ModelRouteError)
+# ModelExecutionInputError messages are fixed host-written strings naming the
+# request check that failed; they never carry request content.
+_SAFE_MESSAGE_ERRORS = (SubscriptionRuntimeError, ModelRouteError, ModelExecutionInputError)
 _MAX_LOGGED_DETAIL = 300
 _MAX_CAUSE_DEPTH = 5
 

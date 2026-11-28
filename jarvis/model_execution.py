@@ -57,6 +57,10 @@ logger = logging.getLogger(__name__)
 # The installed Developer's six MCP servers declare forty distinct tools.
 # This bounds registered schemas, independently of native per-run call limits.
 MAX_REGISTERED_TOOL_REFERENCES = 40
+# The voice menu's console_action description is about 3,600 characters and
+# has been since before voice moved onto execute_chat (2026-11-24); the old
+# 2,000 cap refused every native voice request before it was sent.
+MAX_TOOL_DESCRIPTION_CHARS = 8_000
 
 
 class ModelExecutionInputError(ValueError):
@@ -602,7 +606,7 @@ def _validated_inputs(request: ModelExecutionRequest,
             raise ModelExecutionInputError("tool schema must contain JSON values") from exc
         if len(encoded_schema) > 32_768 or schema.get("type") != "object":
             raise ModelExecutionInputError("tool schema must be a bounded object schema")
-        if not isinstance(tool.description, str) or len(tool.description) > 2_000:
+        if not isinstance(tool.description, str) or len(tool.description) > MAX_TOOL_DESCRIPTION_CHARS:
             raise ModelExecutionInputError("tool description is invalid or exceeds quota")
         if _contains_schema_ref(schema):
             raise ModelExecutionInputError("external tool-schema references are not supported")
