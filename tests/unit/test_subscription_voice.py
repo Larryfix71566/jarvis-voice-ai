@@ -400,3 +400,67 @@ async def test_spoken_password_sent_unchanged_when_guard_off(setup, monkeypatch)
     await service._process_context(ctx)
     assert "bluefish42" in repr(native.requests[0])
     await service._close_turn()
+
+
+def production_menu_context():
+    """The deployed voice menu with every switch on (pipeline.py builds it so)."""
+    from jarvis.agents.delegate import build_delegate_tool
+    from jarvis.bot.tool_schemas import supervisor_tool_schemas
+    agents = {name: SimpleNamespace(name=name, display_name=name.title(), description="Synthetic agent.")
+              for name in ("developer", "researcher", "scheduler", "librarian")}
+    delegate, _ = build_delegate_tool(agents, on_event=None)
+    schemas = supervisor_tool_schemas(
+        delegate, ui_control=True, screen=True, clipboard=True, command_console=True,
+        shared_content=True, status=True, progress=True, follow_up=True, weather=True, brief=True)
+    tools = [FunctionSchema(name=s["function"]["name"], description=s["function"]["description"],
+                            properties=s["function"]["parameters"]["properties"],
+                            required=s["function"]["parameters"]["required"]) for s in schemas]
+    return LLMContext(messages=[{"role": "system", "content": "Synthetic test only."},
+                                {"role": "user", "content": "What is the weather here?"}],
+                      tools=ToolsSchema(standard_tools=tools)), [tool.name for tool in tools]
+
+
+class MenuNative(Native):
+    async def execute_request(self, request, resolved, args):
+        reply = await super().execute_request(request, resolved, args)
+        for call in reply.choices[0].message.tool_calls:
+            call.function.name = "local_weather"
+        return reply
+
+
+@pytest.mark.asyncio
+async def test_production_voice_menu_reaches_the_native_client_on_every_turn(setup):
+    # 2026-11-28: every voice turn on the Mac failed before sending because
+    # console_action's description (~3,600 characters) exceeded the old
+    # 2,000-character tool-description cap in execute_chat.
+    native = MenuNative(tool=True)
+    service = setup(native)
+    ctx, names = production_menu_context()
+    assert "console_action" in names
+    for name in names:
+        service.register_function(name, AsyncMock())
+    service.policy_for_context = lambda _: DataPolicy("confidential", "retained-memory-snapshot")
+    await service._process_context(ctx)
+    assert len(native.requests) == 1
+    assert service.run_function_calls.await_args.args[0][0].function_name == "local_weather"
+    assistant = copy.deepcopy(service._pending_assistant)
+    for call in assistant["tool_calls"]:
+        call.pop("mortimer_parent_id")
+        call.pop("mortimer_task_id")
+    ctx.add_message(assistant)
+    ctx.add_message({"role": "tool", "tool_call_id": "fixture-call", "content": "Sunny, 70F."})
+    await service._process_context(ctx)
+    assert len(native.requests) == 2
+    ctx.add_message({"role": "assistant", "content": "Synthetic clock says noon."})
+    ctx.add_message({"role": "user", "content": "And tomorrow?"})
+    await service._process_context(ctx)
+    assert len(native.requests) == 3
+    service.push_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_request_check_failures_name_the_check_in_the_log(setup, caplog):
+    from jarvis.model_execution import ModelExecutionInputError
+    caplog.set_level("WARNING", logger="jarvis.bot.subscription_llm")
+    voice._log_voice_failure(ModelExecutionInputError("tool description is invalid or exceeds quota"))
+    assert "detail=tool description is invalid or exceeds quota" in caplog.text
