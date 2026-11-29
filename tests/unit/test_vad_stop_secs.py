@@ -8,6 +8,10 @@ pytest.importorskip("pydantic_settings")
 def _settings(monkeypatch, value=None, **kw):
     from jarvis.config import Settings
 
+    # Settings requires the speech keys; dummy values keep this test about
+    # the stop window only (same approach as tests/unit/test_config.py).
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "test-deepgram")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-elevenlabs")
     monkeypatch.delenv("JARVIS_VAD_STOP_SECS", raising=False)
     if value is not None:
         monkeypatch.setenv("JARVIS_VAD_STOP_SECS", value)
