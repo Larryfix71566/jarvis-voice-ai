@@ -464,3 +464,17 @@ async def test_request_check_failures_name_the_check_in_the_log(setup, caplog):
     caplog.set_level("WARNING", logger="jarvis.bot.subscription_llm")
     voice._log_voice_failure(ModelExecutionInputError("tool description is invalid or exceeds quota"))
     assert "detail=tool description is invalid or exceeds quota" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_request_speaks_the_fixed_failure_line_and_keeps_the_error_frame(setup):
+    from pipecat.frames.frames import TTSSpeakFrame
+    from jarvis.prompts import VOICE_REQUEST_FAILED_SPOKEN
+    native = Native(fail=True)
+    service = setup(native)
+    await service.process_frame(LLMContextFrame(context()), FrameDirection.DOWNSTREAM)
+    spoken = [call.args[0] for call in service.push_frame.await_args_list
+              if isinstance(call.args[0], TTSSpeakFrame)]
+    assert [frame.text for frame in spoken] == [VOICE_REQUEST_FAILED_SPOKEN]
+    assert service.push_error.await_args.kwargs == {
+        "error_msg": "Subscription voice request unavailable"}
