@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 from pipecat.frames.frames import (
     Frame, InterruptionFrame, LLMContextFrame, LLMFullResponseEndFrame,
-    LLMFullResponseStartFrame, LLMTextFrame,
+    LLMFullResponseStartFrame, LLMTextFrame, TTSSpeakFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
@@ -32,6 +32,7 @@ from jarvis.model_execution import (
     ModelExecutionInputError, ModelExecutionRequest, ModelToolReference, execute_chat,
 )
 from jarvis.model_routing import ModelRouteError, ResolvedModelRoute, make_route_client
+from jarvis.prompts import VOICE_REQUEST_FAILED_SPOKEN
 from jarvis.privacy_policy import DataPolicy, assert_route_allowed, strictest
 from jarvis.bot.sensitive_turn import ACCOUNT_INFO_KINDS
 from jarvis.sensitive import (
@@ -498,6 +499,8 @@ class SubscriptionVoiceLLMService(LLMService):
                 _log_voice_failure(exc)
                 # Provider exception strings can contain private input.
                 await self.push_error(error_msg="Subscription voice request unavailable")
+                # Fixed sentence, no model: Larry hears that it failed.
+                await self.push_frame(TTSSpeakFrame(VOICE_REQUEST_FAILED_SPOKEN))
             finally:
                 await self.stop_processing_metrics()
                 await self.push_frame(LLMFullResponseEndFrame())

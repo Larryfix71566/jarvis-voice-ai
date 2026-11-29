@@ -611,3 +611,106 @@ def test_offline_version_probe_cannot_authorize_native_workload(monkeypatch, tmp
     monkeypatch.setenv(T.TOOL_CAPABILITY_RECEIPT_ENV, str(path))
     with pytest.raises(SubscriptionCapabilityError, match="acceptance does not match"):
         T._validate_native_receipt(route().model, ["fixture"], request().tools)
+
+
+def _fixture_session(*names):
+    props = {"type": "object", "properties": {}, "additionalProperties": False}
+    tools = tuple(ModelToolReference(n, props) for n in names)
+    return T._ClaudeNativeSession(
+        ModelExecutionRequest("voice_supervisor", "task:0", "parent", "public fixture", tools=tools,
+                              data_policy=DataPolicy("approved_external", "public-fixture")),
+        route(), {"messages": [{"role": "user", "content": "fixture"}]}, "fake")
+
+
+def _tool_use(call_id, name="mcp__mortimer__fixture", **input_):
+    return {"type": "tool_use", "id": call_id, "name": name, "input": input_}
+
+
+async def _run_stdout(s, *events):
+    stream = asyncio.StreamReader()
+    for event in events:
+        stream.feed_data(event)
+    stream.feed_eof()
+    s.process = SimpleNamespace(stdout=stream)
+    try:
+        await s._stdout()
+    finally:
+        s.process = None
+
+
+async def test_second_tool_call_in_one_assistant_message_joins_the_batch():
+    s = _fixture_session("weather", "reminder")
+    try:
+        await _run_stdout(
+            s,
+            _assistant_event("msg_1", {"type": "text", "text": "On it."}),
+            _assistant_event("msg_1", _tool_use("call1", "mcp__mortimer__weather")),
+            _assistant_event("msg_1", _tool_use("call2", "mcp__mortimer__reminder")))
+        response = await s.queue.get()
+        calls = response.choices[0].message.tool_calls
+        assert [(c.id, c.function.name) for c in calls] == [("call1", "weather"), ("call2", "reminder")]
+        assert response.choices[0].message.content == "On it."
+        assert [c["id"] for c in s.published_assistant["tool_calls"]] == ["call1", "call2"]
+        assert list(s.pending) == ["call1", "call2"] and s.call_count == 2
+        # Exactly one batch was published; the EOF failure is the next item.
+        assert isinstance(await s.queue.get(), BaseException)
+        # Results for both calls are accepted in one continuation, in order.
+        s.suspended = True
+        messages = s.messages + [s.published_assistant] + [
+            {"role": "tool", "tool_call_id": "call1", "name": "weather", "content": "sunny"},
+            {"role": "tool", "tool_call_id": "call2", "name": "reminder", "content": "set"}]
+        await s.queue.put(final_response())
+        follow_up = ModelExecutionRequest("voice_supervisor", "task:1", "parent", "public fixture",
+            data_policy=DataPolicy("approved_external", "public-fixture"))
+        await s.next_completion(follow_up, {"messages": messages})
+        assert s.pending["call1"].result.result() == "sunny"
+        assert s.pending["call2"].result.result() == "set"
+    finally:
+        await s.close()
+
+
+@pytest.mark.parametrize("blocks,condition", [
+    ([_tool_use("c1", "mcp__mortimer__nope")], "unknown_tool"),
+    ([_tool_use("")], "bad_id"),
+    ([_tool_use("c1"), _tool_use("c1", "mcp__mortimer__other")], "repeated_id"),
+    ([{"type": "tool_use", "id": "c1", "name": "mcp__mortimer__fixture", "input": "x"}], "bad_arguments"),
+    ([_tool_use("c1", extra=1)], "bad_arguments"),
+    ([_tool_use("c1"), _tool_use("c2")], "duplicate_call"),
+])
+async def test_each_kept_refusal_still_fires_and_names_its_condition(blocks, condition, caplog):
+    s = _fixture_session("fixture", "other")
+    try:
+        with caplog.at_level("WARNING", logger=T.__name__):
+            await _run_stdout(s, _assistant_event("msg_1", *blocks))
+        assert isinstance(await s.queue.get(), SubscriptionCapabilityError)
+        assert f"native_tool_refused condition={condition}" in caplog.text
+        assert s.published_assistant is None
+    finally:
+        await s.close()
+
+
+async def test_call_cap_counts_calls_of_the_same_message(caplog):
+    s = _fixture_session("fixture", "other")
+    s.max_tool_calls = 1
+    try:
+        with caplog.at_level("WARNING", logger=T.__name__):
+            await _run_stdout(
+                s, _assistant_event("msg_1", _tool_use("c1")),
+                _assistant_event("msg_1", _tool_use("c2", "mcp__mortimer__other")))
+        assert "native_tool_refused condition=call_cap" in caplog.text
+    finally:
+        await s.close()
+
+
+async def test_call_while_an_earlier_batch_awaits_results_is_still_refused(caplog):
+    s = _fixture_session("fixture", "other")
+    try:
+        with caplog.at_level("WARNING", logger=T.__name__):
+            await _run_stdout(
+                s, _assistant_event("msg_1", _tool_use("c1")),
+                (json.dumps({"type": "rate_limit_event"}) + "\n").encode(),
+                _assistant_event("msg_2", _tool_use("c2", "mcp__mortimer__other")))
+        assert "native_tool_refused condition=pending_in_flight" in caplog.text
+        assert list(s.pending) == ["c1"]
+    finally:
+        await s.close()

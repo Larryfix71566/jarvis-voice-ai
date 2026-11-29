@@ -369,6 +369,11 @@ class _ClaudeNativeSession:
         # Text blocks of the current native message, kept until its tool batch.
         self.text_message_id: Any = None
         self.message_text: list[str] = []
+        # Calls staged from the assistant message still being read. The CLI
+        # emits one event per content block, so the batch is published only
+        # when that message ends (see _flush_batch), never after one block.
+        self.unpublished: list[_Pending] = []
+        self.batch_message_id: Any = None
         self.queue: asyncio.Queue[Any] = asyncio.Queue()
         self.pending_ready = asyncio.Condition()
         self.closed = False
@@ -549,6 +554,78 @@ class _ClaudeNativeSession:
             "subtype": "success", "request_id": request_id, "response": output}})
         pending.hook_done = True
 
+    def _continues_batch(self, event: dict[str, Any]) -> bool:
+        """True while the staged batch's assistant message is still being read."""
+        kind = event.get("type")
+        if kind == "assistant":
+            message = event.get("message")
+            return (isinstance(message, dict) and isinstance(self.batch_message_id, str)
+                    and message.get("id") == self.batch_message_id)
+        if kind == "stream_event":
+            inner = event.get("event")
+            return (isinstance(inner, dict)
+                    and inner.get("type") not in {"message_delta", "message_stop"})
+        return False
+
+    def _refusal_condition(self, native_name: Any, name: str, call_id: Any, arguments: Any,
+                           staged: list[_Pending], message_id: Any) -> str | None:
+        """Name the first refusal that applies to one tool_use block, or None."""
+        if not isinstance(native_name, str) or not native_name.startswith(f"mcp__{_GATEWAY_NAME}__"):
+            return "unknown_tool"
+        if name not in self.schemas:
+            return "unknown_tool"
+        if not isinstance(call_id, str) or not call_id:
+            return "bad_id"
+        if call_id in self.seen_ids or any(item.call_id == call_id for item in staged):
+            return "repeated_id"
+        if not isinstance(arguments, dict):
+            return "bad_arguments"
+        if self.call_count + len(staged) >= self.max_tool_calls:
+            return "call_cap"
+        # Earlier calls of this same assistant message are not in flight yet:
+        # only a published batch still awaiting results blocks a new call.
+        staged_ids = {item.call_id for item in self.unpublished}
+        in_flight = [item for item in self.pending.values() if item.call_id not in staged_ids]
+        if in_flight or (self.unpublished and message_id != self.batch_message_id):
+            return "pending_in_flight"
+        if any(item.name == name and item.arguments == arguments
+               for item in [*self.unpublished, *staged]):
+            return "duplicate_call"
+        return None
+
+    async def _flush_batch(self) -> None:
+        """Publish the staged calls of one assistant message as one batch."""
+        staged, self.unpublished = self.unpublished, []
+        self.batch_message_id = None
+        if not staged:
+            return
+        calls = [SimpleNamespace(id=item.call_id, type="function", function=SimpleNamespace(
+            name=item.name, arguments=json.dumps(item.arguments)), model_extra={
+            "mortimer_parent_id": self.parent_id, "mortimer_task_id": item.task_id}) for item in staged]
+        text = self.message_text
+        self.text_message_id = None
+        self.message_text = []
+        blocks = "\n".join(text)
+        content = blocks
+        if self.stream:
+            # 2026-11-23 (WS-43): spoken text is what was streamed; the block
+            # text is only the fallback when no delta arrived for this round.
+            content = "".join(self.round_text)
+            if not content and blocks:
+                await self.queue.put(_TextDelta(blocks))
+                content = blocks
+            self.round_text = []
+        self.published_assistant = {
+            "role": "assistant", "content": content or None,
+            "tool_calls": [{"id": call.id, "type": "function", "function": {
+                "name": call.function.name, "arguments": call.function.arguments},
+                **call.model_extra} for call in calls],
+        }
+        async with self.pending_ready:
+            self.pending_ready.notify_all()
+        await self.queue.put(SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=content, tool_calls=calls, model_extra={}))], usage=None))
+
     async def _stderr(self) -> None:
         assert self.process and self.process.stderr
         # Drain without retaining provider diagnostics or prompt material.
@@ -562,6 +639,8 @@ class _ClaudeNativeSession:
                 event = json.loads(raw)
                 if not isinstance(event, dict):
                     raise SubscriptionRuntimeError("native stream contains a malformed event")
+                if self.unpublished and not self._continues_batch(event):
+                    await self._flush_batch()
                 if event.get("type") == "control_response":
                     response = event.get("response", {})
                     if (response.get("request_id") != self.initialize_id
@@ -584,7 +663,6 @@ class _ClaudeNativeSession:
                     if not isinstance(message_id, str) or message_id != self.text_message_id:
                         self.text_message_id = message_id
                         self.message_text = []
-                    calls = []
                     text = self.message_text
                     staged: list[_Pending] = []
                     for block in content:
@@ -596,54 +674,32 @@ class _ClaudeNativeSession:
                             prefix = f"mcp__{_GATEWAY_NAME}__"
                             name = native_name.removeprefix(prefix)
                             arguments = block.get("input")
-                            if (not native_name.startswith(prefix) or name not in self.schemas
-                                    or not isinstance(call_id, str) or not call_id
-                                    or call_id in self.seen_ids or not isinstance(arguments, dict)
-                                    or self.call_count + len(staged) >= self.max_tool_calls
-                                    or self.pending
-                                    or any(item.call_id == call_id or (
-                                        item.name == name and item.arguments == arguments
-                                    ) for item in staged)):
+                            condition = self._refusal_condition(
+                                native_name, name, call_id, arguments, staged, message_id)
+                            if condition is None:
+                                try:
+                                    from jsonschema import Draft202012Validator
+                                    Draft202012Validator(self.schemas[name]).validate(arguments)
+                                    bounded_tool_arguments(name, arguments)
+                                except Exception:  # noqa: BLE001 — only the condition is logged
+                                    condition = "bad_arguments"
+                            if condition is not None:
+                                # One structured line naming the condition that
+                                # fired; never the arguments or the call id.
+                                _logger.warning("native_tool_refused condition=%s tool=%s",
+                                                condition, name if name in self.schemas else "unknown")
                                 raise SubscriptionCapabilityError("native runtime requested an unapproved or excessive tool")
-                            from jsonschema import Draft202012Validator
-                            Draft202012Validator(self.schemas[name]).validate(arguments)
-                            bounded_tool_arguments(name, arguments)
                             staged.append(_Pending(call_id, name, copy.deepcopy(arguments),
                                                    asyncio.get_running_loop().create_future(), self.task_id))
-                            calls.append(SimpleNamespace(id=call_id, type="function", function=SimpleNamespace(
-                                name=name, arguments=json.dumps(arguments)), model_extra={
-                                "mortimer_parent_id": self.parent_id, "mortimer_task_id": self.task_id}))
-                    if calls:
-                        self.text_message_id = None
-                        self.message_text = []
-                        blocks = "\n".join(text)
-                        content = blocks
-                        if self.stream:
-                            # 2026-11-23 (WS-43): spoken text is what was
-                            # streamed; the block text is only the fallback
-                            # when no delta arrived for this round.
-                            content = "".join(self.round_text)
-                            if not content and blocks:
-                                await self.queue.put(_TextDelta(blocks))
-                                content = blocks
-                            self.round_text = []
-                        # Stdio MCP lacks the originating tool_use_id. Refuse
-                        # identical calls before publication, so Mortimer's
-                        # executor never acts on an ambiguous native batch.
+                    if staged:
+                        # Stage only; publication waits for the end of this
+                        # assistant message so a second call in it can join.
                         for pending in staged:
                             self.seen_ids.add(pending.call_id)
                             self.pending[pending.call_id] = pending
+                            self.unpublished.append(pending)
                         self.call_count += len(staged)
-                        self.published_assistant = {
-                            "role": "assistant", "content": content or None,
-                            "tool_calls": [{"id": call.id, "type": "function", "function": {
-                                "name": call.function.name, "arguments": call.function.arguments},
-                                **call.model_extra} for call in calls],
-                        }
-                        async with self.pending_ready:
-                            self.pending_ready.notify_all()
-                        await self.queue.put(SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
-                            content=content, tool_calls=calls, model_extra={}))], usage=None))
+                        self.batch_message_id = message_id
                 elif event.get("type") == "result":
                     if (event.get("is_error") is not False or event.get("subtype") != "success"
                             or self.pending or any(not item.hook_done for item in self.completed.values())):
@@ -676,6 +732,7 @@ class _ClaudeNativeSession:
                         await self.queue.put(_TextDelta(delta["text"]))
                 elif event.get("type") not in {"system", "user", "stream_event", "rate_limit_event"}:
                     raise SubscriptionRuntimeError("native runtime returned an unsupported event")
+            await self._flush_batch()
             raise SubscriptionRuntimeError("native stream ended without a terminal result")
         except Exception as exc:  # noqa: BLE001 — provider stream errors are normalized without payloads
             self.failure = (exc if isinstance(exc, SubscriptionRuntimeError)
@@ -706,6 +763,8 @@ class _ClaudeNativeSession:
                 Draft202012Validator(self.schemas[packet["name"]]).validate(packet["arguments"])
                 bounded_tool_arguments(packet['name'], packet['arguments'])
                 self.gateway_requests.add(gateway_id)
+                # The CLI runs tools only after its message ended.
+                await self._flush_batch()
                 async with self.pending_ready:
                     await self.pending_ready.wait_for(lambda: self.closed or self.failure or any(
                         not item.claimed and item.name == packet.get("name")

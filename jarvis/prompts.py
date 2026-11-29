@@ -820,3 +820,9 @@ def render_agent_catalog(agents: list[dict]) -> str:
 def render_voice_catalog(voices: list[dict]) -> str:
     """Appendix A.4: '- {id}: {label}' per line."""
     return "\n".join(f"- {v['id']}: {v['label']}" for v in voices)
+
+
+# Spoken, fixed, model-free line for a failed voice request (WS-40, 2026-11-29).
+# It is pushed as a TTSSpeakFrame by jarvis/bot/subscription_llm.py, so no model
+# is in the path and it can never describe a cause it does not know.
+VOICE_REQUEST_FAILED_SPOKEN = "Sorry, that request failed. Please try again."
