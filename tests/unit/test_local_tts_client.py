@@ -1,0 +1,126 @@
+"""WS-44 item E: the bot's thin client for the local speech service, against a
+fake in-process HTTP server. Needs pipecat and aiohttp (both in the bot's
+lock file); skips cleanly otherwise. Kokoro is never involved."""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+pytest.importorskip("pipecat")
+aiohttp = pytest.importorskip("aiohttp")
+from aiohttp import web  # noqa: E402
+
+from pipecat.frames.frames import ErrorFrame, TTSAudioRawFrame  # noqa: E402
+
+from jarvis.bot.local_tts import LocalSpeechTTSService  # noqa: E402
+
+
+class FakeSpeech:
+    """Stands in for services/mortimer-speech."""
+
+    def __init__(self):
+        self.requests = []
+        self.chunks = [b"\x01\x00" * 100, b"\x02\x00" * 100]
+        self.status = 200
+        self.disconnected = asyncio.Event()
+        self.first_sent = asyncio.Event()
+        self.endless = False
+
+    async def synthesize(self, request):
+        self.requests.append(await request.json())
+        if self.status != 200:
+            return web.json_response({"ok": False, "error": "nope"}, status=self.status)
+        resp = web.StreamResponse(headers={"X-Sample-Rate": "24000"})
+        await resp.prepare(request)
+        try:
+            for c in self.chunks:
+                await resp.write(c)
+                self.first_sent.set()
+            while self.endless:
+                await resp.write(b"\x03\x00" * 100)
+                await asyncio.sleep(0.01)
+        except (ConnectionResetError, ConnectionError, asyncio.CancelledError):
+            self.disconnected.set()
+            raise
+        await resp.write_eof()
+        return resp
+
+
+@pytest.fixture
+async def fake():
+    f = FakeSpeech()
+    app = web.Application()
+    app.router.add_post("/synthesize", f.synthesize)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    f.url = "http://127.0.0.1:%d" % site._server.sockets[0].getsockname()[1]
+    yield f
+    await runner.cleanup()
+
+
+def _service(url, **kw):
+    svc = LocalSpeechTTSService(base_url=url, voice="bm_test", **kw)
+    svc._sample_rate = 24000  # normally set by the StartFrame
+    return svc
+
+
+async def _collect(gen):
+    return [f async for f in gen]
+
+
+async def test_streams_pcm_frames_and_sends_voice(fake):
+    frames = await _collect(_service(fake.url).run_tts("Hello there.", "ctx1"))
+    audio = [f for f in frames if isinstance(f, TTSAudioRawFrame)]
+    assert audio and not [f for f in frames if isinstance(f, ErrorFrame)]
+    assert all(f.sample_rate == 24000 and f.num_channels == 1 for f in audio)
+    assert all(f.context_id == "ctx1" for f in audio)
+    assert sum(len(f.audio) for f in audio) == 400  # 200 samples, 2 bytes each
+    assert fake.requests == [{"text": "Hello there.", "voice": "bm_test"}]
+
+
+async def test_odd_chunk_boundaries_keep_samples_aligned(fake):
+    fake.chunks = [b"\x01\x00\x02", b"\x00\x03\x00"]  # splits a sample in two
+    frames = await _collect(_service(fake.url).run_tts("x", "c"))
+    data = b"".join(f.audio for f in frames if isinstance(f, TTSAudioRawFrame))
+    assert data == b"\x01\x00\x02\x00\x03\x00"
+    assert all(len(f.audio) % 2 == 0 for f in frames if isinstance(f, TTSAudioRawFrame))
+
+
+async def test_server_error_becomes_one_error_frame(fake):
+    fake.status = 400
+    frames = await _collect(_service(fake.url).run_tts("x", "c"))
+    assert len(frames) == 1 and isinstance(frames[0], ErrorFrame)
+    assert "400" in frames[0].error
+
+
+async def test_service_down_becomes_error_frame_not_exception():
+    frames = await _collect(_service("http://127.0.0.1:9").run_tts("x", "c"))
+    assert len(frames) == 1 and isinstance(frames[0], ErrorFrame)
+    assert "unreachable" in frames[0].error
+
+
+async def test_interruption_closes_the_stream_and_the_server_sees_it(fake):
+    fake.endless = True
+    gen = _service(fake.url).run_tts("a long reply", "c")
+    first = await gen.__anext__()
+    assert isinstance(first, TTSAudioRawFrame)
+    await gen.aclose()  # what pipecat's cancellation amounts to
+    await asyncio.wait_for(fake.disconnected.wait(), timeout=3)
+
+
+async def test_task_cancellation_stops_the_stream(fake):
+    fake.endless = True
+
+    async def consume():
+        async for _ in _service(fake.url).run_tts("a long reply", "c"):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(fake.first_sent.wait(), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(fake.disconnected.wait(), timeout=3)

@@ -165,6 +165,7 @@ from jarvis.bot.typed_request import (
 from jarvis.bot.ui_control import build_ui_control_tool
 from jarvis.bot.ui_control import ui_control_enabled as ui_control_flag_enabled
 from jarvis.bot.usage_watcher import UsageMetricsObserver
+from jarvis.bot.providers import build_tts, tts_usage_labels, tts_voice_changeable
 from jarvis.bot.voice_switch import (
     build_set_voice_tool,
     catalog_summary,
@@ -1581,7 +1582,7 @@ def build_pipeline(
         is_sensitive=_voice_is_sensitive,
     )
     runtime.skill_creator_dispatcher = creator_dispatcher
-    _, set_voice_handler = build_set_voice_tool(pusher.push, catalog)
+    _, set_voice_handler = build_set_voice_tool(pusher.push, catalog, settings)
     _, remember_handler = build_remember_tool(runtime.session_id)
     _, cost_summary_handler = build_cost_summary_tool()
     # Phase 2 D4 (D-L6): "where am I" asks THIS session's client first.
@@ -2076,14 +2077,13 @@ def build_pipeline(
         register_voice_tool("follow_up", follow_up_handler)
     if local_weather_on:
         register_voice_tool("local_weather", local_weather_handler)
-    tts = ElevenLabsTTSService(
-        api_key=settings.elevenlabs_api_key,
-        settings=ElevenLabsTTSSettings(
-            voice=default_voice["elevenlabs_voice_id"],
-            model="eleven_flash_v2_5",
-            stability=0.5,
-            similarity_boost=0.75,
-        ),
+    # WS-44: providers.build_tts is the one place JARVIS_TTS_PROVIDER is read
+    # (elevenlabs by default, or the local speech service).
+    tts = build_tts(
+        settings,
+        default_voice,
+        elevenlabs_cls=ElevenLabsTTSService,
+        elevenlabs_settings_cls=ElevenLabsTTSSettings,
         # MORTIMER_SESSION_MISSES_PLAN.md S9 — VOICE_ADDENDUM has forbidden
         # markdown since it was written, and on 2026-09-03 Haiku spoke
         # "**Scheduler**", "**Librarian**" … at ElevenLabs anyway. Emphasis
@@ -2640,8 +2640,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 # S2 — the same literals the TTS service is built with
                 # (ElevenLabsTTSService(...) above); one place would be
                 # better, but the TTS model string is inline there today.
-                tts_provider="elevenlabs",
-                tts_default_model="eleven_flash_v2_5",
+                tts_provider=tts_usage_labels(settings)[0],
+                tts_default_model=tts_usage_labels(settings)[1],
             ),
             late_neutralizer,
             WeatherContextRelayObserver(runtime.weather_context, llm),
@@ -2970,9 +2970,10 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             voice = resolve_voice(str(msg.get("voice", "")), catalog)
             if voice is not None:
                 from pipecat.frames.frames import TTSUpdateSettingsFrame
-                voice_state["current"] = voice["id"]
-                await pusher.push(TTSUpdateSettingsFrame(
-                    settings={"voice": voice["elevenlabs_voice_id"]}))
+                if tts_voice_changeable(runtime.settings):
+                    voice_state["current"] = voice["id"]
+                    await pusher.push(TTSUpdateSettingsFrame(
+                        settings={"voice": voice["elevenlabs_voice_id"]}))
             # Reply on failure too (unchanged id) so the UI reconciles its
             # optimistic select against server truth.
             await send_app_message(transport, {

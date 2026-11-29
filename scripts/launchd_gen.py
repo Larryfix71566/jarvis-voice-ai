@@ -57,6 +57,26 @@ CALENDAR_JOBS = {
 }
 ALL_SERVICES = (*SERVICES, *CALENDAR_JOBS)
 
+# WS-44: local speech (127.0.0.1:7863) is a daemon like SERVICES but optional:
+# it joins the default set only when the TTS provider is kokoro or --speech is
+# passed, so nothing changes for an ElevenLabs install. Kept out of SERVICES
+# on purpose (mortimer.sh's drift guard compares that roster).
+OPTIONAL_SERVICES = {
+    "speech": "exec ./services/mortimer-speech/run.sh",
+}
+KNOWN_SERVICES = (*ALL_SERVICES, *OPTIONAL_SERVICES)
+
+
+def speech_wanted(flag: bool = False, environ: dict | None = None) -> bool:
+    from jarvis.bot.providers import TTSConfigError, tts_provider
+
+    if flag:
+        return True
+    try:
+        return tts_provider(environ) == "kokoro"
+    except TTSConfigError:
+        return False
+
 
 def _esc(s: object) -> str:
     return saxutils.escape(str(s))
@@ -86,8 +106,9 @@ def render(svc: str, repo: Path, hour: int | None = None, minute: int | None = N
             f"<key>Minute</key><integer>{int(job_minute)}</integer>"
             "</dict>"
         )
-    elif svc in SERVICES:
-        args_xml = _args_xml(["/bin/bash", "-c", f"cd {repo_str} && {SERVICES[svc]}"])
+    elif svc in SERVICES or svc in OPTIONAL_SERVICES:
+        cmd = SERVICES.get(svc) or OPTIONAL_SERVICES[svc]
+        args_xml = _args_xml(["/bin/bash", "-c", f"cd {repo_str} && {cmd}"])
         schedule = "<key>KeepAlive</key><true/><key>RunAtLoad</key><true/>"
     else:
         raise ValueError(f"unknown service: {svc}")
@@ -108,30 +129,31 @@ def plist_path(svc: str, home: Path | None = None) -> Path:
     return base / "Library" / "LaunchAgents" / f"com.mortimer.{svc}.plist"
 
 
-def _selected(only: str | None) -> tuple[str, ...]:
+def _selected(only: str | None, speech: bool = False) -> tuple[str, ...]:
     if only is None:
-        return ALL_SERVICES
-    if only not in ALL_SERVICES:
+        return (*ALL_SERVICES, "speech") if speech_wanted(speech) else ALL_SERVICES
+    if only not in KNOWN_SERVICES:
         raise ValueError(f"unknown service: {only}")
     return (only,)
 
 
 def write_all(repo: Path, hour: int, minute: int, home: Path | None = None,
-              only: str | None = None) -> list[Path]:
+              only: str | None = None, speech: bool = False) -> list[Path]:
     plist_path(ALL_SERVICES[0], home).parent.mkdir(parents=True, exist_ok=True)
     written = []
-    for svc in _selected(only):
+    for svc in _selected(only, speech):
         p = plist_path(svc, home)
         p.write_text(render(svc, repo, hour, minute))
         written.append(p)
     return written
 
 
-def install(repo: Path, hour: int, minute: int, only: str | None = None) -> None:
+def install(repo: Path, hour: int, minute: int, only: str | None = None,
+            speech: bool = False) -> None:
     """`only` installs one job without booting the others out and back in --
     adding a calendar job must not restart the running bot."""
-    write_all(repo, hour, minute, only=only)
-    for svc in _selected(only):
+    write_all(repo, hour, minute, only=only, speech=speech)
+    for svc in _selected(only, speech):
         target = f"gui/{_uid()}/com.mortimer.{svc}"
         # bootout first: bootstrap fails if the label is already loaded, and
         # a failed bootout (not currently loaded) is expected, not an error.
@@ -140,7 +162,7 @@ def install(repo: Path, hour: int, minute: int, only: str | None = None) -> None
 
 
 def uninstall() -> None:
-    for svc in ALL_SERVICES:
+    for svc in KNOWN_SERVICES:  # bootout of a never-loaded label is harmless
         target = f"gui/{_uid()}/com.mortimer.{svc}"
         subprocess.run(["launchctl", "bootout", target], check=False)
 
@@ -161,12 +183,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="print rendered plists, write nothing")
     parser.add_argument("--hour", type=int, default=3, help="backup schedule hour (default 3)")
     parser.add_argument("--minute", type=int, default=15, help="backup schedule minute (default 15)")
-    parser.add_argument("--only", choices=ALL_SERVICES, default=None,
+    parser.add_argument("--speech", action="store_true",
+                        help="include the optional local speech service (com.mortimer.speech); "
+                             "implied when JARVIS_TTS_PROVIDER=kokoro")
+    parser.add_argument("--only", choices=KNOWN_SERVICES, default=None,
                         help="write/install just this service, leaving the others untouched")
     args = parser.parse_args(argv)
 
     if args.dry_run:
-        for svc in ALL_SERVICES:
+        for svc in _selected(None, args.speech):
             print(render(svc, ROOT, args.hour, args.minute))
         return 0
     if args.uninstall:
@@ -177,9 +202,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{svc}: {state}")
         return 0
     if args.install:
-        install(ROOT, args.hour, args.minute, only=args.only)
+        install(ROOT, args.hour, args.minute, only=args.only, speech=args.speech)
         return 0
-    for p in write_all(ROOT, args.hour, args.minute, only=args.only):
+    for p in write_all(ROOT, args.hour, args.minute, only=args.only, speech=args.speech):
         print(f"wrote {p}")
     return 0
 

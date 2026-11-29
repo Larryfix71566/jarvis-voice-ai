@@ -70,6 +70,7 @@ def catalog_summary(catalog: dict) -> str:
 def build_set_voice_tool(
     push_frame: Callable[[Any], Awaitable[None]],
     catalog: dict | None = None,
+    settings: Any | None = None,
 ) -> tuple[dict, Callable[[dict], Any]]:
     """Return (openai_tool_schema, async_handler) for set_voice.
 
@@ -80,6 +81,10 @@ def build_set_voice_tool(
     catalog = catalog or load_voice_catalog()
 
     async def handler(arguments: dict) -> str:
+        from jarvis.bot.providers import KOKORO_VOICE_SWITCH_MESSAGE, tts_voice_changeable
+        if not tts_voice_changeable(settings):
+            # Local speech (kokoro) has one fixed voice: do nothing, say so.
+            return KOKORO_VOICE_SWITCH_MESSAGE
         query = str(arguments.get("voice", ""))
         voice = resolve_voice(query, catalog)
         if voice is None:
