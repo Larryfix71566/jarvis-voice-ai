@@ -117,6 +117,49 @@ Historical snapshot of who was working on what (2026-10-28 handoffs): moved to t
 
 ### Needs work: not yet built (proposed, claimed, in progress, in review, blocked)
 
+<details id="ws-44">
+<summary>WS-44 — Voice latency and local speech · Claude</summary>
+
+**Workstream:** Larry approved this row in his Claude Duet channel on 2026-11-29 at 21:49:16 UTC with "Yes to both". He was answering two questions: whether the merged plan should live in the release closure plan (as §10) with a new row WS-44, and whether local speech should run as its own process. He asked for the merged plan at 17:45:56 UTC ("prioritize the items in this latest review and the change from elevenlabs to local voice handling"). At 17:47:51 he chose a preset voice first and cloning at the end, with the current voice captured before the switch; at 17:49:23 he chose emulating it from its saved settings if direct cloning is not possible.
+
+This row covers the work no other row held: capturing the `jarvis` voice; a TTS provider switch with local speech (Kokoro first, a cloned voice later) running as its own localhost process with its own Python environment; making the turn-end silence window a setting, with its measurement and the later turn-end change; the cloning bake-off; and, last, removing the ElevenLabs code.
+
+The bridge fix for missing replies stays in WS-40. Filler and split routing stay in WS-42, streaming in WS-43. Under §0 rule 14 this block keeps systems from overlapping; it is not exclusive.
+
+- **Owner:** `claude`
+- **Status:** claimed 2026-11-29; the plan (release closure plan §10) and the §3 reservations landed via this PR.
+- **Implemented by:** Claude
+- **Remaining work / acceptance:**
+  - Day 1 (closure plan §10.2):
+    - Item B: the voice capture is saved and backed up off the Mac.
+    - Item D: Kokoro is measured on the Mac (go or no-go).
+    - Item F: the stop-window key and its measurements.
+    - Item E: local speech behind `JARVIS_TTS_PROVIDER`, passing its Mac check.
+  - Later (§10.4 rows 1, 2, 9, 10, 11, 15):
+    - ElevenLabs switched off by flag;
+    - turn-end option (b);
+    - the cloning bake-off and the cloned voice in the loop;
+    - the ElevenLabs code removed;
+    - local speech-to-text only if Larry asks.
+  - Larry decides §10.7.
+- **Model version:** Claude Fable 5.2 (plan draft), Claude Opus 5.5 (plan check, review), Claude Sonnet 5.5 (implementation)
+- **Where:** the plan and the §3 reservations landed via this docs PR into `main` (from claude/project-thread-cco1kk). Code PRs go into `next` on `claude/ws44-…` branches, each named here when it opens.
+- **Plan:** [release closure plan §10](docs/plans/MORTIMER_RELEASE_CLOSURE_PLAN.md#10-program-sequence-from-2026-11-29-ws-44)
+- **Scope:**
+  - new `jarvis/bot/providers.py`;
+  - a new local speech service and its own requirements file (new directory under `services/`);
+  - in `jarvis/bot/pipeline.py`, only the TTS construction block, the usage-watcher TTS provider and model literals, the `voice/set` handler's TTS lines, and the VAD stop-window lines (not the voice LLM block, which WS-40 holds, and not the hand-off block, which WS-42 holds);
+  - `jarvis/bot/voice_switch.py`;
+  - the TTS fields in `jarvis/config.py`, `scripts/check_env.py` and `.env.example` (shared with WS-40, CX-30);
+  - the speech job in `scripts/launchd_gen.py`;
+  - later `scripts/tts_ab.py` (new);
+  - tests `tests/unit/test_providers.py` (new), and the TTS cases in `test_config.py`, `test_voice_switch.py` and `tests/integration/test_bot_wiring.py`.
+  - Not in scope until §10.4 row 11 (ElevenLabs code removal): Swift sources, `config/voices.yaml`, `scripts/sync_voices.py`, `jarvis/status/`, `jarvis/vault.py`.
+- **Next step:** claude: item F (stop-window key and `vad_stop` log line) and item E (provider switch and local speech process) as PRs into `next`; write the item B voice-capture block and the item D Kokoro measurement block for the Mac. larry: run the day-1 sitting (closure plan §10.3).
+- **Updated:** 11-29 (row added with the plan)
+
+</details>
+
 <details id="ws-43">
 <summary>WS-43 — Voice streaming and a pre-started Claude CLI · Claude</summary>
 
@@ -1455,12 +1498,22 @@ projection, never hidden cards; protected results retain their existing limits.
 
 **Adopted typed phone-card wire reservation (2026-10-31, WS-04/17/30):** reserve closed operations `results.view`, `results.select`, `results.pin`, `results.unpin`, `results.close`, `results.reopen` in the existing `mortimer.phone-remote.v1` envelope, exactly as the independently accepted typed-card design specifies. Reuse `read`/`action` scopes and existing status/reason enums; add no port, launchd label, config key, migration, credential or general console-action permission. These identifiers serve only the injected synthetic offline slice until separate production claims.
 
+**Shared numbers reserved for WS-44, 2026-11-29 (before implementation; release closure plan §10.5):**
+- Port `7863`, the local speech service on localhost.
+- launchd label `com.mortimer.speech`.
+- `JARVIS_TTS_PROVIDER`: `elevenlabs` (default when unset) or `kokoro`; read only in `jarvis/bot/providers.py`. Later values for a cloned voice are added in this entry before use.
+- `JARVIS_LOCAL_TTS_VOICE`: the local preset or voice name; the default is chosen from the item D measurement.
+- `JARVIS_VAD_STOP_SECS`: the turn-end silence window in seconds. The default is 2.5, today's value, so nothing changes when it is unset.
+
+No migration is reserved.
+
 ## 4. Conflict register
 
 Open means not yet resolved. Each entry names who resolves it.
 
 | ID | Conflict | Resolves | State |
 |---|---|---|---|
+| CX-30 | WS-44 (local speech) needs the TTS fields in `jarvis/config.py`, `scripts/check_env.py` and `.env.example`, which are in WS-40's scope (paid-API removal). Both rows are Claude's. | Claude sequences them: WS-44 changes only the TTS lines in those files, and WS-44 PRs that touch them rebase onto any open WS-40 PR first; Larry decides if they collide | Open, 2026-11-29 |
 | CX-29 | The release closure lanes (WS-34 to WS-36) touch files that other open rows also hold: `.github/workflows/validate.yml` (A1, B1, B5, C1b; WS-20 and WS-30 claim parts), `scripts/deploy_main.sh` (two lines in C1b; WS-17's bounded scope), `jarvis/bot/pipeline.py` (C3 emit sites and C7-py registration; WS-17 and WS-05 hold parts under CX-26 and CX-27), and the human-only `sandbox/**`, `jarvis/selfedit/service.py` and `config/self_edit_allowlist.json` (C1b, B3). | Larry approved the lanes 2026-11-11 02:35:41 UTC; the lane item's author coordinates with the other row before editing | Open. Lane work lands on `next`, so it does not collide with those rows on `main` until `next` merges at closure; conflicts at that merge are resolved by the lane item's author with the other row's owner and recorded here. Human-only files are patches Larry commits. |
 | CX-28 | Old #241 is unmerged and its branch/scope no longer represents current main; #257 registered only the repair, not the inherited #242 foundation. | Larry current-program direction; Codex registers exact integration; sole coordinator merges serially | This supplement registers only the canonical inventory of frozen foundation hunks plus the #257 repair on the same active branch. Preserve WS-03 implementation/compatibility tests except the two named package inventory expectations; provider and WS-17 installation scopes remain theirs. #241/#242/#253 stay immutable inputs. Claim landing precedes any new broader source edit; owner conflicts return for coordination. Exact combined source review/CI precede serial integration. No model change, live inference, installation or activation is authorized. |
 | CX-27 | WS-17 acceptance repair shares `pipeline.py` and potentially task cancellation/deduplication in `jarvis/agents/delegate.py` with active WS-05 subscription retirement. | Larry approved complete acceptance repair 2026-10-21; Codex sessions coordinate through parent | WS-05 retains all provider/runtime/authentication/model-access/billing changes. WS-17 may change only existing weather/request/console adapters and reporting; the committed WS-05 handoff in `504f911` permits acceptance delegate/Base/Registry edits, and `763bfe1` retains WS-05 provider-selection constructors. Reproduce before changing focus semantics. Parent reconciles final integration; do not deploy before migration readiness or concurrently with another release. No other ownership changes. Parent/acceptance confirmed the source-policy-only handoff on 2026-10-21: memory prompt assembly, accepted input/assistant appends, direct-tool result policy transport, clipboard/late/deferred injection and history rewriting; WS-05 may add per-run Base policy export and Delegate immediate/late policy transport while preserving stop-command parsing, pending-task controls/deduplication, terminal callbacks, weather-reuse checks, request identity and ContextVar restoration. Registry remains unchanged unless a new gap is reported. WS-17 source stays frozen; test a separate combined preview. No transfer of WS-17 weather/foreground/cancellation ownership. |
