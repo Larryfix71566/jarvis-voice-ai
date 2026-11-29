@@ -172,6 +172,49 @@ Historical snapshot of who was working on what (2026-10-28 handoffs): moved to t
 
 </details>
 
+<details id="ws-44">
+<summary>WS-44 — Voice latency and local speech · Claude</summary>
+
+**Workstream:** Larry approved this row in his Claude Duet channel on 2026-11-29 at 21:49:16 UTC with "Yes to both". He was answering two questions: whether the merged plan should live in the release closure plan (as §10) with a new row WS-44, and whether local speech should run as its own process. He asked for the merged plan at 17:45:56 UTC ("prioritize the items in this latest review and the change from elevenlabs to local voice handling"). At 17:47:51 he chose a preset voice first and cloning at the end, with the current voice captured before the switch; at 17:49:23 he chose emulating it from its saved settings if direct cloning is not possible.
+
+This row covers the work no other row held: capturing the `jarvis` voice; a TTS provider switch with local speech (Kokoro first, a cloned voice later) running as its own localhost process with its own Python environment; making the turn-end silence window a setting, with its measurement and the later turn-end change; the cloning bake-off; and, last, removing the ElevenLabs code.
+
+The bridge fix for missing replies stays in WS-40. Filler and split routing stay in WS-42, streaming in WS-43. Under §0 rule 14 this block keeps systems from overlapping; it is not exclusive.
+
+- **Owner:** `claude`
+- **Status:** claimed 2026-11-29; the plan (release closure plan §10) and the §3 reservations landed via this PR.
+- **Implemented by:** Claude
+- **Remaining work / acceptance:**
+  - Day 1 (closure plan §10.2):
+    - Item B: the voice capture is saved and backed up off the Mac.
+    - Item D: Kokoro is measured on the Mac (go or no-go).
+    - Item F: the stop-window key and its measurements.
+    - Item E: local speech behind `JARVIS_TTS_PROVIDER`, passing its Mac check.
+  - Later (§10.4 rows 1, 2, 9, 10, 11, 15):
+    - ElevenLabs switched off by flag;
+    - turn-end option (b);
+    - the cloning bake-off and the cloned voice in the loop;
+    - the ElevenLabs code removed;
+    - local speech-to-text only if Larry asks.
+  - Larry decides §10.7.
+- **Model version:** Claude Fable 5.2 (plan draft), Claude Opus 5.5 (plan check, review), Claude Sonnet 5.5 (implementation)
+- **Where:** the plan and the §3 reservations landed via this docs PR into `main` (from claude/project-thread-cco1kk). Code PRs go into `next` on `claude/ws44-…` branches, each named here when it opens.
+- **Plan:** [release closure plan §10](docs/plans/MORTIMER_RELEASE_CLOSURE_PLAN.md#10-program-sequence-from-2026-11-29-ws-44)
+- **Scope:**
+  - new `jarvis/bot/providers.py`;
+  - a new local speech service and its own requirements file (new directory under `services/`);
+  - in `jarvis/bot/pipeline.py`, only the TTS construction block, the usage-watcher TTS provider and model literals, the `voice/set` handler's TTS lines, and the VAD stop-window lines (not the voice LLM block, which WS-40 holds, and not the hand-off block, which WS-42 holds);
+  - `jarvis/bot/voice_switch.py`;
+  - the TTS fields in `jarvis/config.py`, `scripts/check_env.py` and `.env.example` (shared with WS-40, CX-30);
+  - the speech job in `scripts/launchd_gen.py`;
+  - later `scripts/tts_ab.py` (new);
+  - tests `tests/unit/test_providers.py` (new), and the TTS cases in `test_config.py`, `test_voice_switch.py` and `tests/integration/test_bot_wiring.py`.
+  - Not in scope until §10.4 row 11 (ElevenLabs code removal): Swift sources, `config/voices.yaml`, `scripts/sync_voices.py`, `jarvis/status/`, `jarvis/vault.py`.
+- **Next step:** claude: item F (stop-window key and `vad_stop` log line) and item E (provider switch and local speech process) as PRs into `next`; write the item B voice-capture block and the item D Kokoro measurement block for the Mac. larry: run the day-1 sitting (closure plan §10.3).
+- **Updated:** 11-29 (row added with the plan)
+
+</details>
+
 <details id="ws-43">
 <summary>WS-43 — Voice streaming and a pre-started Claude CLI · Claude</summary>
 
