@@ -182,6 +182,12 @@ def assistant(message_id, *blocks):
     return line({"type": "assistant", "message": {"id": message_id, "content": list(blocks)}})
 
 
+def message_end():
+    return b"".join(line({"type": "stream_event", "parent_tool_use_id": None, "event": event})
+                    for event in ({"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+                                  {"type": "message_stop"}))
+
+
 TOOL_USE = {"type": "tool_use", "id": "call", "name": "mcp__mortimer__fixture", "input": {}}
 
 
@@ -469,8 +475,10 @@ async def test_second_request_for_an_unfinished_stream_is_refused(cli):
 
 
 async def test_streamed_tool_round_keeps_the_session_suspended(cli):
+    # A streamed message ends with message_delta and message_stop; the tool
+    # batch is published there (WS-40 item A), as the real CLI sends them.
     cli.script = [delta("One moment."), assistant("msg_1", {"type": "text", "text": "One moment."}),
-                  assistant("msg_1", TOOL_USE)]
+                  assistant("msg_1", TOOL_USE), message_end()]
     client = T.ClaudeSubscriptionToolClient(MODEL)
     generator = await client.execute_request(request(), route(), args(user="hi"))
     response, events = await drain_stream(generator)
