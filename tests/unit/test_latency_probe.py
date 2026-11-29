@@ -129,3 +129,31 @@ def test_acceptance_rejects_duplicate_conflicting_and_out_of_order_audio():
     ):
         with pytest.raises(ValueError):
             parse_acceptance("\n".join((complete, useful, extra)))
+
+
+VAD_LOG = """\
+TURN vad_stop->first_audio = 3100ms
+TURN user_end->first_audio = 700ms
+TURN vad_stop->first_audio = 2900ms
+"""
+
+
+def test_vad_stop_metric_reads_only_the_new_line():
+    buckets = parse_latencies(VAD_LOG, metric="vad_stop")
+    assert buckets["non-delegated"] == [3100, 2900]
+    assert parse_latencies(VAD_LOG)["non-delegated"] == [700]
+
+
+def test_vad_stop_metric_refuses_budget_flags(tmp_path, capsys):
+    from scripts.latency_probe import main
+
+    log = tmp_path / "bot.log"
+    log.write_text(VAD_LOG)
+    assert main(["p", "--metric", "vad_stop", "--budget", str(log)]) == 2
+    assert main(["p", "--metric", "vad_stop", str(log)]) == 0
+    assert "non-delegated" in capsys.readouterr().out
+
+
+def test_vad_stop_table_has_no_pass_line():
+    table = render_table(parse_latencies(VAD_LOG, metric="vad_stop"), targets=False)
+    assert "OK" not in table and "MISS" not in table

@@ -1425,6 +1425,11 @@ PLACE_KEYTERM_MAX = 12
 _PLACE_WORD_RE = re.compile(r"\b[A-Z][a-z]{3,}\b")
 
 
+def vad_stop_secs(settings: Any) -> float:
+    """Turn-end silence window handed to the Silero VAD (WS-44 item F)."""
+    return float(getattr(settings, "jarvis_vad_stop_secs", 2.5))
+
+
 def place_keyterms(facts: list[dict]) -> list[str]:
     """Capitalized place words from Larry's durable place facts, in key
     order, de-duplicated, capped. Never the current location (D-L6)."""
@@ -2277,7 +2282,10 @@ def build_pipeline(
         # D-010). Turn end is decided by pipecat's TurnAnalyzer on VAD stop,
         # so the VAD stop window is the lever — Flux EOT only finalizes
         # transcripts, which accumulate harmlessly mid-turn.
-        VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=2.5))),
+        # WS-44 item F: the 2.5 default is now JARVIS_VAD_STOP_SECS
+        # (jarvis/config.py validates 0.3-5.0; 0.2 and below split turns).
+        VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(
+            stop_secs=vad_stop_secs(settings)))),
     ]
     if speaker_tap is not None:
         pipeline_steps.append(speaker_tap)

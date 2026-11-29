@@ -36,6 +36,7 @@ import re
 import sys
 
 TURN_RE = re.compile(r"TURN user_end->first_audio = (\d+)ms")
+VAD_TURN_RE = re.compile(r"TURN vad_stop->first_audio = (\d+)ms")
 AGENT_RE = re.compile(r"\[AGENT\]")
 
 P50_NON_DELEGATED_TARGET_MS = 1200
@@ -54,14 +55,19 @@ def percentile(values: list[int], pct: float) -> float | None:
     return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
 
 
-def parse_latencies(text: str) -> dict[str, list[int]]:
-    """Split user_end->first_audio latencies into delegated/non-delegated."""
+def parse_latencies(text: str, metric: str = "user_end") -> dict[str, list[int]]:
+    """Split first_audio latencies into delegated/non-delegated.
+
+    ``metric`` picks the TURN line: ``user_end`` (default, unchanged) or
+    ``vad_stop`` (WS-44 F: includes the VAD stop_secs silence window).
+    """
+    pattern = VAD_TURN_RE if metric == "vad_stop" else TURN_RE
     buckets: dict[str, list[int]] = {"delegated": [], "non-delegated": []}
     turn_delegated = False
     for line in text.splitlines():
         if AGENT_RE.search(line):
             turn_delegated = True
-        match = TURN_RE.search(line)
+        match = pattern.search(line)
         if match:
             key = "delegated" if turn_delegated else "non-delegated"
             buckets[key].append(int(match.group(1)))
@@ -130,7 +136,7 @@ def fmt(value: float | None) -> str:
     return "-" if value is None else f"{value:.0f} ms"
 
 
-def render_table(buckets: dict[str, list[int]]) -> str:
+def render_table(buckets: dict[str, list[int]], targets: bool = True) -> str:
     overall = buckets["delegated"] + buckets["non-delegated"]
     rows = [
         ("non-delegated", buckets["non-delegated"],
@@ -143,6 +149,8 @@ def render_table(buckets: dict[str, list[int]]) -> str:
         p50 = percentile(values, 50)
         p90 = percentile(values, 90)
         flags = []
+        if not targets:  # WS-44 F: vad_stop is evidence only, no pass line
+            p50_target = p90_target = None
         if p50_target is not None:
             flags.append(
                 f"p50 {'OK' if p50 is not None and p50 <= p50_target else 'MISS'}"
@@ -191,8 +199,15 @@ def main(argv: list[str]) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--budget", action="store_true", help="legacy first-audio CI budget")
     mode.add_argument("--acceptance", action="store_true", help="strict labeled audible-reply budget")
+    parser.add_argument("--metric", choices=("user_end", "vad_stop"), default="user_end",
+                        help="TURN line to report (vad_stop = WS-44 F evidence, no pass line)")
     parser.add_argument("logfile", nargs="?", help="input path (default stdin)")
     args = parser.parse_args(argv[1:])
+
+    if args.metric == "vad_stop" and (args.budget or args.acceptance):
+        print("--metric vad_stop is evidence only; no budget exists for it yet",
+              file=sys.stderr)
+        return 2
 
     if args.logfile:
         with open(args.logfile, encoding="utf-8") as handle:
@@ -210,8 +225,8 @@ def main(argv: list[str]) -> int:
         print(render_acknowledgements(acknowledgements))
         print("\nFirst useful audible reply (acceptance budget)")
     else:
-        buckets = parse_latencies(text)
-    print(render_table(buckets))
+        buckets = parse_latencies(text, args.metric)
+    print(render_table(buckets, targets=args.metric != "vad_stop"))
 
     if args.budget or args.acceptance:
         all_pass, violations = enforce_budget(buckets)
