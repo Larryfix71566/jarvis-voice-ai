@@ -107,6 +107,11 @@ class Settings(BaseSettings):
     # deployment's user.
     jarvis_units: str = "imperial"
 
+    # WS-44 item F: seconds of silence the Silero VAD waits before declaring
+    # the user stopped (DEVIATIONS.md D-010). 2.5 is today's behaviour;
+    # validated to 0.3-5.0 below.
+    jarvis_vad_stop_secs: float = 2.5
+
     # WS-39 — Mortimer's tone with the user: "playful" (dry humor and
     # sarcasm allowed) | "formal" (restores the pre-WS-39 persona).
     jarvis_personality: str = "playful"
@@ -235,6 +240,18 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"JARVIS_TIMEZONE is not a valid IANA timezone: {v!r}"
             ) from exc
+        return v
+
+    @field_validator("jarvis_vad_stop_secs")
+    @classmethod
+    def _vad_stop_secs_in_range(cls, v: float) -> float:
+        # DEVIATIONS.md D-010: pipecat's own 0.2 s default split a 2 s
+        # mid-sentence pause into two turns. Refuse that region outright.
+        if not (0.3 <= v <= 5.0):
+            raise ValueError(
+                f"JARVIS_VAD_STOP_SECS must be between 0.3 and 5.0 seconds, "
+                f"got {v!r} (0.2 and below splits turns, see DEVIATIONS.md D-010)"
+            )
         return v
 
     @field_validator("jarvis_units")

@@ -11,6 +11,8 @@ Two pieces:
   prints every finalized user transcription with a timestamp and appends it to
   the conversations table, and prints the Phase 5 latency line:
     - TURN user_end->first_audio = <ms>   (first outbound audio of the turn)
+    - TURN vad_stop->first_audio = <ms>   (WS-44 F: clock starts at the VAD's
+      stop verdict, so the stop_secs silence window is inside the number)
   pipecat 1.4's LLMUserContextAggregator CONSUMES TranscriptionFrame instead of
   forwarding it downstream, so a processor placed after the LLM never sees user
   transcripts. The same routing reality applies to first_audio: TranscriptLogger
@@ -36,6 +38,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -131,6 +134,10 @@ class TranscriptObserver(BaseObserver):
         self._on_consent = on_consent
         self._turn_start: float | None = None
         self._audio_logged_for_turn = False
+        # WS-44 item F: clock from the VAD's own stop verdict (both STT
+        # providers emit it), so the silence window is inside the number.
+        self._vad_stop: float | None = None
+        self._vad_stop_frame_id: int | None = None
         self._user_buffer: list[str] = []
 
     async def on_push_frame(self, data: FramePushed) -> None:
@@ -169,7 +176,21 @@ class TranscriptObserver(BaseObserver):
                     _persist(self._session_id, "user", text)  # P1
             return
 
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
+            # Latest VAD stop wins: a mid-turn pause that restarts speech
+            # re-arms the clock (the line is single-shot per VAD stop).
+            # The observer sees one frame once per downstream hop; only the
+            # first sighting (nearest the VAD) starts the clock.
+            if frame.id != self._vad_stop_frame_id:
+                self._vad_stop_frame_id = frame.id
+                self._vad_stop = time.perf_counter()
+            return
+
         if isinstance(frame, OutputAudioRawFrame):
+            if self._vad_stop is not None:
+                vad_ms = int((time.perf_counter() - self._vad_stop) * 1000)
+                self._vad_stop = None
+                print(f"TURN vad_stop->first_audio = {vad_ms}ms", flush=True)
             # First outbound audio of the turn (Phase 5 first_audio latency).
             # The frame is observed once per downstream hop; the flag keeps the
             # TURN line single-shot per turn.
