@@ -1,6 +1,7 @@
 # Mortimer release closure plan: acceptance on main, new interface on `next`
 
 - **Status:** adopted 2026-11-11 (#327). The freeze is WS-33 and the WS-17 combined-source review claim. The three lanes are rows WS-34 (Claude), WS-35 (Codex) and WS-36 (Kimi), approved by Larry on 2026-11-11 (decision 6) and on `main` since #329. **2026-11-18: Mortimer is non-production; the freeze is lifted and acceptance moves to the enhanced build from `next`** (ROADMAP.md §0 rule 15).
+- **2026-11-29:** §10 adds the program sequence for all open work, led by voice latency, the missing replies and local speech (row WS-44; Larry, 21:49:16 UTC, "Yes to both").
 - **Source of truth:** this file. The Claude Doc "Mortimer combined implementation plan" in Larry's account mirrors it; when they differ, this file wins (ROADMAP.md §0 rule 11 still ranks ROADMAP.md above it).
 - **Built at:** `origin/main` `4e58eaa`; checked again at `b9024ed` (2026-11-11, after #322 and #324). Line numbers below are from those commits.
 - **Written by:** Claude (Opus), from Claude's 2026-11-10 deep review, the 2026-11-10 interface review and mockups, ROADMAP.md and AGENTS.md.
@@ -160,6 +161,128 @@ Decision 1 (freeze with `next`) is Larry's 01:58:16 answer. Larry answered decis
 - That a typed request can reuse the bot's context-injection path (`jarvis/bot/late_result.py`, `pipeline.py` line 1581) as a real user turn with transcript and sensitive-turn handling intact (a C7-py unit test).
 - Every size and day count in §5.
 - What causes the `PhoneRemoteAuthority` failure (F1 investigates).
+
+## 10. Program sequence from 2026-11-29 (WS-44)
+
+This section orders all open Mortimer work. Its first priority is voice latency, the missing voice replies, and the move from ElevenLabs to local speech. Every other piece keeps its own row and plan; this section only sequences it. The voice work that had no row (the TTS provider switch, the turn-end wait and local speech) belongs to row WS-44, whose Plan field points here.
+
+Source analysis, kept outside the repo in Larry's Claude Duet project files:
+- `mortimer/arch-review-2026-11-29/ARCH_REVIEW_VOICE_LATENCY_2026-11-29.md` ("the review"), with `log-evidence.md` beside it.
+- `mortimer/unified-plan-2026-11-29/MORTIMER_UNIFIED_PLAN_2026-11-29.md` ("the full draft"), which holds the long-form evidence, quotes and file references.
+
+This section is the plan of record. Where the two differ, this section wins. Line numbers below are from `next` `228f850`. The full draft was written by Claude Fable 5.2 and checked against the repo by Claude Opus 5.5.
+
+### 10.1 Larry's direction (UTC, Claude Duet channel)
+
+- 2026-11-29 17:45:56: "Ok let's take this review and create an implementation plan but I want the new plan to consider and incorporate any existing plans that we have. I want all work merged intelligently into one cohesive plan. I want to prioritize the items in this latest review and the change from elevenlabs to local voice handling since we want that done by tomorrow."
+- 17:47:51: "We can start with the preset voice for quick implementation knowing we will clone the voice in the end. I would say let's take what we need for the cloining before we change to the preset voice"
+- 17:49:23: "If we can't clone directly then let's take current settings that make the voice sound like it does so that we can emulate it for our implementation"
+- 21:49:16: "Yes to both". This answered two questions: should this plan live here with a new row WS-44, and should local speech run as its own process with its own Python environment rather than bumping numpy in the bot's environment?
+
+### 10.2 What day 1 (Monday 2026-11-30) delivers, and what it does not
+
+There is room for one deploy in a day: the deploy runs the full Swift and Python suites, which takes 20 to 40 minutes. So day 1 is a few small PRs into `next`, Larry merges them, he deploys once, and then runs the Mac steps in one sitting (§10.3).
+
+**ElevenLabs is not switched off on day 1.** No TTS switch exists in the code yet. Kokoro needs numpy 2, while `requirements-lock.txt` pins `numpy==1.26.4`. And in the cloud container Kokoro was slower to first audio than ElevenLabs is on the Mac. ElevenLabs stays as the fallback until local speech passes its Mac check; its code is removed only after the cloned voice is in (§10.4, rows 1 and 11).
+
+| Item | Row | Fits day 1 | What it is | Pass check on the Mac |
+|---|---|---|---|---|
+| A | WS-40 | yes, PR | Fix the bridge so it accepts a second tool call from the same assistant reply. Today `jarvis/subscription_tools.py` (around `:600-607`) refuses it when `self.pending` is non-empty, and `jarvis/bot/subscription_llm.py` (`:498-500`) then pushes only an error frame. Keep every other refusal: unknown name, bad or repeated id, bad arguments, the 32-call cap, and identical name plus arguments. Log which condition fired. On any failed voice request, speak one fixed sentence (`TTSSpeakFrame`, no model in the path). Add a unit test for two tool events in one message, and one for the spoken failure line. No new key. | One request that needs two specialists gets one spoken answer, two `subagent_done` lines and no voice errors |
+| B | WS-44 | yes, no PR | Capture the `jarvis` voice before anything is switched. Save: its id and settings (`config/voices.yaml` `jarvis` entry; `eleven_flash_v2_5`, stability 0.5, similarity_boost 0.75 from `jarvis/bot/pipeline.py`); the raw JSON of `GET /v1/voices/<id>` and `/v1/voices/<id>/settings` (its `category` says whether this is a Voice Design voice); reference clips, each with a transcript file (two of 3-5 s, two of 10-20 s, two of about 30 s); and the 8 A/B sentences. Keep the original bytes plus a 24 kHz mono 16-bit WAV copy of each. Saved to `~/MortimerVoiceReference/<date>/` on the Mac, outside the repo, and backed up off the Mac. Claude writes the script; Larry runs it. | Every clip plays and has a transcript; both JSON files are saved; there is a copy off the Mac |
+| C | WS-43 | yes, flags only | Turn on streaming and the pre-started CLI. The keys are already reserved: `JARVIS_VOICE_STREAMING_ENABLED=1` and `JARVIS_VOICE_EFFORT=low`. The CLI arguments change, so a new voice tool receipt is needed. | Receipt exits 0; no voice errors; talking over a reply does not break the next turn; median first audio is lower than the baseline taken earlier in the same sitting |
+| D | WS-44 | yes, no PR | Measure Kokoro on the Mac in a throwaway venv: list the voices, synthesize "One moment." and the 8 sentences with a British male preset, record time to first audio and real-time factor, and watch CPU. | Go if first audio for a short opening sentence is about 0.4 s or less and the real-time factor is well under 1. The 0.4 s line is a proposal; Larry can set it |
+| E | WS-44 | stretch | Run local speech as its own process (§10.5), with a thin TTS client in the bot behind `JARVIS_TTS_PROVIDER` (default `elevenlabs`). Reuse the design in `MORTIMER_LOCAL_VOICE_AND_MINI_PLAN.md` L1, L2, L5, L13 and Step 5: one factory module `jarvis/bot/providers.py`, the only place the switch is read, and the ElevenLabs key required only when the provider is `elevenlabs`. The default local voice is the preset chosen in D, not `af_heart`. `set_voice` does nothing while Kokoro is active. No Swift change. | All 13 turns are heard; no voice errors; barge-in still stops speech; first audio is within what item D accepted |
+| F | WS-44 | measure only, small PR | Make the turn-end silence window a setting, `JARVIS_VAD_STOP_SECS` (default 2.5, so nothing changes until it is set). Add the `TURN vad_stop->first_audio` log line designed in LOCALVOICE, because today's clock starts after the wait. Rebuild the D-010 two-phrase test clip (exactly 2.000 s gap) with `say` and `ffmpeg`, then run it plus 10 normal turns at 2.5, 1.2 and 0.8 s. Never 0.2 s (`DEVIATIONS.md` D-010). | No pass line on day 1; this is the evidence for the turn-end decision |
+
+Day-1 PRs in merge order:
+1. This docs PR, into `main`.
+2. Item A, into `next`.
+3. Item F, into `next`.
+4. Item E, into `next`, only if green.
+
+Claude Sonnet 5.5 threads build A, E and F; plans and reviews use Claude Opus 5.5 or Fable 5.2. Nobody reviews their own PR; review before merge is optional.
+
+### 10.3 The day-1 Mac sitting (outline; exact paste blocks are given on the day)
+
+1. **From the phone, before the sitting:** revoke the retired Anthropic, OpenAI, Moonshot and DeepSeek keys, using `revoke-paid-keys-checklist-2026-11-28.md`. Leave OpenRouter.
+2. **On the current build `0f72008`:**
+   - Run the voice capture (item B), first, so it cannot be forgotten.
+   - Run the Kokoro measurement (item D), which decides go or no-go for item E.
+   - Back up `.env` and the vault.
+   - Run C5 and C6 (the 13 turns and the latency probe, which give the buffered baseline) if they have not already been done.
+   - Run the last-look checks 1 to 11.
+   - Do three quick reads from the review: is pre-start on, did "One moment" play, and how long the CLI identity check takes.
+3. **Deploy `next` once,** at the commit holding item A (and F and E if they merged), using the method in `redeploy-after-pr422.md` §1. Then make the first turn and check the receipt.
+4. **On the new build:** run item A's check. Then remove the retired key names from `.env` and the vault, restart, and run `check_env` and the subscription probe.
+5. **One flag at a time, each followed by a receipt and a measurement:**
+   - streaming (item C);
+   - the stop-window runs (item F);
+   - Kokoro (item E), if step 2 was a go.
+   Then decide what stays on overnight.
+
+### 10.4 After day 1, in order
+
+| # | Work | Row |
+|---|---|---|
+| 1 | Finish item E if it slipped. Then switch ElevenLabs off on the Mac, flag only, once E passes; the key stays in the vault until cloning is settled. | WS-44 |
+| 2 | Turn-end option (b): a short wait, plus merging a follow-on utterance into the same turn if Larry speaks again before the reply starts. Built behind `JARVIS_VAD_STOP_SECS`; measured on the D-010 clip plus 10 live turns. Option (c), letting Deepgram Flux end the turn, is dropped: per D-010 it also split on the 2 s pause. | WS-44 |
+| 3 | A code-side filler line as soon as a delegation starts; today only the model ever says "One moment". | WS-42 |
+| 4 | Cache the per-turn CLI identity check (`jarvis/subscription_tools.py`, around `:153-169`). | WS-40 |
+| 5 | Split routing: single-specialist requests go straight to `delegate_task`, `hand_off` is used only for multi-step requests, and the orchestrator's CLI is pre-started. This is a new tool menu, so it needs new receipts, and it is a design change to option B, recorded in WS-42's plan. | WS-42 |
+| 6 | Measure the router model over 10 delegated turns. Stay on CLI 2.1.291 this week with a model that runs on it; Fable 5.2 needs CLI 2.1.321 or later, which voids every receipt, so treat the CLI bump as its own step with WS-41. | WS-42 |
+| 7 | The rest of WS-40: confirm the keys are revoked; settle spoken-password guard decisions 1 to 4; fix the missing `JARVIS_SERVICE_TOKEN` for mcp-web, mcp-apps and mcp-selfedit. | WS-40 |
+| 8 | WS-41 Mac proof: C6, then the 06:30 job and its spoken notice. | WS-41 |
+| 9 | Cloning bake-off: Pocket TTS against Qwen3-TTS 0.6B on the Mac, using the day-1 reference clips and the 8 sentences. Measure time to first audio, real-time factor and peak memory, then run the blind A/B. `scripts/tts_ab.py` is built first. | WS-44 |
+| 10 | Put the winning cloned voice behind the same provider key, served by the same speech process. Add a per-voice reference field in `config/voices.yaml` so `set_voice` works again. No pipecat upgrade is needed. | WS-44 |
+| 11 | Remove the ElevenLabs code (about 39 files, plus `sync_voices.py`, Swift `AppMessage`/`JarvisConfig`, `status/providers.py`, `vault.py`, `model_prices.yaml` and the tests). Only after row 10, or after Larry accepts a preset voice for good. Needs an app rebuild. | WS-44 |
+| 12 | Acceptance sittings 1 and 2, the rewritten UI boxes and C10. Held until rows 1 to 6 are in, so the build under test stops moving; only last-look checks run before then. | WS-09, WS-10, WS-11, WS-35 |
+| 13 | The remaining closure-lane items (§4). | WS-34, WS-35, WS-36 |
+| 14 | Merge `next` into `main` once acceptance closes (§2). | — |
+| 15 | Local speech-to-text, only if the rule becomes "no metered bills at all". Deepgram takes 0.26 to 0.52 s and is not the bottleneck. | WS-44 |
+| 16 | WS-27, WS-30 and the backlog are unchanged. | their rows |
+
+### 10.5 Local speech runs as its own process (decided 21:49:16)
+
+The bot's environment keeps `numpy==1.26.4`. Local speech runs as a separate localhost service with its own Python environment and its own numpy 2. The bot reaches it through a thin TTS client.
+
+The reasons:
+- With the flag off, nothing else changes.
+- A failure is undone by turning the flag off, not by rolling back the day's deploy.
+- The same socket can later serve Pocket TTS or Qwen3-TTS without a pipecat upgrade.
+
+Reserved in ROADMAP.md §3: port `7863`, launchd label `com.mortimer.speech`, `JARVIS_TTS_PROVIDER`, `JARVIS_LOCAL_TTS_VOICE` and `JARVIS_VAD_STOP_SECS`.
+
+A throwaway CI branch that bumps numpy in the bot's environment may be run for information only; it is never merged as part of this plan.
+
+### 10.6 What this section supersedes
+
+| Plan or run list | Effect |
+|---|---|
+| The 2026-11-29 review | Absorbed: fixes 1 to 8 are items A, C, E and F, and §10.4 rows 2 to 6. |
+| `MORTIMER_LOCAL_VOICE_AND_MINI_PLAN.md` (backlog T3) | Partly replaced. Its non-goal 1 and R7 ("TTS stays ElevenLabs"), the `af_heart` default, the six-of-eight A/B as the gate for leaving ElevenLabs, and the assumption that local speech waits for the Mac mini are replaced. Still used as the design reference: L1, L2, L5, L13, Step 5, the `vad_stop` line, and §8 D. Unchanged: the local LLM, Whisper, relocation and hardware sizing. |
+| `MORTIMER_PLATFORM_ROADMAP.md` R7 and T3.4 | Replaced by Larry's direction that ElevenLabs goes. |
+| `MORTIMER_ORCHESTRATION_SPLIT_DESIGN_2026-11-23.md` (WS-42) | Amended: option B stays, routing narrows to multi-step requests only, and the filler and pre-start are added. |
+| Voice-cloning shortlist (2026-11-27) and its Codex review prompt | Absorbed into §10.4 rows 9 and 10. Its line "Kokoro is wired behind `JARVIS_TTS_PROVIDER`" is wrong: at `228f850` the code has no such key and no Kokoro import. |
+| Mac run lists `deploy-next-e655fbe-2026-11-24.md` parts C and D1, `c5-c6-after-c3`, `last-look-checks-after-c5-c6`, `revoke-paid-keys-checklist`, `redeploy-after-pr422.md` §1 | Absorbed into §10.3, wording unchanged. |
+| Voice model bench, voice evaluation protocol, model-selection test plan | Unchanged, at lower priority: the review found model choice moves replies by only about 0.3 s. |
+
+### 10.7 Open decisions (recommendations in brackets)
+
+1. Which cloning model? Pocket TTS or Qwen3-TTS 0.6B. [Decide by the bake-off on the Mac, not by published figures.]
+2. The router model and the CLI pin. [Stay on 2.1.291 this week; bump the CLI as one deliberate step.]
+3. Turn-end option. [(b), after the day-1 measurements; (c) dropped.]
+4. Where local speech runs. [TTS on the current Mac now, gated by item D. STT, the local LLM and relocation stay with the Mac mini.]
+5. Who owns a Voice Design voice, and whether ElevenLabs' use policy limits using output as a cloning reference. Both unclear: the policy page could not be read. [Capture anyway (item B). If cloning stays unclear, emulate: tune a Kokoro preset, or a blend of presets, against the saved settings and clips.]
+6. The pass line for item D. [About 0.4 s to first audio.]
+
+### 10.8 Not tested
+
+- Everything on the Mac: Kokoro's time to first audio, CPU use and sample rate there, streaming on a real CLI, and whether CLI 2.1.291 takes `--effort` together with `--include-partial-messages`.
+- Kokoro's preset names (check with `Kokoro.get_voices()`), and whether pipecat 1.4.0's `TTSService` takes a small custom subclass cleanly (item E's unit test with a fake server settles it).
+- Whether the four failures after 11:25 on 2026-11-29 were all the same bridge condition (item A's new log line settles it).
+- Whether Mortimer's suite passes under numpy 2 (not needed under §10.5).
+- Whether port `7863` is free on Larry's Mac (`lsof -i :7863` before first use).
+- Kokoro in the cloud container (4-core Xeon, not the Mac), kokoro-onnx 0.6.1 with numpy 2.4: first audio 0.31-0.37 s for a short phrase, 0.73-1.34 s for 50-95 character sentences, real-time factor 0.23-0.37. ElevenLabs's first audio on the Mac is 0.12-0.26 s.
 
 ## Progress log
 
