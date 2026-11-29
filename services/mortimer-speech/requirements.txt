@@ -1,0 +1,5 @@
+# Own environment for the local speech service (closure plan 10.5). It is NOT
+# the bot's environment: the bot pins numpy==1.26.4, Kokoro needs numpy 2.
+kokoro-onnx
+numpy>=2
+aiohttp>=3.9

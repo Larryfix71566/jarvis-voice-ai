@@ -21,6 +21,21 @@ TIMEOUT = 10
 
 REQUIRED_VARS = ["DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY"]
 
+
+def required_vars(env: dict[str, str]) -> list[str]:
+    """REQUIRED_VARS, minus the ElevenLabs key when TTS is local (WS-44).
+    jarvis/bot/providers.py is the one reader of JARVIS_TTS_PROVIDER."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from jarvis.bot.providers import TTSConfigError, tts_provider
+
+    try:
+        provider = tts_provider(env)
+    except TTSConfigError:
+        return list(REQUIRED_VARS)  # bad value: keep the strict list
+    return [n for n in REQUIRED_VARS
+            if n != "ELEVENLABS_API_KEY" or provider == "elevenlabs"]
+
 # Larry 2026-11-23: these pay-per-token API keys are retired. Claude and
 # ChatGPT/Codex models run only on the subscriptions.
 RETIRED_KEY_VARS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "MOONSHOT_API_KEY"]
@@ -633,7 +648,7 @@ def main() -> int:
     report(v >= (3, 11), "Python >= 3.11", f"found {v.major}.{v.minor}.{v.micro}")
 
     # 2. Required env vars present
-    missing = [name for name in REQUIRED_VARS if not env.get(name)]
+    missing = [name for name in required_vars(env) if not env.get(name)]
     report(not missing, "Required env vars present",
            f"missing: {', '.join(missing)}" if missing else "all set")
 
@@ -663,6 +678,8 @@ def main() -> int:
             except Exception:
                 pass
         report(code == 200, "ElevenLabs reachable", detail)
+    elif "ELEVENLABS_API_KEY" not in required_vars(env):
+        report(True, "ElevenLabs reachable", "skipped (local speech selected)")
     else:
         report(False, "ElevenLabs reachable", "skipped (no ELEVENLABS_API_KEY)")
 

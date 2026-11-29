@@ -27,9 +27,21 @@ logger = logging.getLogger(__name__)
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-REQUIRED_ENV_VARS = ("DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")
+REQUIRED_ENV_VARS = ("DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")  # ELEVENLABS key: see _required_env_vars()
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+def _required_env_vars() -> tuple[str, ...]:
+    """REQUIRED_ENV_VARS minus the ElevenLabs key when TTS is local (WS-44)."""
+    from jarvis.bot.providers import TTSConfigError, tts_provider
+
+    try:
+        provider = tts_provider()
+    except TTSConfigError:
+        return REQUIRED_ENV_VARS
+    return tuple(n for n in REQUIRED_ENV_VARS
+                 if n != "ELEVENLABS_API_KEY" or provider == "elevenlabs")
 
 
 def expand_env_vars(value: str) -> str:
@@ -65,7 +77,18 @@ class Settings(BaseSettings):
 
     # Speech
     deepgram_api_key: str
-    elevenlabs_api_key: str
+    # WS-44: required only while JARVIS_TTS_PROVIDER is elevenlabs (the
+    # default); jarvis/bot/providers.py decides, these are raw values.
+    elevenlabs_api_key: str | None = None
+    jarvis_tts_provider: str = "elevenlabs"
+    jarvis_local_tts_voice: str | None = None
+    jarvis_local_tts_url: str | None = None
+
+    @model_validator(mode="after")
+    def validate_tts_provider(self):
+        from jarvis.bot.providers import check_tts_settings
+        check_tts_settings(self)
+        return self
 
     # Skills (optional -> degraded mode)
     tavily_api_key: str | None = None
@@ -298,7 +321,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
     try:
         settings = Settings(**kwargs)
     except Exception as exc:
-        missing = [name for name in REQUIRED_ENV_VARS if not os.environ.get(name)]
+        missing = [name for name in _required_env_vars() if not os.environ.get(name)]
         hint = (
             f" Missing required environment variables: {', '.join(missing)}."
             if missing
