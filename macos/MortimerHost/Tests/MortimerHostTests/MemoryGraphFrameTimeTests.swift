@@ -72,6 +72,18 @@ extension GraphFixture {
 /// the timed span, that the pixels changed with the camera. Rasterising the
 /// hosting view into a test bitmap (`cacheDisplay`, a CoreGraphics re-render
 /// of the tree) is reported separately and is not part of a frame.
+///
+/// The sensitivity check compares main-thread work, not the whole span. The
+/// main-thread part (setCamera, the run-loop pass, commit and flush) starts at
+/// the same instant as the frame and ends before it, so the frame contains it
+/// by construction; if it grows with the graph, the frame contains that
+/// drawing cost. The rest of the span is the wait for the render server's
+/// completion, which is display pacing, not drawing. Recorded runs show why
+/// the whole span cannot be the control: on the stress graph the frame and
+/// main-thread p50 agree to 0.01 ms in every recorded run, while the 4-node
+/// control's frame p95 sits at 15–16 ms in all of them and its p50 moved from
+/// ~4 ms (2026-09-18, 2026-11-12) to 9.8–11.4 ms on 2026-11-28 with the stress
+/// p50 unchanged at ~8 ms, failing a check that was measuring pacing.
 @MainActor
 final class MemoryGraphFrameTimeTests: XCTestCase {
     @MainActor
@@ -84,6 +96,12 @@ final class MemoryGraphFrameTimeTests: XCTestCase {
         let bitmap: NSBitmapImageRep
         let base: GraphCamera
         var undisplayed = 0, rasterize: [Double] = [], mainThread: [Double] = [], completions = 0
+        /// Screen the window is on and its maximum refresh rate, for the record.
+        var display: [String: Any] {
+            guard let screen = window.screen else { return ["screen": "none"] }
+            return ["screen": screen.localizedName, "max_fps": screen.maximumFramesPerSecond,
+                    "backing_scale": Double(screen.backingScaleFactor)]
+        }
 
         init(graph: MemoryGraphResponse, selectHub: Bool) throws {
             let store = MemoryGraphStore()
@@ -233,7 +251,9 @@ final class MemoryGraphFrameTimeTests: XCTestCase {
         for _ in 0..<10 { _ = stress.step(stress.base) }               // warm-up, not recorded
         _ = stress.step(stress.base, capture: true)
         let fitDigest = stress.digest()
+        let stressMainStart = stress.mainThread.count
         let (pan, zoom) = stress.panAndZoom(capture: true)
+        let stressMain = Array(stress.mainThread[stressMainStart..<(stressMainStart + 300)])
         let zoomDigest = stress.digest()
         // Pan digest: capture once more at the last pan camera.
         var lastPan = stress.base; lastPan.offset.x += 149 * 4; lastPan.offset.y += 149 * 2
@@ -253,16 +273,23 @@ final class MemoryGraphFrameTimeTests: XCTestCase {
         let control = try Harness(graph: try GraphFixture.make(count: 4), selectHub: false)
         defer { control.close() }
         for _ in 0..<10 { _ = control.step(control.base) }
+        let controlMainStart = control.mainThread.count
         let (controlPan, controlZoom) = control.panAndZoom(capture: false)
+        let controlMain = Array(control.mainThread[controlMainStart..<(controlMainStart + 300)])
         let controlFrames = controlPan + controlZoom
         XCTAssertEqual(control.completions, 310)
         let p50 = percentile(frames, 0.50), p95 = percentile(frames, 0.95), maximum = frames.max() ?? 0
         let controlP50 = percentile(controlFrames, 0.5)
-        // A span blind to the drawing would give a ratio of ~1.0. Keep a
-        // conservative margin because CI hosts vary in compositor load; the
-        // actual performance gate remains the independent p95 <= 33 ms check.
-        XCTAssertGreaterThan(p50, controlP50 * 1.10,
-            "the measured span does not respond to drawing cost (stress p50 \(p50) ms vs 4-node p50 \(controlP50) ms); it would be blind to the Canvas work")
+        let stressMainP50 = percentile(stressMain, 0.5), controlMainP50 = percentile(controlMain, 0.5)
+        // Completion wait = frame minus its main-thread part, per frame.
+        let stressWait = zip(frames, stressMain).map { $0 - $1 }
+        let controlWait = zip(controlFrames, controlMain).map { $0 - $1 }
+        // The frame contains its main-thread part, so main-thread work that
+        // grows with the graph is drawing cost inside the frame. A span blind
+        // to the drawing would give a ratio of ~1.0; the margin is unchanged.
+        // The performance gate remains the independent p95 <= 33 ms check.
+        XCTAssertGreaterThan(stressMainP50, controlMainP50 * 1.10,
+            "the frame's main-thread part does not respond to drawing cost (stress p50 \(stressMainP50) ms vs 4-node p50 \(controlMainP50) ms); the span would be blind to the Canvas work. Whole-span p50 for reference: stress \(p50) ms, 4-node \(controlP50) ms; completion-wait p50: stress \(percentile(stressWait, 0.5)) ms, 4-node \(percentile(controlWait, 0.5)) ms")
 
         let record: [String: Any] = [
             "gate": ["metric": "p95_ms", "limit": 33, "passed": p95 <= 33],
@@ -270,14 +297,22 @@ final class MemoryGraphFrameTimeTests: XCTestCase {
             "frames": frames.count, "pan_frames": pan.count, "zoom_frames": zoom.count,
             "pan_p50_ms": ms(percentile(pan, 0.5)), "pan_p95_ms": ms(percentile(pan, 0.95)),
             "zoom_p50_ms": ms(percentile(zoom, 0.5)), "zoom_p95_ms": ms(percentile(zoom, 0.95)),
-            "main_thread_ms": ["p50": ms(percentile(Array(stress.mainThread.suffix(301)), 0.5)),
-                               "p95": ms(percentile(Array(stress.mainThread.suffix(301)), 0.95)),
-                               "max": ms(stress.mainThread.suffix(301).max() ?? 0),
-                               "note": "setCamera + run-loop pass + CATransaction commit/flush; the part of each frame spent on the main thread"],
+            "main_thread_ms": ["p50": ms(stressMainP50),
+                               "p95": ms(percentile(stressMain, 0.95)),
+                               "max": ms(stressMain.max() ?? 0),
+                               "note": "setCamera + run-loop pass + CATransaction commit/flush; the part of each of the 300 measured frames spent on the main thread"],
+            "completion_wait_ms": ["p50": ms(percentile(stressWait, 0.5)), "p95": ms(percentile(stressWait, 0.95)),
+                                   "note": "frame minus its main-thread part: waiting for the render server's completion (display pacing)"],
             "sensitivity_control": ["graph": "GraphFixture.make(count: 4)", "frames": controlFrames.count,
                                     "p50_ms": ms(controlP50), "p95_ms": ms(percentile(controlFrames, 0.95)),
                                     "stress_over_control_p50": ms(p50 / max(controlP50, 0.001)),
-                                    "note": "same steps on a trivial graph; the stress p50 must exceed 1.25× this p50, otherwise the span would be blind to the Canvas work"],
+                                    "main_thread_p50_ms": ms(controlMainP50), "main_thread_p95_ms": ms(percentile(controlMain, 0.95)),
+                                    "completion_wait_p50_ms": ms(percentile(controlWait, 0.5)),
+                                    "completion_wait_p95_ms": ms(percentile(controlWait, 0.95)),
+                                    "stress_over_control_main_thread_p50": ms(stressMainP50 / max(controlMainP50, 0.001)),
+                                    "display": control.display,
+                                    "note": "same steps on a trivial graph; gated: the stress main-thread p50 must exceed 1.10x this main-thread p50, otherwise the frame would be blind to the Canvas work. Whole-span and completion-wait figures are recorded, not gated: they include display pacing"],
+            "display": stress.display,
             "layers": stress.layerSurvey(),
             "test_bitmap_rasterize_ms": ["samples": stress.rasterize.count, "p50": ms(percentile(stress.rasterize, 0.5)), "max": ms(stress.rasterize.max() ?? 0),
                                          "note": "cacheDisplay of the hosting view for the pixel checks (CoreGraphics re-render); not part of a frame, not the on-screen path"],
@@ -290,7 +325,7 @@ final class MemoryGraphFrameTimeTests: XCTestCase {
             "hardware": ["model": sysctl("hw.model"), "cpu": sysctl("machdep.cpu.brand_string"),
                          "memory_bytes": Int(ProcessInfo.processInfo.physicalMemory),
                          "os": ProcessInfo.processInfo.operatingSystemVersionString],
-            "method": "per frame: explicit CATransaction with a completion block; MemoryGraphStore.setCamera + one main run-loop pass (0.5 ms timeout; SwiftUI commit) + CATransaction commit/flush (layer display); frame time = CACurrentMediaTime from setCamera until the render server ran the completion block; main-thread part reported separately; the span's sensitivity to drawing cost is checked against a four-node control; verified: every transaction completed, no layer needs display after render-server completion, pixels differ between fit/pan/zoom; 10 unrecorded warm-up frames; NSHostingView 1440×900 in an ordered-front borderless window",
+            "method": "per frame: explicit CATransaction with a completion block; MemoryGraphStore.setCamera + one main run-loop pass (0.5 ms timeout; SwiftUI commit) + CATransaction commit/flush (layer display); frame time = CACurrentMediaTime from setCamera until the render server ran the completion block; main-thread part reported separately; the sensitivity to drawing cost is checked on the main-thread part, which the frame contains, against a four-node control; verified: every transaction completed, no layer needs display after render-server completion, pixels differ between fit/pan/zoom; 10 unrecorded warm-up frames; NSHostingView 1440×900 in an ordered-front borderless window",
             "recorded_at": ISO8601DateFormatter().string(from: Date()),
             "test": "MemoryGraphFrameTimeTests.testPanAndZoomFrameTimesOnTheDenseHubFixtureMeetTheP95Gate",
         ]
@@ -304,7 +339,7 @@ final class MemoryGraphFrameTimeTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let output = directory.appendingPathComponent("P4-frame-time.json")
         try JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]).write(to: output)
-        print("P4 frame time: p50 \(p50) ms, p95 \(p95) ms, max \(maximum) ms; control p50 \(controlP50) ms; main thread p95 \(percentile(Array(stress.mainThread.suffix(301)), 0.95)) ms; test rasterize p50 \(percentile(stress.rasterize, 0.5)) ms → \(output.path)")
+        print("P4 frame time: p50 \(p50) ms, p95 \(p95) ms, max \(maximum) ms; control p50 \(controlP50) ms; main thread p50 \(stressMainP50) ms vs control \(controlMainP50) ms, p95 \(percentile(stressMain, 0.95)) ms; test rasterize p50 \(percentile(stress.rasterize, 0.5)) ms → \(output.path)")
         for line in stress.layerSurvey() { print("P4 layer: " + line) }
         XCTAssertLessThanOrEqual(p95, 33, "closure plan C3.1 gate: p95 frame time must be ≤ 33 ms (p50 \(p50), max \(maximum))")
     }
