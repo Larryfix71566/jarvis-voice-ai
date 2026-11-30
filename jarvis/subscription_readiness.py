@@ -7,8 +7,8 @@ from typing import Any
 
 from jarvis.provider_access import access_mode
 from jarvis.subscription import (
-    CODEX_VERIFIED_VERSIONS, SubscriptionCapabilityError, codex_runtime_identity,
-    resolve_provider_executable,
+    CODEX_VERIFIED_VERSIONS, KIMI_VERIFIED_VERSIONS, SubscriptionCapabilityError,
+    codex_runtime_identity, kimi_runtime_identity, resolve_provider_executable,
 )
 from jarvis.subscription_tools import CLAUDE_NATIVE_VERSIONS, claude_tool_runtime_identity
 
@@ -18,6 +18,7 @@ def retirement_readiness() -> dict[str, Any]:
     for provider, inspect, versions in (
         ("claude", claude_tool_runtime_identity, CLAUDE_NATIVE_VERSIONS),
         ("codex", codex_runtime_identity, CODEX_VERIFIED_VERSIONS),
+        ("kimi", kimi_runtime_identity, KIMI_VERIFIED_VERSIONS),
     ):
         selected = resolve_provider_executable(provider)
         entry: dict[str, Any] = {

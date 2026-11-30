@@ -4,6 +4,11 @@ Provider CLIs run as short-lived child processes. They receive no Mortimer
 tools, project working directory, project configuration, prompt in argv, or
 inherited application environment. Provider-managed sign-in remains outside
 the project vault. Tool-capable subscription execution is a separate gate.
+
+One documented exception: the Kimi Code CLI (2.8.1) accepts a print-mode
+prompt only as ``--prompt`` in argv; it has no stdin prompt mode. Its prompt
+is therefore visible to processes running as the same user for the life of
+the call, and is capped at ``KIMI_MAX_PROMPT_BYTES``.
 """
 from __future__ import annotations
 
@@ -18,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -86,6 +91,7 @@ _ENV_ALLOWLIST = frozenset({
 COMMAND_ENV = {
     "claude": "JARVIS_CLAUDE_SUBSCRIPTION_COMMAND",
     "codex": "JARVIS_CODEX_SUBSCRIPTION_COMMAND",
+    "kimi": "JARVIS_KIMI_SUBSCRIPTION_COMMAND",
 }
 
 
@@ -461,7 +467,11 @@ def _encoded_prompt(prompt: str) -> bytes:
 
 
 def _run_sync(argv: Sequence[str], prompt: str, timeout: float, *, provider: str,
-              catalog: dict[str, Any] | None = None) -> str:
+              catalog: dict[str, Any] | None = None,
+              materialize: Callable[[Sequence[str], str], list[str]] | None = None,
+              extra_env: dict[str, str] | None = None) -> str:
+    """Run one provider child. ``materialize`` (Kimi) fills per-request
+    placeholders, including the prompt, into argv; its child gets no stdin."""
     _encoded_prompt(prompt)  # Validate before a text-mode child can be created.
     if os.name != "posix":
         raise SubscriptionCapabilityError(
@@ -471,13 +481,18 @@ def _run_sync(argv: Sequence[str], prompt: str, timeout: float, *, provider: str
         _assert_text_owner()
         process: subprocess.Popen[str] | None = None
         try:
+            argv_prompt = materialize is not None
+            final_argv = (materialize(argv, workdir) if argv_prompt
+                          else _materialize_catalog(argv, workdir, catalog))
             process = subprocess.Popen(
-                _materialize_catalog(argv, workdir, catalog), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                final_argv, stdin=subprocess.DEVNULL if argv_prompt else subprocess.PIPE,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                cwd=workdir, env=_subscription_env(workdir),
+                cwd=workdir, env={**_subscription_env(workdir), **(extra_env or {})},
                 start_new_session=(os.name == "posix"),
             )
-            stdout, stderr = process.communicate(input=prompt, timeout=timeout)
+            stdout, stderr = process.communicate(
+                input=None if argv_prompt else prompt, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             if process is not None:
                 _terminate_sync(process)
@@ -598,7 +613,9 @@ async def _terminate_async(process: asyncio.subprocess.Process) -> None:
 
 
 async def _run_async(argv: Sequence[str], prompt: str, timeout: float, *, provider: str,
-                     catalog: dict[str, Any] | None = None) -> str:
+                     catalog: dict[str, Any] | None = None,
+                     materialize: Callable[[Sequence[str], str], list[str]] | None = None,
+                     extra_env: dict[str, str] | None = None) -> str:
     prompt_bytes = _encoded_prompt(prompt)
     if os.name != "posix":
         raise SubscriptionCapabilityError(
@@ -608,17 +625,24 @@ async def _run_async(argv: Sequence[str], prompt: str, timeout: float, *, provid
         # This runs after a Codex capability-receipt worker returns, rather
         # than treating its earlier preflight as permission to start a child.
         _assert_text_owner()
+        argv_prompt = materialize is not None
         try:
+            final_argv = (materialize(argv, workdir) if argv_prompt
+                          else _materialize_catalog(argv, workdir, catalog))
             process = await asyncio.create_subprocess_exec(
-                *_materialize_catalog(argv, workdir, catalog), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, cwd=workdir, env=_subscription_env(workdir),
+                *final_argv,
+                stdin=asyncio.subprocess.DEVNULL if argv_prompt else asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, cwd=workdir,
+                env={**_subscription_env(workdir), **(extra_env or {})},
                 start_new_session=(os.name == "posix"),
             )
         except OSError as exc:
             raise SubscriptionRuntimeError(
                 f"{provider} subscription runtime could not start", category="runtime_unavailable") from exc
 
-        communication = asyncio.create_task(process.communicate(prompt_bytes))
+        communication = asyncio.create_task(
+            process.communicate(None if argv_prompt else prompt_bytes))
         try:
             stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout)
         except asyncio.TimeoutError as exc:
@@ -686,6 +710,237 @@ async def _run_codex_response_async(model: str, messages: list[dict[str, Any]], 
     stdout = await _run_async(argv, _prompt(messages), timeout,
                               provider="Codex", catalog=catalog)
     return _codex_response(stdout)
+
+
+# --- Kimi (Moonshot) subscription runtime -----------------------------------
+#
+# Larry 2026-11-30: the council uses the Kimi subscription, never the paid
+# Moonshot API. The official Kimi Code CLI signs in with the membership
+# (``kimi login``, provider-managed OAuth under ~/.kimi-code); Mortimer only
+# runs it. Facts below were read from the published @moonshot-ai/kimi-code
+# 2.8.1 bundle (dist/main.mjs), not assumed:
+#   * print mode takes the prompt only as ``--prompt`` (no stdin mode), and
+#     refuses ``--prompt`` with ``--yolo``/``--auto``/``--plan``;
+#   * ``--agent-file`` selects a Markdown agent whose ``tools: []`` frontmatter
+#     leaves no tool active (MCP tools included);
+#   * ``--output-format stream-json`` writes one JSON object per line: a
+#     ``system.version`` meta first, a ``session.resume_hint`` meta last on
+#     success, ``{"role":"assistant",...}`` text, ``{"role":"tool",...}``
+#     results, and ``{"type":"error",...}`` on failure;
+#   * ``KIMI_DISABLE_TELEMETRY`` and ``KIMI_CODE_NO_AUTO_UPDATE`` switch off
+#     telemetry and self-update; ``KIMI_MODEL_*``/``KIMI_API_KEY`` would switch
+#     it to an API key and are never forwarded (``_ENV_ALLOWLIST``).
+# A run still writes a session under ~/.kimi-code (no switch turns that off)
+# and may start MCP servers/hooks from the user's own Kimi config; those are
+# outside this receipt and are named in the operator steps.
+
+_KIMI_NO_TOOL_VERIFICATION_ENV = "JARVIS_KIMI_SUBSCRIPTION_NO_TOOLS_VERIFIED"
+KIMI_CAPABILITY_RECEIPT_ENV = "JARVIS_KIMI_SUBSCRIPTION_CAPABILITY_RECEIPT"
+KIMI_VERIFIED_VERSIONS = frozenset({"2.8.1"})
+# argv is bounded by ARG_MAX (about 1 MiB on macOS, shared with the
+# environment); stay well under it and refuse rather than truncate.
+KIMI_MAX_PROMPT_BYTES = 200_000
+_KIMI_PROMPT_ARGUMENT = "<mortimer-kimi-prompt>"
+_KIMI_AGENT_FILE_ARGUMENT = "<mortimer-kimi-agent-file>"
+_KIMI_SKILLS_DIR_ARGUMENT = "<mortimer-kimi-empty-skills-dir>"
+KIMI_CHILD_ENV = {"KIMI_DISABLE_TELEMETRY": "1", "KIMI_CODE_NO_AUTO_UPDATE": "1"}
+KIMI_AGENT_FILE_TEXT = (
+    "---\n"
+    "name: mortimer-text-only\n"
+    "description: Text-only answers for Mortimer; no tools.\n"
+    "tools: []\n"
+    "---\n\n"
+    "Answer the conversation below with text only. You have no tools.\n"
+)
+_KIMI_META_TYPES = frozenset({"system.version", "turn.step.retrying", "session.resume_hint"})
+
+
+def kimi_runtime_identity() -> dict[str, str]:
+    """Inspect executable identity only; never read the Kimi sign-in store."""
+    selected = resolve_provider_executable("kimi")
+    if selected is None:
+        raise SubscriptionCapabilityError("Kimi subscription command is unavailable")
+    executable = Path(selected).resolve()
+    try:
+        digest = _file_digest(executable)
+        with _temp_cwd() as workdir:
+            result = subprocess.run(
+                [str(executable), "--version"], cwd=workdir,
+                env={**_subscription_env(workdir), **KIMI_CHILD_ENV},
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+        version = result.stdout.strip()
+        if result.returncode != 0 or version not in KIMI_VERIFIED_VERSIONS:
+            raise SubscriptionCapabilityError("Kimi installed version has no verified capability contract")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SubscriptionCapabilityError("Kimi runtime identity could not be verified") from exc
+    return {"path": str(executable), "sha256": digest, "version": version}
+
+
+def _kimi_argv(model: str, *, command: str | None = None) -> list[str]:
+    """The exact print-mode invocation; placeholders are filled per request."""
+    command = command or provider_command("kimi")
+    return [
+        command, "--prompt=" + _KIMI_PROMPT_ARGUMENT,
+        "--output-format", "stream-json", "--model", model,
+        "--agent-file", _KIMI_AGENT_FILE_ARGUMENT,
+        "--skills-dir", _KIMI_SKILLS_DIR_ARGUMENT,
+    ]
+
+
+def _kimi_materializer(prompt: str) -> Callable[[Sequence[str], str], list[str]]:
+    """Write the agent file and an empty skills dir into the request directory
+    and put the prompt into its one argv slot."""
+    if not prompt.strip():
+        raise SubscriptionCapabilityError("Kimi print mode requires a non-empty prompt")
+    if prompt.lstrip().startswith("/"):
+        # A leading slash command (e.g. /goal) changes Kimi's turn mode.
+        raise SubscriptionCapabilityError("Kimi subscription prompt cannot start with a slash command")
+    if "\x00" in prompt or len(_encoded_prompt(prompt)) > KIMI_MAX_PROMPT_BYTES:
+        raise SubscriptionCapabilityError("Kimi subscription prompt is too large for argv delivery")
+
+    def materialize(argv: Sequence[str], workdir: str) -> list[str]:
+        agent = Path(workdir) / "mortimer-text-only.md"
+        agent.write_text(KIMI_AGENT_FILE_TEXT, encoding="utf-8")
+        agent.chmod(0o600)
+        skills = Path(workdir) / "empty-skills"
+        skills.mkdir(mode=0o700)
+        out: list[str] = []
+        for arg in argv:
+            if arg == "--prompt=" + _KIMI_PROMPT_ARGUMENT:
+                out.append("--prompt=" + prompt)
+            elif arg == _KIMI_AGENT_FILE_ARGUMENT:
+                out.append(str(agent))
+            elif arg == _KIMI_SKILLS_DIR_ARGUMENT:
+                out.append(str(skills))
+            else:
+                out.append(arg)
+        return out
+
+    return materialize
+
+
+def validate_kimi_capability_receipt(model: str) -> list[str]:
+    """Require exact installed binary/model/agent-file evidence, never a bare flag.
+
+    The receipt comes from scripts/verify_kimi_subscription_capability.py: the
+    installed CLI, this exact invocation, a loopback mock provider, no network
+    and no sign-in. It proves the CLI sends no tool definitions and that a
+    hostile tool call is rejected; it does not prove account access.
+    """
+    receipt_path = os.environ.get(KIMI_CAPABILITY_RECEIPT_ENV)
+    if not receipt_path:
+        raise SubscriptionCapabilityError("Kimi no-tools capability receipt is required")
+    try:
+        path = Path(receipt_path)
+        if not path.is_file() or path.stat().st_size > 2_000_000:
+            raise ValueError("invalid receipt file")
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int
+                or receipt.get("schema_version") != 1):
+            raise ValueError("invalid receipt schema")
+        identity = kimi_runtime_identity()
+        if (receipt.get("runtime") != "kimi" or receipt.get("model") != model
+                or receipt.get("executable") != identity
+                or receipt.get("proof_kind") != "installed_cli_loopback_mock"
+                or receipt.get("advertised_tools") != []
+                or receipt.get("terminal_success_without_error_items") is not True
+                or receipt.get("negative_unadvertised_tool_rejected") is not True
+                or receipt.get("api_credentials_absent") is not True
+                or type(receipt.get("real_provider_calls")) is not int
+                or receipt.get("real_provider_calls") != 0
+                or receipt.get("agent_file_sha256")
+                != hashlib.sha256(KIMI_AGENT_FILE_TEXT.encode("utf-8")).hexdigest()
+                or receipt.get("child_env") != KIMI_CHILD_ENV):
+            raise ValueError("capability evidence mismatch")
+        argv = _kimi_argv(model, command=identity["path"])
+        if receipt.get("invocation_sha256") != _json_digest(argv):
+            raise ValueError("invocation evidence mismatch")
+    except SubscriptionCapabilityError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise SubscriptionCapabilityError("Kimi capability receipt does not match this runtime request") from exc
+    return argv
+
+
+def _kimi_text(stdout: str) -> str:
+    """Parse stream-json strictly: one text answer, no tool activity, no error."""
+    events: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise SubscriptionRuntimeError(
+                "Kimi returned malformed structured output", category="malformed_output") from exc
+        if not isinstance(event, dict):
+            raise SubscriptionRuntimeError(
+                "Kimi returned malformed structured output", category="malformed_output")
+        events.append(event)
+    if not events:
+        raise SubscriptionRuntimeError("Kimi returned no structured events", category="malformed_output")
+    if any(event.get("type") == "error" for event in events):
+        raise SubscriptionRuntimeError("Kimi did not return a successful completion")
+    for event in events:
+        role = event.get("role")
+        if role == "tool" or (role == "assistant" and event.get("tool_calls")):
+            raise SubscriptionRuntimeError("Kimi text runtime returned tool activity",
+                                           category="capability")
+        if role == "meta":
+            if event.get("type") not in _KIMI_META_TYPES:
+                raise SubscriptionRuntimeError("Kimi returned an unsupported event type",
+                                               category="malformed_output")
+        elif role != "assistant":
+            raise SubscriptionRuntimeError("Kimi returned an unrecognized event",
+                                           category="malformed_output")
+    first, last = events[0], events[-1]
+    if (first.get("role"), first.get("type")) != ("meta", "system.version") or \
+            (last.get("role"), last.get("type")) != ("meta", "session.resume_hint"):
+        raise SubscriptionRuntimeError("Kimi did not return one complete successful turn")
+    assistant = [i for i, event in enumerate(events) if event.get("role") == "assistant"]
+    retries = [i for i, event in enumerate(events) if event.get("type") == "turn.step.retrying"]
+    if len(assistant) != 1 or (retries and assistant[0] < retries[-1]):
+        raise SubscriptionRuntimeError("Kimi did not return exactly one assistant answer",
+                                       category="malformed_output")
+    text = events[assistant[0]].get("content")
+    if not isinstance(text, str) or not text.strip():
+        raise SubscriptionRuntimeError("Kimi completion contained no assistant text",
+                                       category="malformed_output")
+    return text
+
+
+def _kimi_response(stdout: str) -> Any:
+    # stream-json carries no token counts; unknown is None, never 0.
+    return _response(_kimi_text(stdout), {"prompt_tokens": None, "completion_tokens": None,
+                                          "cache_read_input_tokens": None,
+                                          "cache_creation_input_tokens": None})
+
+
+def _kimi_gate(model: str) -> list[str]:
+    if os.environ.get(_KIMI_NO_TOOL_VERIFICATION_ENV) != "1":
+        raise SubscriptionCapabilityError(
+            "Kimi subscription text route is disabled until its no-tools runtime capability is verified"
+        )
+    return validate_kimi_capability_receipt(model)
+
+
+def _run_kimi_response(model: str, messages: list[dict[str, Any]], timeout: float) -> Any:
+    prompt = _prompt(messages)
+    materialize = _kimi_materializer(prompt)
+    argv = _kimi_gate(model)
+    stdout = _run_sync(argv, prompt, timeout, provider="Kimi",
+                       materialize=materialize, extra_env=KIMI_CHILD_ENV)
+    return _kimi_response(stdout)
+
+
+async def _run_kimi_response_async(model: str, messages: list[dict[str, Any]], timeout: float) -> Any:
+    prompt = _prompt(messages)
+    materialize = _kimi_materializer(prompt)
+    argv = await asyncio.to_thread(_kimi_gate, model)
+    stdout = await _run_async(argv, prompt, timeout, provider="Kimi",
+                              materialize=materialize, extra_env=KIMI_CHILD_ENV)
+    return _kimi_response(stdout)
 
 
 def _assert_text_capabilities(kwargs: dict[str, Any]) -> None:
@@ -778,6 +1033,47 @@ class CodexSubscriptionSyncTextClient:
     def __init__(self, model: str, *, timeout: float = 120.0):
         self.base_url = "subscription://codex"
         self.chat = SimpleNamespace(completions=_CodexCompletions(model, timeout))
+
+    @property
+    def cleanup_unverified(self):
+        return self.chat.completions.cleanup_unverified
+
+
+class _KimiCompletions(_Completions):
+    def create(self, **kwargs: Any) -> Any:
+        if kwargs.get("tools"):
+            raise SubscriptionRuntimeError("Kimi subscription text adapter does not support Mortimer tools")
+        _assert_text_capabilities(kwargs)
+        with _text_owner_scope(self):
+            return _run_kimi_response(str(kwargs.get("model") or self.model),
+                                      list(kwargs.get("messages") or []), self.timeout)
+
+
+class _AsyncKimiCompletions(_KimiCompletions):
+    async def create(self, **kwargs: Any) -> Any:
+        if kwargs.get("tools"):
+            raise SubscriptionRuntimeError("Kimi subscription text adapter does not support Mortimer tools")
+        _assert_text_capabilities(kwargs)
+        with _text_owner_scope(self):
+            return await _run_kimi_response_async(str(kwargs.get("model") or self.model),
+                                                  list(kwargs.get("messages") or []), self.timeout)
+
+
+class KimiSubscriptionTextClient:
+    """OpenAI-shaped, gated text-only client for the user's Kimi subscription."""
+    def __init__(self, model: str, *, timeout: float = 120.0):
+        self.base_url = "subscription://kimi"
+        self.chat = SimpleNamespace(completions=_AsyncKimiCompletions(model, timeout))
+
+    @property
+    def cleanup_unverified(self):
+        return self.chat.completions.cleanup_unverified
+
+
+class KimiSubscriptionSyncTextClient:
+    def __init__(self, model: str, *, timeout: float = 120.0):
+        self.base_url = "subscription://kimi"
+        self.chat = SimpleNamespace(completions=_KimiCompletions(model, timeout))
 
     @property
     def cleanup_unverified(self):

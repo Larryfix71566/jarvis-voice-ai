@@ -952,6 +952,7 @@ class UpgradeAgent:
         # unavailable so run() can report a route-specific readiness error.
         subscription_adapters = {
             "subscription_runtime", "codex_subscription_runtime",
+            "kimi_subscription_runtime",
         }
         route_is_subscription = (
             isinstance(self._resolved_route, ResolvedModelRoute)
@@ -1416,10 +1417,16 @@ class UpgradeAgent:
         close = getattr(client, "close", None)
         native = (self._routed_client_route is not None
                   and self._routed_client_route.route.adapter in {
-                      "subscription_runtime", "codex_subscription_runtime", "local_runtime"})
+                      "subscription_runtime", "codex_subscription_runtime",
+                      "kimi_subscription_runtime", "local_runtime"})
         close_request = getattr(client, "close_request", None)
-        from jarvis.subscription import SubscriptionTextClient, CodexSubscriptionTextClient
-        stateless = type(client) in {SubscriptionTextClient, CodexSubscriptionTextClient}
+        from jarvis.subscription import (
+            CodexSubscriptionTextClient,
+            KimiSubscriptionTextClient,
+            SubscriptionTextClient,
+        )
+        stateless = type(client) in {SubscriptionTextClient, CodexSubscriptionTextClient,
+                                     KimiSubscriptionTextClient}
         try:
             if native and callable(close_request):
                 if self._routed_client_parent is None:
@@ -1504,7 +1511,8 @@ class UpgradeAgent:
             raise
         except Exception as exc:
             from jarvis.subscription import SubscriptionRuntimeError
-            if (route.route.adapter in {"subscription_runtime", "codex_subscription_runtime"}
+            if (route.route.adapter in {"subscription_runtime", "codex_subscription_runtime",
+                                        "kimi_subscription_runtime"}
                     and isinstance(exc, SubscriptionRuntimeError) and exc.category == "cleanup"):
                 if not any(client is self._routed_client for client in self._quarantined_clients):
                     self._quarantined_clients.append(self._routed_client)
