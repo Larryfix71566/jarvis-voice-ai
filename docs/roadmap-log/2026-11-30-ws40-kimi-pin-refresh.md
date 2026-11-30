@@ -2,7 +2,7 @@
 date: 2026-11-30
 system: claude
 rows: [WS-40]
-prs: []
+prs: [439]
 ---
 # WS-40: refresh the reviewed-fixture pin after PR 438
 
