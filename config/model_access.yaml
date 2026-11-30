@@ -50,6 +50,15 @@ routes:
     provider: codex
     privacy: approved_external
     capabilities: [text]
+  # Larry 2026-11-30: Kimi on the Kimi subscription (Kimi Code CLI), never the
+  # Moonshot API. Text only, behind JARVIS_KIMI_SUBSCRIPTION_NO_TOOLS_VERIFIED
+  # and a capability receipt (scripts/verify_kimi_subscription_capability.py).
+  kimi_subscription:
+    adapter: kimi_subscription_runtime
+    billing: subscription
+    provider: kimi
+    privacy: approved_external
+    capabilities: [text]
   saygm:
     adapter: saygm_gateway
     billing: saygm_credit

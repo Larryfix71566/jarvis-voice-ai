@@ -1,0 +1,19 @@
+{
+  "_generated": "GENERATED - do not hand-edit; a pull request that changes this file by hand is a mistake. Upstream facts for one endpoint, joined to config/model_profiles.yaml by identity (docs/plans/MORTIMER_MODEL_REGISTRY_SPLIT_PLAN.md section 4a). Seeded by hand for the kimi-subscription endpoint (2026-11-30) (fetched_at null, source seeded) so the sync job's first run reads as a diff.",
+  "schema": 1,
+  "endpoint": "kimi-subscription",
+  "provider": "moonshot",
+  "models": [
+    {
+      "identity": "moonshotai/kimi-for-coding",
+      "model": "kimi-code/kimi-for-coding",
+      "context_window": null,
+      "input_price_per_mtok": null,
+      "output_price_per_mtok": null,
+      "input_modalities": null,
+      "deprecation": null,
+      "fetched_at": null,
+      "source": "seeded"
+    }
+  ]
+}

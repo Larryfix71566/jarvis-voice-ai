@@ -597,7 +597,8 @@ class SubAgent:
         if self._native_cleanup_quarantined or any(getattr(client, "cleanup_unverified", False)
                for client in self._native_route_clients.values()):
             raise ModelRouteError("native runtime cleanup remains unverified")
-        native = route.route.adapter in {"subscription_runtime", "codex_subscription_runtime"}
+        native = route.route.adapter in {"subscription_runtime", "codex_subscription_runtime",
+                                         "kimi_subscription_runtime"}
         if not native:
             return make_route_client(route)
         key = (route.route, route.model, route.identity, route.base_url)

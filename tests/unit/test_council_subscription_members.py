@@ -27,6 +27,8 @@ def routed(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("JARVIS_CODEX_SUBSCRIPTION_NO_TOOLS_VERIFIED", raising=False)
     monkeypatch.delenv("JARVIS_CODEX_SUBSCRIPTION_CAPABILITY_RECEIPT", raising=False)
+    monkeypatch.delenv("JARVIS_KIMI_SUBSCRIPTION_NO_TOOLS_VERIFIED", raising=False)
+    monkeypatch.delenv("JARVIS_KIMI_SUBSCRIPTION_CAPABILITY_RECEIPT", raising=False)
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "1")
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "0")

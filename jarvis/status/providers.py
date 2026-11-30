@@ -27,7 +27,8 @@ from jarvis.usage_ledger import provider_from_base_url
 @dataclass(frozen=True)
 class ProviderRef:
     id: str              # stable: "openrouter", "saygm",
-                         # "claude-subscription", "codex-subscription", "local",
+                         # "claude-subscription", "codex-subscription",
+                         # "kimi-subscription", "local",
                          # "deepgram", "elevenlabs", "tavily", "github", "github-selfedit"
     kind: str            # "llm" | "service"
     adapter: str         # one of ADAPTERS keys below, or "UNMAPPED"
@@ -58,6 +59,7 @@ _BASE_URL_ADAPTERS = {
 _ROUTE_ADAPTERS = {
     "subscription": ("claude-subscription", "subscription_probe"),
     "codex_subscription": ("codex-subscription", "subscription_probe"),
+    "kimi_subscription": ("kimi-subscription", "subscription_probe"),
     "saygm": ("saygm", "saygm_catalog"),
     "local": ("local", "not_configured"),
 }
@@ -152,6 +154,10 @@ def discover_providers(*, registry: dict | None = None, access: dict | None = No
             rid, adapter = _ROUTE_ADAPTERS["codex_subscription"]
             acc = ref(rid, "llm", adapter)
             acc.fill(base_url="subscription://codex")
+        elif prof.get("provider") == "moonshot" and name == "kimi-subscription":
+            rid, adapter = _ROUTE_ADAPTERS["kimi_subscription"]
+            acc = ref(rid, "llm", adapter)
+            acc.fill(base_url="subscription://kimi")
         elif prof.get("provider") == "anthropic":
             # Larry 2026-11-23: Claude profiles are subscription-only.
             rid, adapter = _ROUTE_ADAPTERS["subscription"]
@@ -180,6 +186,8 @@ def discover_providers(*, registry: dict | None = None, access: dict | None = No
                 acc.fill(base_url="subscription://claude")
             elif key == "codex_subscription":
                 acc.fill(base_url="subscription://codex")
+            elif key == "kimi_subscription":
+                acc.fill(base_url="subscription://kimi")
             acc.sources.add(f"route:{key}")
 
     for sid, key_env in SERVICE_CREDENTIALS.items():

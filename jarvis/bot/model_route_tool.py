@@ -25,7 +25,8 @@ MODEL_ROUTE_TOOL_SCHEMA = {
                 "workload": {"type": "string"},
                 "profile": {"type": "string"},
                 "route": {"type": "string", "enum": [
-                    "direct_api", "subscription", "codex_subscription", "saygm", "local"
+                    "direct_api", "subscription", "codex_subscription", "kimi_subscription",
+                    "saygm", "local"
                 ]},
                 "privacy": {"type": "string", "enum": [
                     "approved_external", "confidential", "local_only"

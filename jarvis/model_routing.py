@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-ROUTES = {"local", "subscription", "codex_subscription", "direct_api", "saygm"}
+ROUTES = {"local", "subscription", "codex_subscription", "kimi_subscription", "direct_api", "saygm"}
 PRIVACY_LEVELS = {"local_only", "confidential", "approved_external"}
 PRIORITIES = {"interactive", "background"}
 _PRIVACY_ORDER = {"approved_external": 1, "confidential": 2, "local_only": 3}
@@ -34,6 +34,7 @@ _ROUTE_CONTRACTS = {
     "direct_api": ("openai_compatible", "provider_api", "approved_external"),
     "subscription": ("subscription_runtime", "subscription", "approved_external"),
     "codex_subscription": ("codex_subscription_runtime", "subscription", "approved_external"),
+    "kimi_subscription": ("kimi_subscription_runtime", "subscription", "approved_external"),
     "saygm": ("saygm_gateway", "saygm_credit", "approved_external"),
     "local": ("local_runtime", "local", "local_only"),
 }
@@ -52,7 +53,12 @@ _ROUTE_CONFIG_KEYS = frozenset({
 })
 _NATIVE_ROUTE_URLS = {
     "subscription": "subscription://claude", "codex_subscription": "subscription://codex",
+    "kimi_subscription": "subscription://kimi",
 }
+# Adapters that run a provider's own CLI on the user's subscription.
+_SUBSCRIPTION_ADAPTERS = frozenset({
+    "subscription_runtime", "codex_subscription_runtime", "kimi_subscription_runtime",
+})
 
 
 class ModelRouteError(RuntimeError):
@@ -487,10 +493,13 @@ def _route_for_profile(profile: dict[str, Any], route_name: str,
             raise ModelRouteError(f"route {route_name!r} cannot override its protected {contract_field} contract")
     subscription_provider = {
         "subscription": "anthropic", "codex_subscription": "openai",
+        "kimi_subscription": "moonshot",
     }.get(route_name)
+    # Identities use the vendors' own prefixes; Moonshot's is "moonshotai".
+    identity_vendor = {"moonshot": "moonshotai"}.get(subscription_provider or "", subscription_provider)
     if subscription_provider and (
             profile.get("provider") != subscription_provider
-            or str(profile.get("identity") or "").split("/")[0] != subscription_provider):
+            or str(profile.get("identity") or "").split("/")[0] != identity_vendor):
         raise ModelRouteError(
             f"route {route_name!r} requires a {subscription_provider!r} model profile")
     credential_env = None
@@ -510,7 +519,8 @@ def _route_for_profile(profile: dict[str, Any], route_name: str,
     elif route_name in _NATIVE_ROUTE_URLS or route_name == "local":
         if any(field in raw for field in ("base_url", "credential_env", "api_key_env")):
             raise ModelRouteError(f"route {route_name!r} cannot carry an API endpoint or credential")
-        expected_provider = {"subscription": "claude", "codex_subscription": "codex"}.get(route_name)
+        expected_provider = {"subscription": "claude", "codex_subscription": "codex",
+                             "kimi_subscription": "kimi"}.get(route_name)
         if "provider" in raw and raw["provider"] != expected_provider:
             raise ModelRouteError(f"route {route_name!r} cannot override its protected provider contract")
     if route_name == "saygm":
@@ -706,7 +716,7 @@ def describe_route_choice(workload: str, profile_name: str, route_name: str, *,
             return result
         # Only a tool workload needs the native tool adapter's acceptance;
         # a text workload on the same route uses the text adapter.
-        if (route.adapter in {"subscription_runtime", "codex_subscription_runtime"}
+        if (route.adapter in _SUBSCRIPTION_ADAPTERS
                 and "tools" in route.capabilities
                 and "tools" in policy.required_capabilities):
             result.update({
@@ -758,7 +768,7 @@ def _resolved_route(policy: WorkloadPolicy, profile: dict[str, Any], route: Acce
         route, model = _bind_saygm_model(profile, route, saygm_model)
     if route.name == "saygm" and model is None and policy.privacy != "local_only":
         raise ModelRouteError("SAYGM catalog verification is required before execution")
-    if route.adapter in {"subscription_runtime", "codex_subscription_runtime"}:
+    if route.adapter in _SUBSCRIPTION_ADAPTERS:
         # One subscription route serves text and tool workloads. Carry only
         # what this workload needs, so a text workload never demands the
         # native tool adapter (and its capability receipt) and a tool
@@ -788,7 +798,7 @@ def _resolved_route(policy: WorkloadPolicy, profile: dict[str, Any], route: Acce
         profile_name=str(profile["name"]),
         model=model or str(profile["model"]),
         provider=("saygm" if route.name == "saygm" else
-                  "subscription" if route.adapter in {"subscription_runtime", "codex_subscription_runtime"} else
+                  "subscription" if route.adapter in _SUBSCRIPTION_ADAPTERS else
                   str(profile.get("provider") or "")),
         base_url=(_NATIVE_ROUTE_URLS[route.name] if route.name in _NATIVE_ROUTE_URLS else
                   "" if route.name == "local" else str(route.base_url or "")),
@@ -843,10 +853,10 @@ def available_routes(profile: dict[str, Any],
 # Larry 2026-11-30: "no api for platforms where we already have a
 # subscription established", and "establish the use of our subscriptions for
 # the council as well". A council or planning member runs on its provider's
-# subscription when one covers it (Claude, then Codex) and on its own API
+# subscription when one covers it (Claude, Codex, Kimi) and on its own API
 # endpoint only when no subscription does (OpenRouter's other vendors). SAYGM
 # and local stay explicit choices: SAYGM needs catalog proof per request.
-MEMBER_ROUTE_PREFERENCE = ("subscription", "codex_subscription", "direct_api")
+MEMBER_ROUTE_PREFERENCE = ("subscription", "codex_subscription", "kimi_subscription", "direct_api")
 
 # Runtime gates the subscription text adapters already enforce at call time
 # (jarvis.subscription). Checked up front so the council never seats a member
@@ -854,6 +864,8 @@ MEMBER_ROUTE_PREFERENCE = ("subscription", "codex_subscription", "direct_api")
 _SUBSCRIPTION_TEXT_ENV = "JARVIS_SUBSCRIPTION_TEXT_ENABLED"
 _CODEX_NO_TOOLS_ENV = "JARVIS_CODEX_SUBSCRIPTION_NO_TOOLS_VERIFIED"
 _CODEX_RECEIPT_ENV = "JARVIS_CODEX_SUBSCRIPTION_CAPABILITY_RECEIPT"
+_KIMI_NO_TOOLS_ENV = "JARVIS_KIMI_SUBSCRIPTION_NO_TOOLS_VERIFIED"
+_KIMI_RECEIPT_ENV = "JARVIS_KIMI_SUBSCRIPTION_CAPABILITY_RECEIPT"
 
 
 def _member_runtime_ready(route_name: str) -> bool:
@@ -863,8 +875,15 @@ def _member_runtime_ready(route_name: str) -> bool:
     if route_name == "subscription":
         return os.environ.get(_SUBSCRIPTION_TEXT_ENV) == "1"
     if route_name == "codex_subscription":
-        return (os.environ.get(_CODEX_NO_TOOLS_ENV) == "1"
+        # make_route_client also refuses Codex without the text switch.
+        return (os.environ.get(_SUBSCRIPTION_TEXT_ENV) == "1"
+                and os.environ.get(_CODEX_NO_TOOLS_ENV) == "1"
                 and bool(os.environ.get(_CODEX_RECEIPT_ENV)))
+    if route_name == "kimi_subscription":
+        # Same three gates make_route_client and jarvis.subscription enforce.
+        return (os.environ.get(_SUBSCRIPTION_TEXT_ENV) == "1"
+                and os.environ.get(_KIMI_NO_TOOLS_ENV) == "1"
+                and bool(os.environ.get(_KIMI_RECEIPT_ENV)))
     return True
 
 
@@ -1043,6 +1062,13 @@ def make_route_client(resolved: ResolvedModelRoute, *, timeout: float | None = 6
             raise ModelRouteError("subscription text adapter is disabled")
         from jarvis.subscription import CodexSubscriptionTextClient
         return CodexSubscriptionTextClient(resolved.model, timeout=float(timeout or 120))
+    if resolved.route.adapter == "kimi_subscription_runtime":
+        if "tools" in resolved.route.capabilities:
+            raise ModelRouteError("Kimi subscription native tools are not verified")
+        if os.environ.get("JARVIS_SUBSCRIPTION_TEXT_ENABLED") != "1":
+            raise ModelRouteError("subscription text adapter is disabled")
+        from jarvis.subscription import KimiSubscriptionTextClient
+        return KimiSubscriptionTextClient(resolved.model, timeout=float(timeout or 120))
     if resolved.route.adapter == "local_runtime":
         raise ModelRouteError("local model runtime is not configured")
     if not resolved.api_key_env:
@@ -1079,6 +1105,13 @@ def make_sync_route_client(resolved: ResolvedModelRoute, *, timeout: float | Non
             raise ModelRouteError("subscription text adapter is disabled")
         from jarvis.subscription import CodexSubscriptionSyncTextClient
         return CodexSubscriptionSyncTextClient(resolved.model, timeout=float(timeout or 120))
+    if resolved.route.adapter == "kimi_subscription_runtime":
+        if "tools" in resolved.route.capabilities:
+            raise ModelRouteError("Kimi subscription native tools are not verified")
+        if os.environ.get("JARVIS_SUBSCRIPTION_TEXT_ENABLED") != "1":
+            raise ModelRouteError("subscription text adapter is disabled")
+        from jarvis.subscription import KimiSubscriptionSyncTextClient
+        return KimiSubscriptionSyncTextClient(resolved.model, timeout=float(timeout or 120))
     if resolved.route.adapter == "local_runtime":
         raise ModelRouteError("local model runtime is not configured")
     if not resolved.api_key_env:

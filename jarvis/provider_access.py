@@ -18,7 +18,7 @@ import yaml
 from urllib.parse import urlsplit
 
 ACCESS_MODE_ENV = "JARVIS_LLM_ACCESS_MODE"
-SUBSCRIPTION_ROUTES = frozenset({"subscription", "codex_subscription", "local"})
+SUBSCRIPTION_ROUTES = frozenset({"subscription", "codex_subscription", "kimi_subscription", "local"})
 _api_request = ContextVar("authorized_api_request", default=None)
 
 # Larry 2026-11-23: Claude, ChatGPT (Codex) and Kimi are paid for by
@@ -26,7 +26,7 @@ _api_request = ContextVar("authorized_api_request", default=None)
 # DeepSeek is retired with them. This holds in EVERY access mode, including
 # legacy: no key, base_url, profile or OpenRouter slug can reach these
 # vendors' pay-per-token APIs. Their models run only through the
-# subscription routes (claude CLI, codex CLI).
+# subscription routes (claude CLI, codex CLI, kimi CLI).
 RETIRED_API_PROVIDERS = frozenset({"anthropic", "openai", "moonshot", "deepseek"})
 RETIRED_API_DOMAINS = ("anthropic.com", "openai.com", "moonshot.ai", "moonshot.cn",
                        "kimi.com", "kimi.ai", "deepseek.com")
@@ -239,7 +239,7 @@ def require_subscription_runtime(environ: Mapping[str, str] | None = None) -> No
     missing = missing_subscription_runtime_flags(environ)
     if missing:
         raise ProviderAccessError(
-            "Mortimer runs its models only on the Claude/Codex subscriptions; set "
+            "Mortimer runs its models only on the Claude/Codex/Kimi subscriptions; set "
             + " and ".join(f"{name}=1" for name in missing)
             + " in .env. The paid Anthropic, OpenAI, Kimi and DeepSeek APIs are retired."
         )

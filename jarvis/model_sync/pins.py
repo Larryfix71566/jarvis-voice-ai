@@ -130,7 +130,7 @@ def voice_pin(config_dir: Path = CONFIG_DIR) -> dict[str, str] | None:
 
 
 def cli_pins() -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {"claude": [], "codex": []}
+    out: dict[str, list[str]] = {"claude": [], "codex": [], "kimi": []}
     try:
         from jarvis.subscription_tools import CLAUDE_NATIVE_VERSIONS
         out["claude"] = sorted(CLAUDE_NATIVE_VERSIONS)
@@ -139,6 +139,11 @@ def cli_pins() -> dict[str, list[str]]:
     try:
         from jarvis.subscription import CODEX_VERIFIED_VERSIONS
         out["codex"] = sorted(CODEX_VERIFIED_VERSIONS)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from jarvis.subscription import KIMI_VERIFIED_VERSIONS
+        out["kimi"] = sorted(KIMI_VERIFIED_VERSIONS)
     except Exception:  # noqa: BLE001
         pass
     return out

@@ -21,7 +21,8 @@ def test_real_config_has_no_coverage_gaps():
     ids = {r.id for r in refs}
     # Everything §3.2 lists is discovered from the real config.
     for expected in ("openrouter",
-                     "claude-subscription", "codex-subscription", "saygm",
+                     "claude-subscription", "codex-subscription",
+                     "kimi-subscription", "saygm",
                      "local", "deepgram", "elevenlabs", "tavily", "github",
                      "github-selfedit"):
         assert expected in ids, expected
@@ -51,8 +52,8 @@ def test_real_config_is_the_split_registry_and_has_no_coverage_gaps(monkeypatch)
             assert ref.base_url == endpoint["base_url"], prof["name"]
             assert ref.credential_env == endpoint["api_key_env"], prof["name"]
         else:  # the credential-less subscription endpoints
-            want = ("claude-subscription" if endpoint["provider"] == "anthropic"
-                    else "codex-subscription")
+            want = {"anthropic": "claude-subscription", "openai": "codex-subscription",
+                    "moonshot": "kimi-subscription"}[endpoint["provider"]]
             assert (ref.id, ref.adapter) == (want, "subscription_probe")
 
 
