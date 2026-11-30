@@ -840,6 +840,124 @@ def available_routes(profile: dict[str, Any],
     return sorted(names)
 
 
+# Larry 2026-11-30: "no api for platforms where we already have a
+# subscription established", and "establish the use of our subscriptions for
+# the council as well". A council or planning member runs on its provider's
+# subscription when one covers it (Claude, then Codex) and on its own API
+# endpoint only when no subscription does (OpenRouter's other vendors). SAYGM
+# and local stay explicit choices: SAYGM needs catalog proof per request.
+MEMBER_ROUTE_PREFERENCE = ("subscription", "codex_subscription", "direct_api")
+
+# Runtime gates the subscription text adapters already enforce at call time
+# (jarvis.subscription). Checked up front so the council never seats a member
+# whose call is certain to be refused, which would cost it a proposer.
+_SUBSCRIPTION_TEXT_ENV = "JARVIS_SUBSCRIPTION_TEXT_ENABLED"
+_CODEX_NO_TOOLS_ENV = "JARVIS_CODEX_SUBSCRIPTION_NO_TOOLS_VERIFIED"
+_CODEX_RECEIPT_ENV = "JARVIS_CODEX_SUBSCRIPTION_CAPABILITY_RECEIPT"
+
+
+def _member_runtime_ready(route_name: str) -> bool:
+    """Whether a subscription route's text runtime is switched on. Reads only
+    the on/off flags (never a credential); API routes answer True here and
+    are checked for their key and endpoint when resolved."""
+    if route_name == "subscription":
+        return os.environ.get(_SUBSCRIPTION_TEXT_ENV) == "1"
+    if route_name == "codex_subscription":
+        return (os.environ.get(_CODEX_NO_TOOLS_ENV) == "1"
+                and bool(os.environ.get(_CODEX_RECEIPT_ENV)))
+    return True
+
+
+def preferred_member_route(profile: dict[str, Any],
+                           route_catalog: dict[str, Any] | None = None) -> str | None:
+    """The route a council/planning member uses: its provider's subscription
+    when that runtime is on, else its registry API endpoint, else None.
+
+    The protected route contracts in _route_for_profile decide which routes a
+    profile can take at all (the Claude subscription only for Anthropic
+    profiles, Codex only for OpenAI ones, direct_api only for a registry
+    endpoint with a key name), so this cannot point a profile at a route it
+    does not own. In the registry Claude and Codex profiles carry no API key
+    and jarvis.provider_access refuses their pay-per-token APIs, so a switched
+    off subscription leaves them with no route rather than a paid one.
+    """
+    for name in MEMBER_ROUTE_PREFERENCE:
+        try:
+            _route_for_profile(profile, name, route_catalog)
+        except ModelRouteError:
+            continue
+        if _member_runtime_ready(name):
+            return name
+    return None
+
+
+def resolve_member_route(workload: str, profile_name: str, *,
+                         policy_path: str | os.PathLike[str] | None = None,
+                         registry_path: str | os.PathLike[str] | None = None,
+                         registry: dict[str, Any] | None = None,
+                         environ: Mapping[str, str] | None = None) -> ResolvedModelRoute:
+    """Resolve one council/planning member on its preferred route.
+
+    Never contacts a provider. Raises ModelRouteError when the profile has no
+    usable route, falls below the workload's quality floor, lacks its key, or
+    the route's runtime is not switched on, so callers can drop the member
+    rather than seat one whose call will be refused.
+    """
+    env = environ if environ is not None else os.environ
+    access = load_access_config(policy_path)
+    catalog = access.get("routes") or {}
+    selected = registry if registry is not None else _load_model_registry(registry_path)
+    profile = _resolve_model_profile(selected, profile_name)
+    route_name = preferred_member_route(profile, catalog)
+    if route_name is None:
+        raise ModelRouteError(
+            f"profile {profile_name!r} has no switched-on subscription or API route")
+    policy, profile, route = inspect_route_choice(
+        workload, profile_name, route_name, policy_path=policy_path,
+        access_config=access, registry=selected)
+    resolved = _resolved_route(policy, profile, route, dict(env), policy_path=policy_path)
+    if route_name == "direct_api":
+        _validate_client_endpoint(resolved)
+    return resolved
+
+
+def member_route_for(workload: str, profile_name: str, **kwargs: Any) -> str | None:
+    """The route resolve_member_route would seat this member on, or None when
+    it cannot be seated. Never raises: an unreadable config means "not
+    available", never a crashed council."""
+    try:
+        return resolve_member_route(workload, profile_name, **kwargs).route.name
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def member_route_available(workload: str, profile_name: str, **kwargs: Any) -> bool:
+    """Whether resolve_member_route succeeds; never raises."""
+    return member_route_for(workload, profile_name, **kwargs) is not None
+
+
+def member_route_rank(route_name: str | None) -> int:
+    """Sort key putting subscription members ahead of API members."""
+    try:
+        return MEMBER_ROUTE_PREFERENCE.index(route_name)  # type: ignore[arg-type]
+    except ValueError:
+        return len(MEMBER_ROUTE_PREFERENCE)
+
+
+def preferred_member_route_name(profile_name: str, *,
+                                policy_path: str | os.PathLike[str] | None = None,
+                                registry_path: str | os.PathLike[str] | None = None) -> str | None:
+    """preferred_member_route for a profile named in the registry; None when
+    the profile or config cannot be read, so the caller keeps the workload's
+    own route and its own refusal."""
+    try:
+        access = load_access_config(policy_path)
+        profile = _resolve_model_profile(_load_model_registry(registry_path), profile_name)
+        return preferred_member_route(profile, access.get("routes") or {})
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _validate_client_endpoint(resolved: ResolvedModelRoute) -> None:
     # Validate even manually supplied route objects before credentials are
     # read or an SDK client is constructed. Config is not an egress authority.
