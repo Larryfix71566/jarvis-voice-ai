@@ -2,7 +2,7 @@
 date: 2026-11-30
 system: claude
 rows: [WS-27, WS-13]
-prs: [PENDING]
+prs: [440]
 ---
 # WS-27: plain-English summary opens the brief's Bitcoin section
 
