@@ -676,6 +676,121 @@ pinned snapshot and records any difference.
   no stance, rule state or other brief line; the line never carries buying
   or selling language; card, brief, dashboard and replay agree on one fix.
 
+#### Daily Brief: plain-English summary (amended 2026-11-30)
+
+Larry read a short, plain-English Bitcoin summary in his Claude Duet channel
+on 2026-11-30 and asked for it in the brief ("Add this easy to understand
+summary to our daily at the beginning of the bitcoin section", 17:46:26 UTC)
+and in this plan ("Add it to Mortimer plan", 17:48:16 UTC). It joins the
+Additions above under the same rules: daily fix only, never a live price;
+never an input to the stance; no holdings, sizes, prices to trade at or
+orders; a failure omits it and never holds up the brief; and the spoken brief
+is still the stance and one next check only. The summary is not spoken.
+
+- **Position.** First thing under the Bitcoin heading, ahead of the stance,
+  its reason, the next condition, progress and every other Bitcoin line
+  above. Those lines are unchanged and still follow it, so a reader who wants
+  the detail still has it; the summary repeats some of their figures in
+  plain words on purpose.
+- **Shape.** One headline sentence, five labelled bullets in this order, and
+  one closing line:
+  1. **Where it is:** the latest daily close and its move from the close
+     before, for example "closed at $61,100, up 2% from the day before."
+  2. **The line that matters:** the provisional low in dollars, described as
+     the lowest daily close of this downturn with the day it was set, and the
+     close's distance above it.
+  3. **If it closes below:** "the 'bottom is in' idea is off, and a lower
+     bottom is back on the table." On the day the low breaks, this bullet
+     says so instead and gives the new low being tracked.
+  4. **What would be good news:** a close above the 200-day average
+     (Option 2's), in dollars, called "its average over the last 200 days",
+     with the close's distance below it. When the close is already above
+     that average, the bullet gives the progress toward the recovery rule in
+     words (for example "3 of the 7 straight closes above it that would
+     count") and the prior 84-day closing high to beat; when both are met, it
+     says the recovery rule is met. This mirrors "Levels to watch": it never
+     names a level already crossed.
+  5. **Big picture:** where the close sits by its own history, from the
+     rainbow zone at the same fix in the position words below (for example
+     "lower middle by its own history, 3rd lowest of 7 bands"), and the trend
+     as "down" or "up" from the trend regime line's Bear or Bull. With no
+     regime yet, the trend clause is left out.
+  The closing line restates the stance in plain words: **Wait for
+  confirmation** reads 'So the call is still "wait": no recovery signal yet,
+  and the low hasn't broken' (or "...and the low has broken, so a new low is
+  being tracked" on that day); **Watch the recovery** reads 'So the call is
+  "watch": it is above its 200-day average, with N of 7 straight closes so
+  far'; **Recovery rule met** reads "The recovery rule is met. That isn't
+  proof of a lasting rise." **No fresh call** replaces the whole summary with
+  one sentence naming the last verified close and its date; it never shows a
+  stale summary.
+- **Headline.** Says what changed when something did, using the stance's
+  existing lead rule: the stance changed, the provisional low broke, the
+  close crossed the 200-day average, the recovery rule fired or a signal
+  reversed. Otherwise it says nothing has changed, for example "Bitcoin is
+  holding above its line in the sand, and nothing has changed." The bullets
+  are reworded on those days as described above; on other days only the
+  figures move.
+- **Position words.** Bands 1 and 2 are "low", 3 "lower middle", 4 "middle",
+  5 "upper middle", and 6 and 7 "high", always followed by "by its own
+  history" and the band's rank ("2nd lowest of 7 bands"). These follow the
+  zone names already decided above. The band rule above still binds: no
+  "cheap", "expensive", "buy", "sell" or any equivalent; the summary is not
+  stance text, and the zone it names never feeds the stance.
+- **Numbers.** Every figure comes from the same daily fix as the rest of the
+  section, never the live last price. Dollars are rounded to the nearest
+  $100 and percentages to whole numbers, half away from zero; distances are
+  computed from unrounded values as (close minus level) divided by level.
+  A distance that rounds to 0% reads "less than 1%". The day of the low is
+  the provider's date label, which for a 00:00 UTC fix is the US Eastern
+  calendar day of that close (so the 2026-06-30 label reads "June 30"; the
+  frozen stance example above, which names the fix month, is unchanged).
+- **Plain words only.** The summary never says "200-day MA", "moving
+  average", "Mayer", "provisional low", "regime", "rainbow", "power law",
+  "fix" or "UTC"; the lines under it keep their exact terms.
+- **Worked example (frozen fix, not a current recommendation).** At the
+  2026-11-23 00:00 UTC fix frozen above (close $61,103.71, 200-day average
+  $72,319.11), with the close before $60,122.61, the provisional low
+  $58,525.08 from the 2026-06-30 label, the close in rainbow band 3 of 7 and
+  the regime Bear since 2026-11-18:
+
+  > Bitcoin is holding above its line in the sand, and nothing has changed.
+  >
+  > - **Where it is:** closed at $61,100, up 2% from the day before.
+  > - **The line that matters:** $58,500, the lowest daily close of this
+  >   downturn, set on June 30. It's 4% above that.
+  > - **If it closes below:** the "bottom is in" idea is off, and a lower
+  >   bottom is back on the table.
+  > - **What would be good news:** a close above $72,300, its average over
+  >   the last 200 days. It's 16% below that now.
+  > - **Big picture:** lower middle by its own history (3rd lowest of 7
+  >   bands), and the trend is down.
+  >
+  > So the call is still "wait": no recovery signal yet, and the low hasn't
+  > broken.
+
+  The prior close, provisional low, band and regime in this example come
+  from the channel's test stand-in over Coin Metrics daily closes and were
+  not reproduced in this PR (the close sits 29% of the way up the corridor,
+  just above the edge between bands 2 and 3); the first build step recomputes them on the pinned snapshot
+  and records any difference with the snapshot checksum.
+- **Self-check fixture.** Committed with expected text written before the
+  code: the worked example above at the frozen fix, word for word; a
+  synthetic series for each change day (low broken, 200-day average crossed,
+  stance changed to each value, rule fired, signal reversed); a close above
+  both levels; rounding edges (a distance of exactly 0.5%, one that rounds to
+  0%, and a dollar figure ending in exactly $50); a band on each position
+  word; no regime yet; and a missed fix (No fresh call). The daily self-check
+  withholds the summary, and says so, when a recomputation of the frozen fix
+  differs.
+- **Exit:** the fixture passes; changing the live last price changes no word
+  of the summary; changing the summary's wording or rounding moves no stance,
+  rule state or other brief line; no word from the plain-words or band lists
+  above appears; every figure in it equals, after rounding, the figure for
+  the same fix in the lines under it (levels to watch, progress, regime, 4-year
+  line); it is the first Bitcoin line at the narrowest supported Mac window
+  and at large text; and card, brief, dashboard and replay agree on one fix.
+
 ## 4. Durable task, evidence and proactive follow-through contract
 
 The proposed WS-24 record is the overall-task authority; agent runs, attempts,

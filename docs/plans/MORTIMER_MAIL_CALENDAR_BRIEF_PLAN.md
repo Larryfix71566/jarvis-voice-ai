@@ -55,8 +55,9 @@ this revision covers only the brief's own layout and does not depend on them. D1
   ("All defaults", 15:31:27 UTC, Claude Duet channel).
 - **Short and readable.** Each section is a few short lines. Mail keeps its
   per-account status and count rows and its newest headlines (P3m). Bitcoin
-  keeps WS-27's stance, reason, next condition, progress, 4-year average line,
-  labelled last price and cutoff, and carries no chart. Lines never depend on
+  opens with WS-27's plain-English summary (enhancement plan §3.4, amended
+  2026-11-30), then keeps WS-27's stance, reason, next condition, progress,
+  4-year average line, labelled last price and cutoff, and carries no chart. Lines never depend on
   a wide window: the card is checked at the narrowest supported Mac window and
   at large text, and on iPhone once its result transport is accepted.
 - **Dashboard, not a link.** The charts live on the WS-27 dashboard, which
