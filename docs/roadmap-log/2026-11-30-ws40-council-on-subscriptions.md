@@ -2,7 +2,7 @@
 date: 2026-11-30
 system: claude
 rows: [WS-40]
-prs: []
+prs: [436]
 ---
 # WS-40: the council seats subscription models
 
