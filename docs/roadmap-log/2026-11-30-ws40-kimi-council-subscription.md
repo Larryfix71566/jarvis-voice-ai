@@ -2,7 +2,7 @@
 date: 2026-11-30
 system: claude
 rows: [WS-40]
-prs: [TBD]
+prs: [438]
 ---
 # WS-40: a Kimi subscription route for the council
 
