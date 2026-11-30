@@ -47,6 +47,7 @@ from jarvis.model_routing import (
     ModelRouteError,
     ResolvedModelRoute,
     make_sync_route_client,
+    preferred_member_route_name,
     resolve_model_route_checked,
     resolve_policy,
 )
@@ -236,8 +237,16 @@ async def _member_route(profile: dict[str, Any], workload: str,
             raise ModelBudgetUnavailable("budget_scope_mismatch")
         if key in execution.routes:
             return execution.routes[key]
-    resolving = asyncio.to_thread(resolve_model_route_checked,
-                                   workload, explicit_profile=name)
+    # Larry 2026-11-30: each member runs on its provider's subscription when
+    # one covers it and on its own API endpoint only when none does, instead
+    # of every member being forced onto the workload's single route (which
+    # refused every OpenRouter member). None keeps the workload's route.
+    def _resolve() -> ResolvedModelRoute:
+        return resolve_model_route_checked(
+            workload, explicit_profile=name,
+            explicit_route=preferred_member_route_name(name))
+
+    resolving = asyncio.to_thread(_resolve)
     resolved = (await _await_owned(resolving, execution)
                 if execution is not None else await resolving)
     if execution is not None:
@@ -1335,7 +1344,13 @@ async def _draft_candidates_inner(
     # (frontier) — still NOT the tier-1-only ladder convene() uses, this
     # pathway remains outside the escalation tiers entirely, just a
     # narrower unforced-default tier list.
-    all_key_present = [m for m in available_models() if m["key_present"]]
+    # 2026-11-30: "usable" is council_config.eligible_members — key present
+    # on the legacy path, a subscription or API route on the routed path.
+    registry_models = available_models()
+    # Same workload _call_profile will route these calls under.
+    proposer_workload = "planning" if proposer_system_prompt == PLAN_AUTHOR_PROMPT else "council"
+    usable = set(council_config.eligible_members(registry_models, proposer_workload))
+    all_key_present = [m for m in registry_models if m["name"] in usable]
     picked_proposers = (members or {}).get("proposers") or []
     if picked_proposers:
         proposer_names = [
@@ -1390,10 +1405,14 @@ async def _draft_candidates_inner(
     live_usage = _empty_usage_totals()
     if judge:
         proposing = {p.profile for p in proposals}
-        eligible = [
-            m for m in available_models()
-            if m["key_present"] and m["name"] not in proposing
-        ]
+        judge_pool = [m for m in available_models() if m["name"] not in proposing]
+        # eligible_members returns subscription members first, so the capped
+        # default below prefers them within each judge tier.
+        # Judges run under the council workload (PLAN_JUDGE_PROMPT is not
+        # PLAN_AUTHOR_PROMPT), so they are checked against its floor.
+        judge_order = council_config.eligible_members(judge_pool, "council")
+        by_name = {m["name"]: m for m in judge_pool}
+        eligible = [by_name[name] for name in judge_order]
         picked_judges = (members or {}).get("judges") or []
         if picked_judges:
             # An explicit selection is never capped — same rule as proposers.
@@ -1408,9 +1427,7 @@ async def _draft_candidates_inner(
             limit = council_config.PLANNING_DEFAULT_JUDGE_LIMIT
             judge_names = []
             for tier in council_config.PLANNING_DEFAULT_JUDGE_TIERS:
-                for name in _sort_by_registry(
-                    [m["name"] for m in eligible if m.get("tier") == tier]
-                ):
+                for name in [m["name"] for m in eligible if m.get("tier") == tier]:
                     if len(judge_names) >= limit:
                         break
                     judge_names.append(name)

@@ -19,6 +19,7 @@ decisions already name; it invents no new selection semantics.
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 from typing import Any
 
@@ -247,6 +248,37 @@ def _profiles_for_tier_name(
     ]
 
 
+def routing_enabled() -> bool:
+    return os.environ.get("JARVIS_MODEL_ROUTING_ENABLED") == "1"
+
+
+def eligible_members(
+    profiles: list[dict[str, Any]], workload: str, *,
+    registry: dict[str, Any] | None = None,
+) -> list[str]:
+    """Names of the profiles that can actually be seated, subscription first.
+
+    Routing off (the legacy direct path): a profile is eligible when its API
+    key is present, exactly as before. Routing on: a profile is eligible when
+    jarvis.model_routing.resolve_member_route can seat it, which is its
+    provider's subscription when one covers it and its own API endpoint only
+    when none does (Larry 2026-11-30: "establish the use of our subscriptions
+    for the council as well"). Before this the council admitted only key
+    holders, so subscription profiles (which carry no key) were never seated
+    and the OpenRouter profiles that were seated were then refused by the
+    subscription route: no member could run. Order is kept within a route;
+    subscription members move ahead of API members.
+    """
+    if not routing_enabled():
+        return [p["name"] for p in profiles if p.get("key_present")]
+    from jarvis.model_routing import member_route_for, member_route_rank
+    routed = [(p["name"], member_route_for(workload, p["name"], registry=registry))
+              for p in profiles]
+    seated = [(name, route) for name, route in routed if route is not None]
+    seated.sort(key=lambda item: member_route_rank(item[1]))
+    return [name for name, _route in seated]
+
+
 def _usable_profiles_for_tier_name(
     tier_name: str, *, registry_path: str | None,
     selected: dict[str, list[str]] | None,
@@ -255,10 +287,10 @@ def _usable_profiles_for_tier_name(
 ) -> list[str]:
     """D9's picker rules applied to one tier name: narrow to the UI
     selection if one was given (empty/absent selection falls back to the
-    tier's full registry membership), drop any profile whose API key is
-    not present (a missing key must never silently shrink a council,
-    §0.1.5 — it is filtered here so the caller can still fall back to the
-    next tier up), and drop anything in `exclude` (D5's per-member
+    tier's full registry membership), drop any profile that cannot be
+    seated (eligible_members: no API key on the legacy path, no usable
+    subscription or API route on the routed path; filtered here so the
+    caller can still fall back to the next tier up), and drop anything in `exclude` (D5's per-member
     disjointness enforcement: a name already used as a proposer in this
     round is never eligible to judge in it, even if its tier name is
     also a judge tier name)."""
@@ -270,11 +302,11 @@ def _usable_profiles_for_tier_name(
         profiles = [p for p in profiles if p["name"] in picked]
     exclude = exclude or set()
     excluded_identities = {identities.get(name, name) for name in exclude}
-    return [
-        p["name"] for p in profiles
-        if p["key_present"] and p["name"] not in exclude
-        and identities[p["name"]] not in excluded_identities
+    candidates = [
+        p for p in profiles
+        if p["name"] not in exclude and identities[p["name"]] not in excluded_identities
     ]
+    return eligible_members(candidates, "council", registry=registry)
 
 
 def _fallback_up(
@@ -383,6 +415,32 @@ def resolve_members(
             if identities[n] not in seen:
                 seen.add(identities[n])
                 out.append(n)
+
+    # 2026-11-30 — proposer backfill, routed path only. With OpenRouter
+    # kept (Larry 2026-11-30), tier 1's economy tier is the one OpenRouter
+    # profile, so every tier-1 round was council_too_small (one proposer,
+    # COUNCIL_MIN_PROPOSERS = 2). Top up from the tiers above, subscription
+    # members first (eligible_members' order), until the minimum is met.
+    # The legacy path keeps its old behaviour exactly, and so does a round
+    # whose membership the console narrowed by hand (`selected`): a picked
+    # set is the user's choice and is never widened.
+    if (role == "proposers" and routing_enabled() and not any((selected or {}).values())
+            and len(out) < COUNCIL_MIN_PROPOSERS):
+        known = [t for t in tier_names if t in _TIER_ORDER]
+        if known:
+            highest_idx = max(_TIER_ORDER.index(t) for t in known)
+            for candidate in _TIER_ORDER[highest_idx + 1:]:
+                if len(out) >= COUNCIL_MIN_PROPOSERS:
+                    break
+                for n in _usable_profiles_for_tier_name(
+                    candidate, registry_path=registry_path, selected=selected,
+                    exclude=exclude, registry=registry,
+                ):
+                    if len(out) >= COUNCIL_MIN_PROPOSERS:
+                        break
+                    if identities[n] not in seen:
+                        seen.add(identities[n])
+                        out.append(n)
 
     # MORTIMER_LLM_COUNCIL_V2_PLAN.md V8 — judge-pool backfill. Judges
     # only: a thin judge pool (today, tier 1's single mid profile) makes
