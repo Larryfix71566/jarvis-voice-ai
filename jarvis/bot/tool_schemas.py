@@ -58,6 +58,7 @@ def supervisor_tool_schemas(
     follow_up: bool = False,
     weather: bool = False,
     brief: bool = False,
+    hand_off_schema: dict | None = None,
 ) -> list[dict]:
     """OpenAI-style tool schemas the Supervisor sees, for one configuration.
 
@@ -71,9 +72,15 @@ def supervisor_tool_schemas(
     The flags are the same kill switches that decide registration, so a
     caller cannot show the model a tool it did not register — or register
     one it did not describe in the prompt.
+
+    `hand_off_schema` (WS-42 fast path) goes right after `delegate_schema`
+    when given, so the menu with both tools reads delegate_task, hand_off,
+    then everything else in its usual order. None (the default) leaves every
+    existing menu byte for byte as it was.
     """
     schemas: list[dict] = [
         *( [delegate_schema] if delegate_schema is not None else [] ),
+        *( [hand_off_schema] if hand_off_schema is not None else [] ),
         SET_VOICE_SCHEMA,
         REMEMBER_SCHEMA,
         COST_SUMMARY_SCHEMA,

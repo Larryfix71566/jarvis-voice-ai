@@ -82,3 +82,144 @@ async def test_flag_on_hand_off_runs_a_step_through_the_registered_handler(
     assert seen["workload"] == "orchestration"
     assert len(delivered) == 1
     assert str(delivered[0]).startswith("done\n[routed by claude-fable-5-2: scheduler]")
+
+
+# --- WS-42 fast path (JARVIS_ORCHESTRATOR_FAST_PATH) -------------------------
+
+class _Params:
+    def __init__(self, arguments, delivered):
+        self.arguments = arguments
+        self._delivered = delivered
+
+    async def result_callback(self, result):
+        self._delivered.append(result)
+
+
+def _fast_path_env(monkeypatch):
+    monkeypatch.setenv("JARVIS_ORCHESTRATOR_ENABLED", "1")
+    monkeypatch.setenv("JARVIS_ORCHESTRATOR_FAST_PATH", "1")
+
+
+def _no_router(monkeypatch):
+    """Any routing call fails the test: a one-specialist turn must not route."""
+    from jarvis.agents import orchestration as orch
+    calls = []
+
+    async def fake_execute_chat(request, resolved, **kwargs):
+        calls.append(request.workload)
+        raise AssertionError("the router was called on a one-specialist turn")
+
+    monkeypatch.setattr(orch, "execute_chat", fake_execute_chat)
+    return calls
+
+
+def test_fast_path_alone_without_the_orchestrator_changes_nothing(runtime, fakes, monkeypatch):
+    monkeypatch.delenv("JARVIS_ORCHESTRATOR_ENABLED", raising=False)
+    _, off_llm, off_aggs, _ = build_pipeline(FakeTransport(), runtime)
+    monkeypatch.setenv("JARVIS_ORCHESTRATOR_FAST_PATH", "1")
+    _, llm, aggregators, _ = build_pipeline(FakeTransport(), runtime)
+    assert "hand_off" not in llm.functions
+    assert _tool_names(aggregators) == _tool_names(off_aggs)
+    assert _system_prompt_of(aggregators) == _system_prompt_of(off_aggs)
+
+
+def test_fast_path_registers_both_tools_delegate_task_first(runtime, fakes, monkeypatch):
+    _fast_path_env(monkeypatch)
+    _, llm, aggregators, _ = build_pipeline(FakeTransport(), runtime)
+    assert "delegate_task" in llm.functions and "hand_off" in llm.functions
+    names = _tool_names(aggregators)
+    assert names[:2] == ["delegate_task", "hand_off"]
+    assert names.count("delegate_task") == 1 and names.count("hand_off") == 1
+    prompt = _system_prompt_of(aggregators)
+    assert "When one specialist can do the whole request in one task, call delegate_task" in prompt
+    assert "call hand_off once for the whole request" in prompt
+
+
+def test_fast_path_keeps_every_other_tool(runtime, fakes, monkeypatch):
+    monkeypatch.delenv("JARVIS_ORCHESTRATOR_ENABLED", raising=False)
+    _, off_llm, off_aggs, _ = build_pipeline(FakeTransport(), runtime)
+    _fast_path_env(monkeypatch)
+    _, llm, aggregators, _ = build_pipeline(FakeTransport(), runtime)
+    assert sorted(set(llm.functions) - {"hand_off"}) == sorted(off_llm.functions)
+    assert [n for n in _tool_names(aggregators) if n != "hand_off"] == _tool_names(off_aggs)
+
+
+async def test_fast_path_single_helper_turn_skips_the_router(runtime, fakes, monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    _fast_path_env(monkeypatch)
+    router_calls = _no_router(monkeypatch)
+    _, llm, _, _ = build_pipeline(FakeTransport(), runtime)
+    runtime.voice_state.user_text = "set an alarm for six"
+    delivered = []
+    await llm.functions["delegate_task"](
+        _Params({"agent_name": "scheduler", "task": "Set an alarm for 6 AM."}, delivered))
+    assert delivered == ["done"]
+    assert router_calls == []
+    assert "voice_fast_path agent=scheduler" in caplog.text
+    assert "Set an alarm" not in caplog.text.split("voice_fast_path", 1)[1].splitlines()[0]
+
+
+async def test_fast_path_multi_helper_turn_hands_off_both_steps(runtime, fakes, monkeypatch):
+    from types import SimpleNamespace
+
+    from jarvis.agents import orchestration as orch
+
+    seen = []
+
+    async def fake_execute_chat(request, resolved, **kwargs):
+        seen.append(request.workload)
+        return SimpleNamespace(
+            text=('{"steps": [{"agent_name": "librarian", "task": "Save a note: plumber Tuesday."},'
+                  ' {"agent_name": "scheduler", "task": "Remind me Monday at 9 AM."}],'
+                  ' "ask_user": null}'),
+            model="claude-fable-5-2")
+
+    monkeypatch.setattr(orch, "execute_chat", fake_execute_chat)
+    _fast_path_env(monkeypatch)
+    _, llm, _, _ = build_pipeline(FakeTransport(), runtime)
+    runtime.voice_state.user_text = "save a note that the plumber comes Tuesday and remind me Monday"
+    delivered = []
+    await llm.functions["hand_off"](_Params({"note": "note and reminder"}, delivered))
+    assert seen == ["orchestration"]
+    assert len(delivered) == 1
+    text = str(delivered[0])
+    assert "[routed by claude-fable-5-2:" in text
+    assert "librarian" in text and "scheduler" in text
+
+
+async def test_fast_path_router_failure_starts_no_work(runtime, fakes, monkeypatch):
+    from jarvis.agents import orchestration as orch
+
+    async def timing_out(request, resolved, **kwargs):
+        raise TimeoutError()
+
+    monkeypatch.setattr(orch, "execute_chat", timing_out)
+    _fast_path_env(monkeypatch)
+    _, llm, _, _ = build_pipeline(FakeTransport(), runtime)
+    runtime.voice_state.user_text = "save a note and set a reminder"
+    delivered = []
+    await llm.functions["hand_off"](_Params({"note": "two things"}, delivered))
+    assert len(delivered) == 1
+    assert str(delivered[0]).startswith("FAILED:")
+    assert "No work was started." in str(delivered[0])
+
+
+async def test_fast_path_single_helper_failure_is_reported_not_rerouted(runtime, fakes, monkeypatch):
+    from tests.integration import test_bot_wiring as bw
+    from tests.unit.test_orchestrator import FakeSubAgent
+
+    agents = bw._fake_sub_agents()
+    agents["scheduler"] = FakeSubAgent("scheduler", result="FAILED: no clock")
+    monkeypatch.setattr(bw.bp, "load_sub_agents", lambda settings, registry: agents)
+    _fast_path_env(monkeypatch)
+    router_calls = _no_router(monkeypatch)
+    _, llm, _, _ = build_pipeline(FakeTransport(), runtime)
+    runtime.voice_state.user_text = "set an alarm for six"
+    delivered = []
+    await llm.functions["delegate_task"](
+        _Params({"agent_name": "scheduler", "task": "Set an alarm for 6 AM."}, delivered))
+    assert len(delivered) == 1
+    assert "FAILED" in str(delivered[0])
+    assert router_calls == []

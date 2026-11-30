@@ -51,6 +51,7 @@ from jarvis.voice_sources import ClassifiedText, text_policy
 logger = logging.getLogger(__name__)
 
 ORCHESTRATOR_ENABLED_ENV = "JARVIS_ORCHESTRATOR_ENABLED"
+FAST_PATH_ENV = "JARVIS_ORCHESTRATOR_FAST_PATH"
 WORKLOAD = "orchestration"
 MAX_STEPS = 4
 TASK_MAX_CHARS = 2000
@@ -79,6 +80,22 @@ def orchestrator_enabled(environ: Mapping[str, str] | None = None) -> bool:
     """
     env = os.environ if environ is None else environ
     return str(env.get(ORCHESTRATOR_ENABLED_ENV, "")).strip().lower() in _TRUTHY
+
+
+def fast_path_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """WS-42 fast path (release closure plan §10.4 row 5; review 2026-11-29 fix 5).
+
+    True only when the orchestrator is on AND JARVIS_ORCHESTRATOR_FAST_PATH is
+    "1", "true" or "yes". Then the voice model keeps delegate_task for a
+    request one specialist can do in one task, and calls hand_off only for
+    requests that need two or more specialists or dependent steps, so a
+    single-specialist turn skips the routing call. With the orchestrator off,
+    delegate_task is already the only path, so this flag means nothing there.
+    """
+    env = os.environ if environ is None else environ
+    if not orchestrator_enabled(env):
+        return False
+    return str(env.get(FAST_PATH_ENV, "")).strip().lower() in _TRUTHY
 
 
 @dataclass(frozen=True)

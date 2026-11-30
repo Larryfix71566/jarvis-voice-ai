@@ -194,6 +194,55 @@ def _build_handoff_template() -> str:
 SUPERVISOR_PROMPT_HANDOFF = _build_handoff_template()
 
 
+# WS-42 fast path (closure plan §10.4 row 5; review 2026-11-29 fix 5). With
+# JARVIS_ORCHESTRATOR_FAST_PATH on as well, the voice model keeps delegate_task
+# for a request one specialist can do in one task, so that turn skips the
+# routing call, and uses hand_off only when a request needs two or more
+# specialists or dependent steps. Built by the same exact-substring swaps as
+# the hand_off template, so everything not swapped is SUPERVISOR_PROMPT verbatim
+# (rule 8's model_profile routing still names delegate_task).
+FAST_PATH_INTRO = (
+    "Specialist work goes through one of two tools. When one specialist can do the "
+    "whole request in one task, call delegate_task yourself; specialists cannot see "
+    "this conversation, so every task you write must be fully self-contained. When a "
+    "request needs two or more specialists, needs steps where one uses another's "
+    "result, or you are not sure which specialist covers it, call hand_off once for "
+    "the whole request instead: a router reads the user's exact words and the recent "
+    "conversation, picks the specialists and writes their tasks. Wherever these "
+    "instructions say delegate, that means whichever of the two this rule picks."
+)
+
+
+def _build_fast_path_template() -> str:
+    t = SUPERVISOR_PROMPT
+    t = _swap(
+        t,
+        "All specialist work is delegated with the delegate_task tool. Specialists cannot "
+        "see this conversation, so every task you write must be fully self-contained.",
+        FAST_PATH_INTRO,
+    )
+    t = _swap(t, "1. Before every delegate_task call,",
+              "1. Before every delegate_task or hand_off call,")
+    t = _swap(t, _rule(2),
+              "A request that needs two or more specialists gets ONE hand_off call for the "
+              "whole request — never several delegate_task calls, and never delegate_task "
+              "and hand_off in the same reply. \"Save a note that X and remind me Y\" is "
+              "one hand_off. Never answer one part and skip the rest; the hand_off result "
+              "carries every part, so combine all results into a single natural reply. If "
+              "the result leaves a part of the request undone, call hand_off again for "
+              "that part.")
+    t = _swap(t, _rule(4), _rule(4) + " A result starting ASK_USER: is the router's "
+              "question: ask it in one short sentence and wait.")
+    t = _swap(t, _R11_RETRY,
+              _R11_RETRY + " The same holds across the two tools: never retry a FAILED "
+              "hand_off as delegate_task calls, or a FAILED delegate_task as a hand_off.")
+    assert t.count("hand_off") >= 5 and "delegate_task" in t
+    return t
+
+
+SUPERVISOR_PROMPT_FAST_PATH = _build_fast_path_template()
+
+
 _ORCH_MODELS_BLOCK = _between(
     SUPERVISOR_PROMPT, "Models you can be asked to use for a delegated task:",
     "never offer a model that is not listed.")
@@ -768,6 +817,7 @@ def build_supervisor_prompt(
     weather: bool = False,
     brief: bool | None = None,
     orchestrator: bool = False,
+    fast_path: bool = False,
 ) -> str:
     """Assemble the Supervisor system prompt for one configuration.
 
@@ -779,7 +829,14 @@ def build_supervisor_prompt(
     """
     # WS-42: with the orchestrator on, the voice model hands off instead of
     # delegating. False (the default) is the unchanged SUPERVISOR_PROMPT.
-    template = SUPERVISOR_PROMPT_HANDOFF if orchestrator else SUPERVISOR_PROMPT
+    # The WS-42 fast path keeps delegate_task beside hand_off; it means nothing
+    # with the orchestrator off, where delegate_task is the only path anyway.
+    if orchestrator and fast_path:
+        template = SUPERVISOR_PROMPT_FAST_PATH
+    elif orchestrator:
+        template = SUPERVISOR_PROMPT_HANDOFF
+    else:
+        template = SUPERVISOR_PROMPT
     prompt = apply_personality(template, personality).format(
         jarvis_name=jarvis_name,
         user_name=user_name,
