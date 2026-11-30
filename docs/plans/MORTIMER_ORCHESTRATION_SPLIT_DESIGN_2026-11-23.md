@@ -328,6 +328,18 @@ From the test plan's bench folder (`~/mortimer-bench`, test plan §8.1):
 
 ---
 
+## 9a. Design amendment, 2026-11-30: single-specialist fast path
+
+Larry approved building it in his Claude Duet channel on 2026-11-30 ("Build both"). It is release closure plan §10.4 row 5 and fix 5 of the 2026-11-29 architecture review, which measured a routing call at 1.67 s (Sonnet 5.5), 1.97 s (Opus 5.5 low) and 2.14 s (Opus 5.5 medium); Fable 5.2 was not measured.
+
+- **What changes:** with `JARVIS_ORCHESTRATOR_ENABLED` and the new `JARVIS_ORCHESTRATOR_FAST_PATH` both on, the voice menu carries `delegate_task` and `hand_off`, in that order. A request one specialist can do in one task goes straight to `delegate_task`, written by the voice model as before the split, so it makes no routing call. A request that needs two or more specialists, steps that use another step's result, or where the voice model is unsure which specialist covers it, gets one `hand_off`, unchanged.
+- **Prompt:** `SUPERVISOR_PROMPT_FAST_PATH`, built from `SUPERVISOR_PROMPT` by exact swaps of the intro sentence and rules 1, 2, 4 and 11. Rule 8 stays verbatim, so a named model still rides on `delegate_task`'s `model_profile`. `HANDOFF_ADDENDUM`'s `continuation` advice is right again in this mode, because `delegate_task` is back.
+- **What it does not do:** nothing refuses several `delegate_task` calls in one reply; the routing choice is prompt-led. The WS-40 bridge still accepts several tool calls per reply (PR 433), so a model that ignores the rule gets the old pre-split behaviour, not an error. The pre-started orchestrator CLI in the same row is not built here.
+- **Logs:** `orchestrator_mode mode=off|hand_off|fast_path` once per pipeline build; `voice_fast_path agent=<name>` on each fast-path call (the agent name only). Compare with the existing `hand_off_decision ms=` lines; a `hand_off_decision` with `steps=1` while the fast path is on is a missed fast path.
+- **Not verified:** that the voice model picks the right tool (the routing eval does not cover `hand_off`), and the end-to-end saving on the Mac. The menu changes, so the Mac needs a new voice tool receipt before the flag is used.
+
+---
+
 ## 10. Decisions for Larry
 
 1. Build option B (hand-off plus a text orchestrator), behind a flag, after the acknowledgement fix?
