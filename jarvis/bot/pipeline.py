@@ -80,7 +80,7 @@ from jarvis.bot.voice_guidance import (
     rtvi_observer_params,
     is_real_user_message,
 )
-from jarvis.agents.orchestration import build_hand_off_tool, orchestrator_enabled
+from jarvis.agents.orchestration import build_hand_off_tool, fast_path_enabled, orchestrator_enabled
 from jarvis.bot.sensitive_turn import is_sensitive as _voice_is_sensitive
 from jarvis.voice_workflows import wrap_delegate_handler
 from jarvis.bot.follow_up import (
@@ -1574,6 +1574,11 @@ def build_pipeline(
     # itself below, so the voice-workflow hook never runs twice on one result.
     raw_delegate_handler = delegate_handler
     orchestrator_on = orchestrator_enabled()
+    # WS-42 fast path: with it on, delegate_task stays on the menu beside
+    # hand_off, so a one-specialist turn skips the routing call.
+    fast_path_on = fast_path_enabled()
+    _logger.info("orchestrator_mode mode=%s",
+                 "fast_path" if fast_path_on else ("hand_off" if orchestrator_on else "off"))
     delegate_handler = wrap_delegate_handler(
         delegate_handler,
         gate=runtime.handoff_gate,
@@ -1980,6 +1985,7 @@ def build_pipeline(
         weather=local_weather_on,
         brief=brief_on,
         orchestrator=orchestrator_on,
+        fast_path=fast_path_on,
     )
 
     # Phase 4 Rev 3.4 Stage A2 — see memory_stats above. Logged with the
@@ -2042,10 +2048,21 @@ def build_pipeline(
             foreground_requests=runtime.foreground_requests, sources=runtime.voice_sources,
         )
 
+    voice_delegate_handler = weather_delegate_handler if command_console_enabled else delegate_handler
+    if fast_path_on:
+        _plain_voice_delegate_handler = voice_delegate_handler
+
+        async def voice_delegate_handler(arguments: dict) -> Any:
+            # Content-free: the agent name only, never the task text. Read
+            # beside hand_off_decision to compare the two paths' turn times.
+            _logger.info("voice_fast_path agent=%s",
+                         str((arguments or {}).get("agent_name") or "?")[:40])
+            return await _plain_voice_delegate_handler(arguments)
+
+    if not orchestrator_on or fast_path_on:
+        register_voice_tool("delegate_task", voice_delegate_handler)
     if orchestrator_on:
         register_voice_tool("hand_off", hand_off_handler)
-    else:
-        register_voice_tool("delegate_task", weather_delegate_handler if command_console_enabled else delegate_handler)
     register_voice_tool("set_voice", set_voice_handler)
     register_voice_tool("remember", remember_handler)
     register_voice_tool("cost_summary", cost_summary_handler)
@@ -2112,7 +2129,8 @@ def build_pipeline(
     standard_tools = [
         to_function_schema(schema)
         for schema in supervisor_tool_schemas(
-            hand_off_schema if orchestrator_on else delegate_schema,
+            delegate_schema if (fast_path_on or not orchestrator_on) else hand_off_schema,
+            hand_off_schema=hand_off_schema if fast_path_on else None,
             ui_control=ui_control_enabled,
             screen=screen_enabled,
             clipboard=clipboard_enabled,
