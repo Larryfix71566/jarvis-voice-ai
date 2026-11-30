@@ -1352,7 +1352,15 @@ async def _draft_candidates_inner(
     usable = set(council_config.eligible_members(registry_models, proposer_workload))
     all_key_present = [m for m in registry_models if m["name"] in usable]
     picked_proposers = (members or {}).get("proposers") or []
-    if picked_proposers:
+    if picked_proposers and council_config.routing_enabled():
+        # An explicit pick is never silently narrowed on the routed path: a
+        # picked member that cannot run (below the workload's quality floor,
+        # no route) refuses the whole round when it is pinned below, before
+        # any model call, rather than quietly dropping out.
+        proposer_names = [
+            m["name"] for m in registry_models if m["name"] in picked_proposers
+        ]
+    elif picked_proposers:
         proposer_names = [
             m["name"] for m in all_key_present if m["name"] in picked_proposers
         ]
