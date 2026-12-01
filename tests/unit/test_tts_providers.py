@@ -49,6 +49,10 @@ class TestProviderSelection:
         assert tts_provider({"JARVIS_TTS_PROVIDER": ""}) == "elevenlabs"
         assert tts_provider({"JARVIS_TTS_PROVIDER": "  "}) == "elevenlabs"
 
+    def test_designed_accepted_case_insensitive(self):
+        assert tts_provider({"JARVIS_TTS_PROVIDER": "Designed"}) == "designed"
+        assert normalize_tts_provider(" DESIGNED ") == "designed"
+
     def test_kokoro_when_set_case_insensitive(self):
         assert tts_provider({"JARVIS_TTS_PROVIDER": "Kokoro"}) == "kokoro"
 
@@ -96,6 +100,39 @@ class TestBuild:
         assert tts._voice == "bm_george"
         assert tts._base_url == "http://127.0.0.1:7863"
 
+    def test_designed_without_local_voice_refuses_naming_the_fallback(self):
+        with pytest.raises(TTSConfigError, match="Kokoro fallback voice"):
+            check_tts_settings(_settings(jarvis_tts_provider="designed"))
+        with pytest.raises(TTSConfigError, match="JARVIS_LOCAL_TTS_VOICE"):
+            _build(_settings(jarvis_tts_provider="designed", jarvis_local_tts_voice=" "))
+
+    def test_designed_needs_no_elevenlabs_key(self):
+        s = _settings(jarvis_tts_provider="designed", jarvis_local_tts_voice="bm_x",
+                      elevenlabs_api_key=None)
+        assert check_tts_settings(s) == "designed"
+
+    def test_designed_builds_the_local_client_with_fallback(self):
+        pytest.importorskip("pipecat")
+        pytest.importorskip("aiohttp")
+        from jarvis.bot.local_tts import LocalSpeechTTSService
+
+        s = _settings(jarvis_tts_provider="designed", jarvis_local_tts_voice="bm_x",
+                      elevenlabs_api_key=None)
+        tts = _build(s)
+        assert isinstance(tts, LocalSpeechTTSService)
+        assert tts._voice == "designed:jarvis"
+        assert tts._fallback_voice == "bm_x"
+        assert tts._engine_label == "Designed voice (Qwen3-TTS)"
+        assert tts._base_url == "http://127.0.0.1:7863"
+
+    def test_kokoro_client_has_no_fallback_and_keeps_its_label(self):
+        pytest.importorskip("pipecat")
+        pytest.importorskip("aiohttp")
+        s = _settings(jarvis_tts_provider="kokoro", jarvis_local_tts_voice="bm_x",
+                      elevenlabs_api_key=None)
+        tts = _build(s)
+        assert tts._fallback_voice is None and tts._engine_label == "Kokoro"
+
     def test_no_default_voice_exists_in_source(self):
         assert "af_heart" not in open(providers.__file__, encoding="utf-8").read()
 
@@ -104,6 +141,15 @@ class TestVoiceHandling:
     def test_usage_labels(self):
         assert tts_usage_labels(_settings()) == ("elevenlabs", "eleven_flash_v2_5")
         assert tts_usage_labels(_settings(jarvis_tts_provider="kokoro"))[0] == "local"
+
+    def test_designed_usage_labels(self):
+        assert tts_usage_labels(_settings(jarvis_tts_provider="designed")) == (
+            "local", "qwen3-tts-0.6b-base")
+
+    def test_designed_voice_id_and_not_changeable(self):
+        d = _settings(jarvis_tts_provider="designed", jarvis_local_tts_voice="bm_lewis")
+        assert tts_voice_id(ROW, d) == "designed:jarvis"
+        assert not tts_voice_changeable(d)
 
     def test_voice_id_per_provider(self):
         assert tts_voice_id(ROW, _settings()) == "EL_ID"
@@ -177,6 +223,11 @@ class TestLaunchd:
         assert "speech" in launchd_gen._selected(None, speech=True)
         monkeypatch.setenv("JARVIS_TTS_PROVIDER", "kokoro")
         assert "speech" in launchd_gen._selected(None)
+        monkeypatch.setenv("JARVIS_TTS_PROVIDER", "designed")
+        assert launchd_gen.speech_wanted() is True
+        assert "speech" in launchd_gen._selected(None)
+        monkeypatch.setenv("JARVIS_TTS_PROVIDER", "elevenlabs")
+        assert launchd_gen.speech_wanted() is False
 
     def test_speech_plist_is_a_keepalive_daemon_with_the_reserved_label(self):
         import plistlib
@@ -209,6 +260,12 @@ class TestSettingsValidation:
     def test_kokoro_without_voice_refuses(self):
         with pytest.raises(Exception, match="JARVIS_LOCAL_TTS_VOICE"):
             self._make(jarvis_tts_provider="kokoro")
+
+    def test_designed_without_voice_refuses_and_with_voice_needs_no_key(self):
+        with pytest.raises(Exception, match="JARVIS_LOCAL_TTS_VOICE"):
+            self._make(jarvis_tts_provider="designed")
+        s = self._make(jarvis_tts_provider="designed", jarvis_local_tts_voice="bm_x")
+        assert s.elevenlabs_api_key is None
 
     def test_kokoro_with_voice_needs_no_elevenlabs_key(self):
         s = self._make(jarvis_tts_provider="kokoro", jarvis_local_tts_voice="bm_x")

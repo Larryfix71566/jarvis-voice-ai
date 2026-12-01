@@ -88,6 +88,13 @@ class TestSpeechPart:
         assert speech_part(LocalSpeechTTSService()) == {
             "where": LOCAL, "on_this_mac": True, "provider": "Kokoro", "detail": "bm_daniel"}
 
+    def test_designed_voice_shows_its_own_label(self):
+        svc = LocalSpeechTTSService(voice="designed:jarvis")
+        svc._engine_label = "Designed voice (Qwen3-TTS)"
+        assert speech_part(svc) == {
+            "where": LOCAL, "on_this_mac": True,
+            "provider": "Designed voice (Qwen3-TTS)", "detail": "designed:jarvis"}
+
     def test_local_speech_client_pointed_at_another_machine_is_not_this_mac(self):
         part = speech_part(LocalSpeechTTSService(base_url="http://192.168.1.9:7863"))
         assert (part["where"], part["on_this_mac"]) == (LOCAL, False)

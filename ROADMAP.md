@@ -1583,7 +1583,8 @@ projection, never hidden cards; protected results retain their existing limits.
 **Shared numbers reserved for WS-44, 2026-11-29 (before implementation; release closure plan §10.5):**
 - Port `7863`, the local speech service on localhost.
 - launchd label `com.mortimer.speech`.
-- `JARVIS_TTS_PROVIDER`: `elevenlabs` (default when unset) or `kokoro`; read only in `jarvis/bot/providers.py`. Later values for a cloned voice are added in this entry before use.
+- `JARVIS_TTS_PROVIDER`: `elevenlabs` (default when unset), `kokoro` or `designed`; read only in `jarvis/bot/providers.py`. Later values for a cloned voice are added in this entry before use.
+  - `designed` (reserved 2026-12-01, before implementation): a voice made on the Mac by Qwen3-TTS VoiceDesign from a written description and spoken by Qwen3-TTS 0.6B Base, served by the same speech service on `7863`. No ElevenLabs audio is model input: Larry chose "emulate" on 2026-12-01 after the terms check. Under `designed`, `JARVIS_LOCAL_TTS_VOICE` is required as the Kokoro fallback. Service-side voice ids start `designed:`; the bot speaks `designed:jarvis`. The speech service reads its voices from `MORTIMER_SPEECH_DESIGNED_DIR` (default `services/mortimer-speech/models/designed/`, ignored by git) and gains `POST /warm`. No new port, launchd label, migration, allow-list row or wire field.
 - `JARVIS_LOCAL_TTS_VOICE`: the local preset or voice name; the default is chosen from the item D measurement.
 - `JARVIS_VAD_STOP_SECS`: the turn-end silence window in seconds. The default is 2.5, today's value, so nothing changes when it is unset.
 

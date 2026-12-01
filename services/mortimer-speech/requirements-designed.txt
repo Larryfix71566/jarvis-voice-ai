@@ -1,0 +1,2 @@
+# Optional designed voice (Qwen3-TTS via MLX). Needs Python >= 3.11 and Apple silicon.
+mlx-audio==0.6.9

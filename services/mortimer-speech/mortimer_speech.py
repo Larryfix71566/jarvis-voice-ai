@@ -6,10 +6,17 @@ environment so the bot can keep numpy==1.26.4. It listens on 127.0.0.1 only
 
   GET  /health      -> {"ok": true, "engine": ..., "sample_rate": 24000}
   GET  /voices      -> {"voices": [...], "sample_rate": 24000}
+  POST /warm        -> body {"voice"}; starts loading a designed voice
+                       (see "Designed voices" below); never blocks.
   POST /synthesize  -> body {"text", "voice", "speed"?}; the response is raw
                        16-bit signed little-endian mono PCM at 24000 Hz,
                        streamed one chunk per phrase as Kokoro produces it.
                        Header X-Sample-Rate repeats the rate.
+
+Designed voices (optional): a Qwen3-TTS Base model (mlx-audio, Apple silicon)
+conditioned on a reference WAV that was generated locally by VoiceDesign. Each
+lives in models/designed/<name>/voice.json and is offered as "designed:<name>".
+Kokoro stays the default and the fallback; with none installed nothing changes.
 
 Nothing here imports the bot. The engine is injected into `make_app`, so the
 request handling is testable with a fake engine and no Kokoro installed.
@@ -20,13 +27,17 @@ request handling is testable with a fake engine and no Kokoro installed.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
 import json
 import logging
 import os
 import sys
+import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, NamedTuple, Protocol
 
 from aiohttp import web
 
@@ -46,6 +57,13 @@ _RELEASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-
 MODEL_URL = _RELEASE + MODEL_FILE
 VOICES_URL = _RELEASE + VOICES_FILE
 
+
+DESIGNED_PREFIX = "designed:"
+DEFAULT_DESIGNED_DIR = HERE / "models" / "designed"
+DESIGNED_MODEL_DEFAULT = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
+VOICE_DESIGN_MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
+VOICE_FILE = "voice.json"
+STREAMING_INTERVAL_S = 0.32
 
 ENGINE_KEY: "web.AppKey[Any]" = web.AppKey("engine")
 
@@ -88,13 +106,256 @@ class KokoroEngine:
             yield (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
 
 
+# --------------------------------------------------------------------------
+# Designed voices
+# --------------------------------------------------------------------------
+
+
+class DesignedVoice(NamedTuple):
+    # NamedTuple, not a dataclass: immutable all the same, and it survives being
+    # loaded via spec_from_file_location without a sys.modules entry (as tests do).
+    voice: str
+    model: str
+    ref_audio: Path
+    ref_text: str
+    lang_code: str
+    description: str
+
+
+def designed_dir() -> Path:
+    return Path(os.environ.get("MORTIMER_SPEECH_DESIGNED_DIR", str(DEFAULT_DESIGNED_DIR)))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _load_voice_dir(sub: Path) -> DesignedVoice:
+    """Parse and validate one voice directory; raises ValueError with the reason."""
+    try:
+        meta = json.loads((sub / VOICE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read {VOICE_FILE}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"{VOICE_FILE} is not a JSON object")
+    voice = meta.get("voice")
+    if not isinstance(voice, str) or not voice.startswith(DESIGNED_PREFIX):
+        raise ValueError(f"voice must start with {DESIGNED_PREFIX!r}")
+    if voice[len(DESIGNED_PREFIX):] != sub.name:
+        raise ValueError(f"voice {voice!r} does not match directory name {sub.name!r}")
+    ref_name = meta.get("ref_audio")
+    if (not isinstance(ref_name, str) or not ref_name or "/" in ref_name
+            or "\\" in ref_name or ".." in ref_name):
+        raise ValueError("ref_audio must be a plain filename inside the voice directory")
+    ref_path = sub / ref_name
+    if not ref_path.is_file():
+        raise ValueError(f"ref_audio {ref_name!r} does not exist")
+    ref_text = meta.get("ref_text")
+    if not isinstance(ref_text, str) or not ref_text.strip():
+        raise ValueError("ref_text must be a non-empty string")
+    expected = meta.get("reference_sha256")
+    if not isinstance(expected, str) or _sha256_file(ref_path) != expected.lower():
+        raise ValueError("reference_sha256 does not match the reference audio")
+    model = meta.get("model")
+    if not isinstance(model, str) or not model:
+        model = DESIGNED_MODEL_DEFAULT
+    lang = meta.get("lang_code")
+    if not isinstance(lang, str) or not lang:
+        lang = "english"
+    desc = meta.get("description")
+    return DesignedVoice(voice=voice, model=model, ref_audio=ref_path, ref_text=ref_text,
+                         lang_code=lang, description=desc if isinstance(desc, str) else "")
+
+
+def discover_designed_voices(base: Path) -> dict[str, DesignedVoice]:
+    """Stdlib only; never imports mlx; never raises."""
+    found: dict[str, DesignedVoice] = {}
+    try:
+        subs = sorted(p for p in Path(base).iterdir() if p.is_dir())
+    except OSError:
+        return found
+    for sub in subs:
+        if not (sub / VOICE_FILE).exists():
+            continue
+        try:
+            v = _load_voice_dir(sub)
+        except Exception as exc:  # noqa: BLE001 - discovery must never raise
+            log.warning("designed voice %s skipped: %s", sub.name, exc)
+            continue
+        found[v.voice] = v
+    return found
+
+
+class VoiceNotReady(Exception):
+    def __init__(self, state: str):
+        super().__init__(f"voice not ready ({state})")
+        self.state = state
+
+
+def _default_load_model(repo: str) -> Any:
+    from mlx_audio.tts.utils import load_model
+    return load_model(repo)
+
+
+def _default_load_reference(path: str) -> Any:
+    from mlx_audio.utils import load_audio
+    return load_audio(path, sample_rate=SAMPLE_RATE)
+
+
+class DesignedVoiceEngine:
+    """Qwen3-TTS Base voice cloning. All MLX work runs on one thread."""
+
+    name = "qwen3-tts"
+
+    def __init__(self, voices: dict[str, DesignedVoice], *, load_model=None, load_reference=None):
+        self._voices = dict(voices)
+        self._load_model = load_model or _default_load_model
+        self._load_reference = load_reference or _default_load_reference
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="designed-tts")
+        self._states: dict[str, str] = {v: "cold" for v in self._voices}
+        self._models: dict[str, Any] = {}
+        self._refs: dict[str, Any] = {}
+        self._pending: set[Any] = set()
+        self._speed_logged = False
+
+    def voices(self) -> list[str]:
+        return sorted(self._voices)
+
+    def states(self) -> dict[str, str]:
+        return dict(self._states)
+
+    def _load(self, voice: str) -> None:
+        spec = self._voices[voice]
+        try:
+            model = self._models.get(spec.model)
+            if model is None:
+                model = self._load_model(spec.model)
+                self._models[spec.model] = model
+            self._refs[voice] = self._load_reference(str(spec.ref_audio))
+            self._states[voice] = "ready"
+            log.info("designed voice %s ready", voice)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("designed voice %s failed to load", voice)
+            self._states[voice] = f"failed: {exc}"
+
+    def warm(self, voice: str) -> str:
+        state = self._states[voice]
+        if state == "cold" or state.startswith("failed"):
+            self._states[voice] = "loading"
+            fut = asyncio.get_running_loop().run_in_executor(self._executor, self._load, voice)
+            self._pending.add(fut)
+            fut.add_done_callback(self._pending.discard)
+            return "loading"  # the worker may already have finished; report the start
+        return state
+
+    async def stream(self, text: str, voice: str, speed: float) -> AsyncIterator[bytes]:
+        state = self._states[voice]
+        if state != "ready":
+            raise VoiceNotReady(self.warm(voice))
+        if speed != 1.0 and not self._speed_logged:
+            self._speed_logged = True
+            log.debug("designed voices ignore speed (got %s)", speed)
+        spec = self._voices[voice]
+        model = self._models[spec.model]
+        ref = self._refs[voice]
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        stop = threading.Event()
+
+        def put(item: tuple[str, Any]) -> None:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:  # loop already closed
+                pass
+
+        def produce() -> None:
+            import numpy as np  # lazy: only the real engine path needs it
+            gen = None
+            try:
+                gen = model.generate(text=text, ref_audio=ref, ref_text=spec.ref_text,
+                                     lang_code=spec.lang_code, stream=True,
+                                     streaming_interval=STREAMING_INTERVAL_S)
+                for result in gen:
+                    if stop.is_set():
+                        break
+                    rate = int(result.sample_rate)
+                    if rate != SAMPLE_RATE:
+                        raise RuntimeError(f"qwen3-tts returned {rate} Hz, expected {SAMPLE_RATE}")
+                    audio = np.array(result.audio, dtype=np.float32).reshape(-1)
+                    put(("chunk", (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16).tobytes()))
+            except Exception as exc:  # noqa: BLE001 - surfaced to the consumer
+                put(("error", exc))
+            finally:
+                close = getattr(gen, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                put(("done", None))
+
+        loop.run_in_executor(self._executor, produce)
+        try:
+            while True:
+                kind, value = await queue.get()
+                if kind == "chunk":
+                    yield value
+                elif kind == "error":
+                    raise value
+                else:
+                    return
+        finally:
+            stop.set()  # barge-in / cancellation / normal end: producer stops
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=False)
+
+
+class CombinedEngine:
+    """Kokoro (default, fallback) plus designed voices addressed as designed:<name>."""
+
+    def __init__(self, kokoro: Engine, designed: DesignedVoiceEngine):
+        self._kokoro = kokoro
+        self._designed = designed
+        self.name = f"{kokoro.name}+qwen3-tts"
+
+    def voices(self) -> list[str]:
+        return list(self._kokoro.voices()) + sorted(self._designed.voices())
+
+    def stream(self, text: str, voice: str, speed: float) -> AsyncIterator[bytes]:
+        if voice.startswith(DESIGNED_PREFIX):
+            return self._designed.stream(text, voice, speed)
+        return self._kokoro.stream(text, voice, speed)
+
+    def warm(self, voice: str) -> str:
+        if voice.startswith(DESIGNED_PREFIX):
+            return self._designed.warm(voice)
+        return "ready"
+
+    def designed_states(self) -> dict[str, str]:
+        return self._designed.states()
+
+    def shutdown(self) -> None:
+        self._designed.shutdown()
+
+
 def _bad(message: str, status: int = 400, **extra: Any) -> web.Response:
     return web.json_response({"ok": False, "error": message, **extra}, status=status)
 
 
 async def health(request: web.Request) -> web.Response:
     engine: Engine = request.app[ENGINE_KEY]
-    return web.json_response({"ok": True, "engine": engine.name, "sample_rate": SAMPLE_RATE})
+    payload: dict[str, Any] = {"ok": True, "engine": engine.name, "sample_rate": SAMPLE_RATE}
+    states_fn = getattr(engine, "designed_states", None)
+    if states_fn is not None:
+        states = states_fn()
+        if states:
+            payload["designed"] = states
+    return web.json_response(payload)
 
 
 async def voices(request: web.Request) -> web.Response:
@@ -145,6 +406,11 @@ async def synthesize(request: web.Request) -> web.StreamResponse:
                 await resp.prepare(request)  # headers go out with the first audio
                 started = True
             await resp.write(chunk)
+    except VoiceNotReady as exc:
+        if started:  # cannot happen; engines raise this before any audio
+            raise
+        return _bad(f"voice {voice!r} is not ready ({exc.state}); it is loading, try again",
+                    status=503, state=exc.state)
     except (ConnectionResetError, ConnectionError):
         # The bot hung up (barge-in). Stop synthesizing; nothing to report.
         log.info("client disconnected mid-synthesis; stopped")
@@ -167,9 +433,29 @@ async def synthesize(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+async def warm(request: web.Request) -> web.Response:
+    engine: Engine = request.app[ENGINE_KEY]
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return _bad("body is not valid JSON")
+    if not isinstance(body, dict):
+        return _bad("body must be a JSON object")
+    voice = body.get("voice")
+    if not isinstance(voice, str) or not voice:
+        return _bad("voice is required (see GET /voices)")
+    known = engine.voices()
+    if voice not in known:
+        return _bad(f"unknown voice {voice!r}", voices=known)
+    warm_fn = getattr(engine, "warm", None)
+    state = warm_fn(voice) if warm_fn is not None else "ready"
+    return web.json_response({"ok": True, "voice": voice, "state": state})
+
+
 def make_app(engine: Engine) -> web.Application:
     app = web.Application()
     app[ENGINE_KEY] = engine
+    app.router.add_post("/warm", warm)
     app.router.add_get("/health", health)
     app.router.add_get("/voices", voices)
     app.router.add_post("/synthesize", synthesize)
@@ -213,9 +499,24 @@ def main(argv: list[str] | None = None) -> int:
               "\nRun: python mortimer_speech.py --download", file=sys.stderr)
         return 1
     port = int(os.environ.get("MORTIMER_SPEECH_PORT", DEFAULT_PORT))
-    engine = KokoroEngine(model_path, voices_path)
+    engine: Any = KokoroEngine(model_path, voices_path)
+    designed = discover_designed_voices(designed_dir())
+    if designed:
+        engine = CombinedEngine(engine, DesignedVoiceEngine(designed))
+        log.info("%d designed voice(s) found: %s", len(designed), ", ".join(sorted(designed)))
     log.info("serving on %s:%d (%d voices)", HOST, port, len(engine.voices()))
-    web.run_app(make_app(engine), host=HOST, port=port, print=None)
+    app = make_app(engine)
+    if designed:
+        async def _warm_all(_app: web.Application) -> None:
+            for v in sorted(designed):
+                engine.warm(v)
+
+        async def _shutdown(_app: web.Application) -> None:
+            engine.shutdown()
+
+        app.on_startup.append(_warm_all)
+        app.on_cleanup.append(_shutdown)
+    web.run_app(app, host=HOST, port=port, print=None)
     return 0
 
 
