@@ -2,6 +2,7 @@
 
 - **Status:** adopted 2026-11-11 (#327). The freeze is WS-33 and the WS-17 combined-source review claim. The three lanes are rows WS-34 (Claude), WS-35 (Codex) and WS-36 (Kimi), approved by Larry on 2026-11-11 (decision 6) and on `main` since #329. **2026-11-18: Mortimer is non-production; the freeze is lifted and acceptance moves to the enhanced build from `next`** (ROADMAP.md §0 rule 15).
 - **2026-11-29:** §10 adds the program sequence for all open work, led by voice latency, the missing replies and local speech (row WS-44; Larry, 21:49:16 UTC, "Yes to both").
+- **2026-12-01:** §10.9 dispatches four packages of the program to Codex (Larry, 03:29 UTC, "update the repo so that codex can handle some of the enhancement work too"); the owners are in ROADMAP.md rows WS-40, WS-42 and WS-44.
 - **Source of truth:** this file. The Claude Doc "Mortimer combined implementation plan" in Larry's account mirrors it; when they differ, this file wins (ROADMAP.md §0 rule 11 still ranks ROADMAP.md above it).
 - **Built at:** `origin/main` `4e58eaa`; checked again at `b9024ed` (2026-11-11, after #322 and #324). Line numbers below are from those commits.
 - **Written by:** Claude (Opus), from Claude's 2026-11-10 deep review, the 2026-11-10 interface review and mockups, ROADMAP.md and AGENTS.md.
@@ -241,6 +242,8 @@ Claude Sonnet 5.5 threads build A, E and F; plans and reviews use Claude Opus 5.
 | 15 | Local speech-to-text, only if the rule becomes "no metered bills at all". Deepgram takes 0.26 to 0.52 s and is not the bottleneck. | WS-44 |
 | 16 | WS-27, WS-30 and the backlog are unchanged. | their rows |
 
+Since 2026-12-01, rows 3 and 4, the unbuilt part of row 5 and the script in row 9 are Codex's: see §10.9.
+
 ### 10.5 Local speech runs as its own process (decided 21:49:16)
 
 The bot's environment keeps `numpy==1.26.4`. Local speech runs as a separate localhost service with its own Python environment and its own numpy 2. The bot reaches it through a thin TTS client.
@@ -283,6 +286,66 @@ A throwaway CI branch that bumps numpy in the bot's environment may be run for i
 - Whether Mortimer's suite passes under numpy 2 (not needed under §10.5).
 - Whether port `7863` is free on Larry's Mac (`lsof -i :7863` before first use).
 - Kokoro in the cloud container (4-core Xeon, not the Mac), kokoro-onnx 0.6.1 with numpy 2.4: first audio 0.31-0.37 s for a short phrase, 0.73-1.34 s for 50-95 character sentences, real-time factor 0.23-0.37. ElevenLabs's first audio on the Mac is 0.12-0.26 s.
+
+### 10.9 Packages dispatched to Codex (2026-12-01)
+
+Larry, 2026-12-01 03:29 UTC, in his Claude session: "update the repo so that codex can handle some of the enhancement work too". Before this, every row in §10.4 was Claude's. These four packages were picked because nobody was working on them, each has a small, named set of files, and none needs the Mac to build. The split is Claude's proposal; it stands once this section is on `main`, and Larry can move any package back by editing the row.
+
+"State" below was read from `next` at `ddffee8` on 2026-12-01.
+
+| Package | §10.4 row | Roadmap row | What it is | State |
+|---|---|---|---|---|
+| 1 | 4 | WS-40 | Cache the CLI identity check. | Not built. `_validate_native_receipt` in `jarvis/subscription_tools.py` is called from the voice request path and from the pre-start (two call sites). Each call runs `claude_tool_runtime_identity()`, which starts `claude --version` and hashes the binary. Nothing is cached. |
+| 2 | 3 | WS-42 | A spoken acknowledgement from code when a delegation starts. | Not built. The only acknowledgement is the model's own: prompt rule 1 asks for one, and since 2026-11-23 the bridge publishes that text with the tool batch. Whether it is heard before the specialist finishes has not been checked on the Mac. |
+| 3 | 5 (the rest) | WS-42 | Start the orchestrator's CLI process ahead of the decision. | Not built. The fast path merged on 2026-11-30; its log says "The pre-started orchestrator CLI is not built". |
+| 4 | 9 (first half) | WS-44 | `scripts/tts_ab.py`, the blind listening test the cloning bake-off needs. | Not built. The file does not exist. |
+
+**How a package is taken.** The owner is already recorded in the row. Codex opens a claim PR into `main` that names its branch in the row's `Where` and reserves any new key in ROADMAP.md §3. The code PR then goes into `next` from a `codex/ws4x-…` branch, with its own `docs/roadmap-log/` file. Packages are independent; take them in any order, one PR each.
+
+**Package 1: cache the CLI identity check (WS-40).**
+- Files: `claude_tool_runtime_identity`, the call to it inside `_validate_native_receipt` and a small cache helper in `jarvis/subscription_tools.py`; new `tests/unit/test_subscription_identity_cache.py`. Nothing else in that file: the streaming and pre-start code beside it is WS-43's.
+- Must stay true:
+  - The check runs at least once per process, and again whenever the resolved binary's path, size, modification time or inode changes.
+  - A failed check is never cached.
+  - The version must still be one of `CLAUDE_NATIVE_VERSIONS`, and the cached value is the whole identity (path, version, sha256).
+  - `scripts/verify_claude_developer_capability.py` and `scripts/verify_claude_tool_receipts.py` keep an uncached check. They compare the identity before and after a run on purpose.
+- What this gives up: a binary replaced with the same size, modification time and inode is not re-hashed until the bot restarts. Say so in the PR; Larry accepts or declines it there.
+- Tests: many validations start one subprocess; a changed file is checked again and a wrong version is refused; a failure is retried on the next call.
+- Mac check (Larry): `scripts/latency_probe.py` on ten voice turns before and ten after. No pass line is set here.
+
+**Package 2: a spoken acknowledgement from code (WS-42).**
+- Files: new `jarvis/bot/delegation_ack.py`; one new constant in `jarvis/prompts.py` for the sentence; registration lines beside the agent-event handler (`on_agent_event`, the `delegate_start` case) and the hand-off block in `jarvis/bot/pipeline.py`; new `tests/unit/test_delegation_ack.py`.
+- Must stay true:
+  - One fixed sentence, pushed as a `TTSSpeakFrame`. No model is in the path.
+  - At most once per user turn, and only if Mortimer has produced no speech or text in that turn before the first `delegate_task` or `hand_off` call starts. The model's own acknowledgement and this one must never both play.
+  - No existing prompt literal changes. `SUPERVISOR_PROMPT` is pinned by a hash test.
+  - Behind a new key, off by default, reserved in §3 first.
+- First establish, from a bot log Larry supplies: on delegated turns today, is the model's acknowledgement spoken before the specialist's answer, with streaming off and with it on? If it already is in both, report that and build nothing.
+- Design first: add the timing rule (what counts as "already spoke") to the WS-42 design as section 9b in the same PR.
+- Mac check (Larry): on a delegated turn the sentence is heard once, before the specialist's answer, with streaming off and with it on.
+
+**Package 3: a pre-started CLI for the orchestrator (WS-42).**
+- Background: WS-42 design §4 measured about 0.47 s of CLI start-up in each routing decision, and expected a waiting process to remove most of it; that figure was not measured with a pre-start.
+- Files: the `decide_route` call site in `jarvis/agents/orchestration.py`; the text-client pre-start it needs in `jarvis/subscription.py` (WS-02, Codex's own file); their tests.
+- Must stay true:
+  - Nothing changes unless `JARVIS_ORCHESTRATOR_ENABLED` is on, and a new key (reserved in §3) can turn the pre-start off for measurement.
+  - A waiting process serves one decision and is then gone. It is stopped when the session ends.
+  - The decision, its validation and its failure reasons do not change.
+  - If the CLI's arguments change, the PR says so: capability receipts for that argument set must be produced again on the Mac.
+- Mac check (Larry): `hand_off_decision` timing on ten two-specialist turns, with the pre-start off and on.
+
+**Package 4: `scripts/tts_ab.py` (WS-44).**
+- Base design: `docs/plans/MORTIMER_LOCAL_VOICE_AND_MINI_PLAN.md`, Step 5d. Files are written under shuffled names (`a1.wav` …) with a `key.json`; `--reveal` refuses to run until `scores.csv` exists, and the mapping is never printed before then.
+- Changed for the bake-off (§10.4 row 9): compare two or more named sources, not ElevenLabs against Kokoro only. A source is one of:
+  - the local speech service (`http://127.0.0.1:7863`) with a voice id;
+  - ElevenLabs through `jarvis.bot.providers.build_tts`, while its code remains;
+  - a folder of WAV files made elsewhere, one per sentence. The cloning candidates run in their own environments and arrive this way.
+- A folder source may carry a `metrics.json` (time to first audio, real-time factor, peak memory). `--reveal` prints those beside the scores and does not compute them.
+- Files: `scripts/tts_ab.py`; new `tests/unit/test_tts_ab.py` for the parts that need no audio (the shuffle, the key, the refusal, the reveal arithmetic).
+- Not in this package: running Pocket TTS or Qwen3-TTS, choosing between them, and anything in `services/mortimer-speech/` or `jarvis/bot/providers.py`. Those stay with Claude (rows 9 and 10).
+- Mac check (Larry): one run with two sources, scored blind, then `--reveal`.
+
+**What Claude keeps:** rows 1, 2, 6, 7, 8, 10, 11 and 15; the second half of row 9 (running and choosing the cloning models); guiding the Mac sittings; and the daily batch. Row 13 is unchanged: WS-35 was already Codex's lane.
 
 ## Progress log
 
