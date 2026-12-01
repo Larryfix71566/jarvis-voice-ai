@@ -2,7 +2,7 @@
 date: 2026-11-30
 system: claude
 rows: [WS-44, WS-37]
-prs: []
+prs: [442]
 ---
 # WS-44 / WS-37: a ring on the orb shows what runs locally and what runs in the cloud
 
