@@ -645,6 +645,32 @@ def test_stt_model_is_flux(runtime, fakes):
     assert stt.api_key == "dg"
 
 
+def test_voice_routes_describe_what_the_pipeline_built(runtime, fakes):
+    """The app's local/cloud ring. Thinking comes from the real resolved
+    voice route (the Claude subscription: cloud). The fake speech services
+    are not ones the bot knows, so they are reported as unknown, not guessed."""
+    assert runtime.voice_routes is None
+    build_pipeline(FakeTransport(), runtime)
+    routes = runtime.voice_routes
+    assert routes["type"] == "voice/routes"
+    assert routes["thinking"]["where"] == "cloud"
+    assert routes["thinking"]["provider"] == "Claude subscription"
+    assert routes["hearing"]["where"] == "unknown"
+    assert routes["voice"]["where"] == "unknown"
+    assert routes["summary"] == "Thinking in the cloud · hearing and voice not reported"
+
+
+def test_voice_routes_follow_the_built_speech_service(runtime, fakes):
+    """With local speech on, the voice part is read from the built
+    LocalSpeechTTSService (its own address and voice), not from the setting."""
+    runtime.settings.jarvis_tts_provider = "kokoro"
+    runtime.settings.jarvis_local_tts_voice = "bm_daniel"
+    runtime.settings.jarvis_local_tts_url = None
+    build_pipeline(FakeTransport(), runtime)
+    assert runtime.voice_routes["voice"] == {
+        "where": "local", "on_this_mac": True, "provider": "Kokoro", "detail": "bm_daniel"}
+
+
 async def test_agent_events_pushed_as_app_messages(runtime, fakes, monkeypatch,
                                                    capsys):
     """Plan Phase 6 step 6.3: delegate_start/delegate_done -> {"type":"agent",...}.
@@ -1811,6 +1837,8 @@ async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results
 
     def fake_build_pipeline(transport, runtime):
         captured["runtime"] = runtime
+        # build_pipeline records where the session runs; run_session sends it.
+        runtime.voice_routes = {"type": "voice/routes", "summary": "stub"}
         return FakePipeline([]), FakeLLM("k", "u", "m"), FakeAggregators(), FakePusher()
 
     monkeypatch.setattr(bp, "load_settings", lambda: settings)
@@ -1868,6 +1896,10 @@ async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results
         " While they were away: The repo audit finished: 3 findings. Mention "
         "these in one or two short sentences after greeting.")
     assert outcomes == [True]
+    # The local/cloud ring: sent once on connect, straight after the catalog.
+    sent_types = [m["data"].get("type") for m in transport.sent]
+    assert sent_types.count("voice/routes") == 1
+    assert sent_types.index("voice/routes") == sent_types.index("voice/catalog") + 1
     assert user_agg.messages[-1] == {"role": "user", "content": "while alive"}
 
     runtime = captured["runtime"]

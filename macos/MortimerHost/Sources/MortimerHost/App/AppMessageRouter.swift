@@ -60,7 +60,7 @@ final class AppMessageRouter {
         // E3 sound hooks on connection transitions: boot on
         // connecting → live (OrbField.tsx:95), fail on an error state
         // (App.tsx:209 — the error banner has a voice too).
-        stateSink = client.$state.sink { [weak self] next in
+        stateSink = client.$state.sink { [weak self, weak client] next in
             Task { @MainActor in
                 guard let self else { return }
                 let prev = self.lastState
@@ -74,6 +74,15 @@ final class AppMessageRouter {
                 // A reconnect (ours or the user's) makes the audio-output
                 // notice moot — playout re-opens on the current device.
                 if case .connecting = next { notices?.clearAudioOutputNotice() }
+                // The route line belongs to one session; the next connect
+                // brings its own. The bot's message can arrive while the
+                // line still says "Connecting", so the few seconds of news
+                // start again once the session is live.
+                if next != .connected {
+                    notices?.clearRouteNotice()
+                } else if prev != .connected, let summary = client?.voiceRoutes?.summary, !summary.isEmpty {
+                    notices?.showRouteNotice(summary)
+                }
             }
         }
         #if os(macOS)
@@ -461,6 +470,12 @@ final class AppMessageRouter {
                         }
                     }
                     consoleCoordinator?.publishInventory()
+                case .voiceRoutes(let routes):
+                    // JarvisClient keeps the routes for the orb's ring. The
+                    // words are news: the bot sends this on every connect.
+                    if let summary = routes.summary, !summary.isEmpty {
+                        notices?.showRouteNotice(summary)
+                    }
                 case .speakerGate(let gate):
                     // F4 — a near-threshold drop (plausibly Larry, not the
                     // TV) surfaces a brief auto-fading chip; TV drops

@@ -157,6 +157,30 @@ final class UICommandOwnershipTests: XCTestCase {
         XCTAssertEqual(client.botIsSpeaking, false)
     }
 
+    /// The orb's local/cloud ring. Unlike the voice list, the routes belong
+    /// to one session: they are dropped on disconnect, so the ring can never
+    /// show the previous session's answer.
+    func testVoiceRoutesAreKeptForTheSessionAndDroppedWithIt() async {
+        let (client, stub) = makeClient()
+        await client.connect()
+        XCTAssertNil(client.voiceRoutes)
+        stub.simulateReceivedFrame(Data("""
+        {"type":"voice/routes","hearing":{"where":"cloud","provider":"Deepgram"},
+         "thinking":{"where":"cloud","provider":"Claude subscription"},
+         "voice":{"where":"local","on_this_mac":true,"provider":"Kokoro"},
+         "summary":"Voice on this Mac"}
+        """.utf8))
+        await flushMainActor()
+        XCTAssertEqual(client.voiceRoutes?.voice.place, .local)
+        XCTAssertEqual(client.voiceRoutes?.voice.onThisMac, true)
+        XCTAssertEqual(client.voiceRoutes?.hearing.place, .cloud)
+        XCTAssertEqual(client.voiceRoutes?.summary, "Voice on this Mac")
+
+        await client.disconnect()
+
+        XCTAssertNil(client.voiceRoutes)
+    }
+
     func testUnauthorizedConnectDoesNotRetry() async {
         let stub = StubTransport()
         stub.connectError = JarvisError.unauthorized

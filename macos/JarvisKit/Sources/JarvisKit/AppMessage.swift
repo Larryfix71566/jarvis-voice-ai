@@ -15,6 +15,7 @@ public enum AppMessage: Sendable, Equatable {
     case ui(UICommand)
     case voiceCatalog(VoiceCatalog)
     case voiceCurrent(String)
+    case voiceRoutes(VoiceRoutes)
     case speakerGate(SpeakerGate)
     case capability([CapabilityAgent])
     case consoleHello(ConsoleHello)
@@ -47,6 +48,8 @@ extension AppMessage: CustomDebugStringConvertible {
         case .ui(let c): return "ui(action: \(c.action), tab: \(c.tab ?? "-"))"
         case .voiceCatalog(let c): return "voiceCatalog(\(c.voices.count) voices, current: \(c.current ?? "-"))"
         case .voiceCurrent(let v): return "voiceCurrent(\(v))"
+        case .voiceRoutes(let r):
+            return "voiceRoutes(hearing: \(r.hearing.place.rawValue), thinking: \(r.thinking.place.rawValue), voice: \(r.voice.place.rawValue))"
         // String.init is ambiguous against Double? here (many overloads);
         // the explicit closure picks String(Double) and compiles.
         case .speakerGate(let g): return "speakerGate(verdict: \(g.verdict), score: \(g.score.map { String($0) } ?? "nil"))"
@@ -478,6 +481,89 @@ public struct VoiceCatalog: Sendable, Equatable, Decodable {
     }
 }
 
+/// Where each stage of the voice loop runs, as the bot reports it for this
+/// session (jarvis/bot/route_status.py). The bot reads it from the services
+/// it built, and sends it on every connect. The orb's ring draws the three
+/// parts; the status line shows `summary` when it is news.
+public struct VoiceRoutes: Sendable, Equatable, Decodable {
+    public enum Place: String, Sendable, Equatable {
+        case local, cloud, unknown
+    }
+
+    public struct Part: Sendable, Equatable, Decodable {
+        public let place: Place
+        /// True only when the bot saw a loopback address. A local part on
+        /// another machine has `place == .local` and this false.
+        public let onThisMac: Bool
+        /// Display name ("Deepgram", "Kokoro"); empty when not known.
+        public let provider: String
+        /// A model or voice id, when there is one.
+        public let detail: String?
+
+        public static let unknown = Part(place: .unknown, onThisMac: false, provider: "", detail: nil)
+
+        public init(place: Place, onThisMac: Bool, provider: String, detail: String?) {
+            self.place = place
+            self.onThisMac = onThisMac && place == .local
+            self.provider = provider
+            self.detail = detail
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case place = "where", onThisMac = "on_this_mac", provider, detail
+        }
+
+        /// A place this client does not know decodes as `.unknown`, never as
+        /// local.
+        public init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            let raw = try c.decodeIfPresent(String.self, forKey: .place) ?? ""
+            let decoded = Place(rawValue: raw) ?? .unknown
+            let flag = try c.decodeIfPresent(Bool.self, forKey: .onThisMac) ?? false
+            place = decoded
+            onThisMac = flag && decoded == .local
+            provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+            detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        }
+    }
+
+    public let hearing: Part
+    public let thinking: Part
+    public let voice: Part
+    /// "Voice on this Mac · hearing and thinking in the cloud".
+    public let summary: String?
+    /// The same grouping naming providers, for the hover line.
+    public let providers: String?
+    /// The long line with models and voices, for the tooltip and VoiceOver.
+    public let detail: String?
+
+    public init(hearing: Part, thinking: Part, voice: Part,
+                summary: String? = nil, providers: String? = nil, detail: String? = nil) {
+        self.hearing = hearing
+        self.thinking = thinking
+        self.voice = voice
+        self.summary = summary
+        self.providers = providers
+        self.detail = detail
+    }
+
+    enum CodingKeys: String, CodingKey { case hearing, thinking, voice, summary, providers, detail }
+
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        hearing = try c.decodeIfPresent(Part.self, forKey: .hearing) ?? .unknown
+        thinking = try c.decodeIfPresent(Part.self, forKey: .thinking) ?? .unknown
+        voice = try c.decodeIfPresent(Part.self, forKey: .voice) ?? .unknown
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        providers = try c.decodeIfPresent(String.self, forKey: .providers)
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+    }
+
+    /// Hearing, thinking, voice: the order the ring draws them, clockwise
+    /// from the top.
+    public var parts: [Part] { [hearing, thinking, voice] }
+}
+
 public struct SpeakerGate: Sendable, Equatable, Decodable {
     /// Always "dropped" today.
     public let verdict: String
@@ -597,6 +683,7 @@ public extension AppMessage {
         case "ui":             return .ui(try dec.decode(UICommand.self, from: payload))
         case "voice/catalog":  return .voiceCatalog(try dec.decode(VoiceCatalog.self, from: payload))
         case "voice/current":  return .voiceCurrent(p["voice"]?.stringValue ?? "")
+        case "voice/routes":   return .voiceRoutes(try dec.decode(VoiceRoutes.self, from: payload))
         case "speaker_gate":   return .speakerGate(try dec.decode(SpeakerGate.self, from: payload))
         case "capability":
             guard let a = p["agents"] else { return .capability([]) }

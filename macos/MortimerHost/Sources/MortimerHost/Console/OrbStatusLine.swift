@@ -18,13 +18,23 @@ struct OrbStatus: Equatable {
 
     /// One line, highest priority first: not connected, the audio-output
     /// notice (it carries an action), needs-you, the speaker-gate notice, the
-    /// audio-input notice, connecting, then the plain voice state.
+    /// audio-input notice, connecting, the route line, then the plain voice
+    /// state.
+    ///
+    /// `routeLine` is where Mortimer runs ("Voice on this Mac · hearing and
+    /// thinking in the cloud"). The caller passes it only while it is news
+    /// (on connect, on a change) or while the pointer rests on the orb, so the
+    /// line still shows one thing. It never replaces "Muted". `routeDetail`
+    /// is the long form; it is the tooltip of the route line and of the plain
+    /// voice state.
     static func derive(connection: JarvisClient.ConnectionState,
                        presentation: VoicePresentationState,
                        needsYou: Bool,
                        audioOutputNotice: String?,
                        speakerGateNotice: String?,
-                       audioInputNotice: String?) -> OrbStatus {
+                       audioInputNotice: String?,
+                       routeLine: String? = nil,
+                       routeDetail: String? = nil) -> OrbStatus {
         switch connection {
         case .offline:
             return OrbStatus(text: "Not connected", tone: .quiet, action: .connect)
@@ -50,10 +60,14 @@ struct OrbStatus: Equatable {
         if connection == .connecting {
             return OrbStatus(text: "Connecting", tone: .quiet, action: nil)
         }
-        if let overlap = presentation.overlapLabel {
-            return OrbStatus(text: "\(presentation.label) · \(overlap)", tone: .quiet, action: nil)
+        if let line = routeLine, !line.isEmpty, presentation.activity != .muted {
+            return OrbStatus(text: line, tone: .quiet, action: nil, detail: routeDetail)
         }
-        return OrbStatus(text: presentation.label, tone: .quiet, action: nil)
+        if let overlap = presentation.overlapLabel {
+            return OrbStatus(text: "\(presentation.label) · \(overlap)", tone: .quiet, action: nil,
+                             detail: routeDetail)
+        }
+        return OrbStatus(text: presentation.label, tone: .quiet, action: nil, detail: routeDetail)
     }
 }
 

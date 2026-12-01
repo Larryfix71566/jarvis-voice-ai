@@ -1,0 +1,29 @@
+{
+  "id": "msg-9",
+  "label": "rtvi-ai",
+  "type": "server-message",
+  "data": {
+    "type": "voice/routes",
+    "hearing": {
+      "where": "cloud",
+      "on_this_mac": false,
+      "provider": "Deepgram",
+      "detail": null
+    },
+    "thinking": {
+      "where": "cloud",
+      "on_this_mac": false,
+      "provider": "Claude subscription",
+      "detail": "claude-sonnet-5-5"
+    },
+    "voice": {
+      "where": "local",
+      "on_this_mac": true,
+      "provider": "Kokoro",
+      "detail": "bm_daniel"
+    },
+    "summary": "Voice on this Mac · hearing and thinking in the cloud",
+    "providers": "Kokoro on this Mac · Deepgram and Claude subscription in the cloud",
+    "detail": "Hearing: Deepgram, in the cloud · Thinking: Claude subscription (claude-sonnet-5-5), in the cloud · Voice: Kokoro (bm_daniel), on this Mac"
+  }
+}
