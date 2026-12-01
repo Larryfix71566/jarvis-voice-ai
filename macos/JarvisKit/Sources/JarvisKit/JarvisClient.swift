@@ -56,6 +56,10 @@ public final class JarvisClient: ObservableObject {
     @Published public private(set) var transcript: [ConversationEntry] = []
     @Published public private(set) var voices: [Voice] = []
     @Published public private(set) var currentVoice: String = ""
+    /// Where hearing, thinking and voice run for the current session (the
+    /// bot's voice/routes message). Nil until the bot says, and cleared on
+    /// disconnect so the orb's ring never shows a previous session's answer.
+    @Published public private(set) var voiceRoutes: VoiceRoutes?
     /// The negotiated console identity used to bind approved content
     /// transfers to the current bot session. Nil until the handshake arrives.
     @Published public private(set) var consoleSessionID: UUID?
@@ -237,6 +241,8 @@ public final class JarvisClient: ObservableObject {
 
         // (3)
         state = .connecting
+        // A new session reports its own routes; never show the last one's.
+        voiceRoutes = nil
 
         #if os(macOS)
         // BEFORE the transport connects: WebRTC's ADM reads the system
@@ -320,6 +326,7 @@ public final class JarvisClient: ObservableObject {
         consoleSessionID = nil
         consoleGeneration = nil
         consoleInputProfile = nil
+        voiceRoutes = nil
         resolveInputWaiters()
         stopStatsTimer()
         lastAudioPacketsSent = 0   // fresh session, fresh cumulative counters
@@ -556,6 +563,8 @@ public final class JarvisClient: ObservableObject {
             if let current = catalog.current { currentVoice = current }
         case .voiceCurrent(let voice):
             currentVoice = voice
+        case .voiceRoutes(let routes):
+            voiceRoutes = routes
         case .ui(let cmd):
             handleUICommand(cmd)
         case .unknown(let type, let raw):
@@ -761,6 +770,7 @@ extension JarvisClient: RTVITransportDelegate {
                 self.state = .offline
             }
             self.botIsSpeaking = false
+            self.voiceRoutes = nil
             self.stopStatsTimer()
             self.lastSessionAudioLatency = self.audioMeter.latency()
             self.audioMeter.endSession()

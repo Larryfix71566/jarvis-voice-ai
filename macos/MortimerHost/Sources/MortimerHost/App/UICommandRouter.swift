@@ -194,6 +194,28 @@ final class ConsoleNoticeState {
             self?.audioInputNotice = nil
         }
     }
+
+    /// Where Mortimer runs ("Voice on this Mac · hearing and thinking in the
+    /// cloud"), from the bot's voice/routes message. The bot sends it on every
+    /// connect, so this is the "on connect and on change" news line under the
+    /// orb; the ring itself stays. Informational, so it fades.
+    private(set) var routeNotice: String?
+    private var routeClearTask: Task<Void, Never>?
+
+    func showRouteNotice(_ text: String, seconds: Double = VoiceRouteTuning.newsSeconds) {
+        routeNotice = text
+        routeClearTask?.cancel()
+        routeClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.routeNotice = nil
+        }
+    }
+
+    func clearRouteNotice() {
+        routeClearTask?.cancel()
+        routeNotice = nil
+    }
 }
 
 /// Console overlay state — the floating on-stage panel showing the

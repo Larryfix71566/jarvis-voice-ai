@@ -332,6 +332,47 @@ final class AppMessageTests: XCTestCase {
         XCTAssertEqual(v, "bella")
     }
 
+    // The fixture is the bot's real message (tests/unit/test_route_status.py
+    // keeps it equal to jarvis/bot/route_status.py's output).
+    func testDecodeVoiceRoutes() throws {
+        let data = try fixture("voice_routes")
+        let message = try XCTUnwrap(try AppMessage.decode(frame: data))
+        guard case .voiceRoutes(let routes) = message else { return XCTFail("expected .voiceRoutes") }
+        XCTAssertEqual(routes.hearing, VoiceRoutes.Part(place: .cloud, onThisMac: false,
+                                                       provider: "Deepgram", detail: nil))
+        XCTAssertEqual(routes.thinking.place, .cloud)
+        XCTAssertEqual(routes.thinking.provider, "Claude subscription")
+        XCTAssertEqual(routes.voice, VoiceRoutes.Part(place: .local, onThisMac: true,
+                                                     provider: "Kokoro", detail: "bm_daniel"))
+        XCTAssertEqual(routes.parts.map(\.place), [.cloud, .cloud, .local])
+        XCTAssertEqual(routes.summary, "Voice on this Mac · hearing and thinking in the cloud")
+        XCTAssertEqual(routes.providers,
+                       "Kokoro on this Mac · Deepgram and Claude subscription in the cloud")
+        XCTAssertEqual(routes.detail?.hasPrefix("Hearing: Deepgram, in the cloud"), true)
+    }
+
+    func testVoiceRoutesNeverTurnsAnUnknownOrMissingPartIntoLocal() throws {
+        let json = """
+        {"label":"rtvi-ai","type":"server-message","data":{"type":"voice/routes",
+         "hearing":{"where":"on_the_moon","on_this_mac":true,"provider":"X"},
+         "thinking":null,
+         "voice":{"where":"cloud","on_this_mac":true}}}
+        """
+        let message = try XCTUnwrap(try AppMessage.decode(frame: Data(json.utf8)))
+        guard case .voiceRoutes(let routes) = message else { return XCTFail("expected .voiceRoutes") }
+        XCTAssertEqual(routes.hearing.place, .unknown)
+        XCTAssertFalse(routes.hearing.onThisMac)
+        XCTAssertEqual(routes.thinking, .unknown)
+        XCTAssertEqual(routes.voice.place, .cloud)
+        XCTAssertFalse(routes.voice.onThisMac, "this Mac is only ever claimed for a local part")
+        XCTAssertNil(routes.summary)
+    }
+
+    func testVoiceRoutesMemberwiseInitKeepsThisMacLocalOnly() {
+        let part = VoiceRoutes.Part(place: .cloud, onThisMac: true, provider: "P", detail: nil)
+        XCTAssertFalse(part.onThisMac)
+    }
+
     func testDecodeSpeakerGateNearThreshold() throws {
         let data = try fixture("speaker_gate")
         let message = try XCTUnwrap(try AppMessage.decode(frame: data))

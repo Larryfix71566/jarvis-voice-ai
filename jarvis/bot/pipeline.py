@@ -166,6 +166,7 @@ from jarvis.bot.ui_control import build_ui_control_tool
 from jarvis.bot.ui_control import ui_control_enabled as ui_control_flag_enabled
 from jarvis.bot.usage_watcher import UsageMetricsObserver
 from jarvis.bot.providers import build_tts, tts_usage_labels, tts_voice_changeable
+from jarvis.bot.route_status import voice_routes_message
 from jarvis.bot.voice_switch import (
     build_set_voice_tool,
     catalog_summary,
@@ -861,6 +862,10 @@ class Runtime:
     weather_context: Any = field(default_factory=WeatherContextMinimizer)
     voice_sources: Any = field(default_factory=VoiceSources)
     foreground_requests: Any = None
+    # Where hearing, thinking and voice run for this session (the app's
+    # local/cloud ring). build_pipeline sets it from the services it built;
+    # run_session sends it on connect.
+    voice_routes: dict | None = None
     # C3: per-connection AnswerComposer, None when the kill switch is off.
     display_composer: Any = None
     # C7-py: per-connection pending-approval list (None when
@@ -2112,6 +2117,11 @@ def build_pipeline(
         # tables are kept, not dropped).
         text_filters=[MarkdownTextFilter()],
     )
+    # Described from the objects built above, so the app's local/cloud ring
+    # shows what this session runs on rather than what .env asked for.
+    runtime.voice_routes = voice_routes_message(stt=stt, voice_route=voice_route, tts=tts)
+    _logger.info("voice_routes hearing=%s thinking=%s voice=%s",
+                 *(runtime.voice_routes[part]["where"] for part in ("hearing", "thinking", "voice")))
 
     def to_function_schema(schema: dict) -> FunctionSchema:
         fn = schema["function"]
@@ -2736,6 +2746,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 "voices": catalog["voices"],
                 "current": catalog["default"],
             })
+            if runtime.voice_routes:
+                await send_app_message(transport, runtime.voice_routes)
             if command_console_enabled:
                 await send_app_message(transport, console_hello(
                     session_id=runtime.session_id,

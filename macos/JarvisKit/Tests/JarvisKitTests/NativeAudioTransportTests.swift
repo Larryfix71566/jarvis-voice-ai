@@ -417,7 +417,8 @@ final class NativeAudioTransportTests: XCTestCase {
         sockets[0].onOpen?()
         settle({ self.recorder.connects == 1 }, "open")
         let names = ["agent_activity", "agent_done", "agent_tool", "agent_working", "capability", "display_window",
-                     "speaker_gate", "ui_command", "unknown_type", "voice_catalog", "voice_current"]
+                     "speaker_gate", "ui_command", "unknown_type", "voice_catalog", "voice_current",
+                     "voice_routes"]
         var expected: [AppMessage?] = []
         for name in names {
             let json = try fixture(name)

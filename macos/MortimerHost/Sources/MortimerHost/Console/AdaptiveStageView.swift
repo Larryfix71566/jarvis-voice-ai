@@ -50,6 +50,9 @@ struct AdaptiveStageView: View {
     @Environment(AgentRunStore.self) private var agentRuns: AgentRunStore?
     @Namespace private var orbSpace
     private static let orbGeometryID = "stage-orb"
+    /// True once the pointer has rested on the orb (VoiceRouteTuning.hoverDelaySeconds).
+    @State private var orbHoverRested = false
+    @State private var orbHoverTask: Task<Void, Never>?
 
     init(voiceState: VoiceState, wideWindow: Bool,
          coordinator: ConsoleActionCoordinator? = nil) {
@@ -86,13 +89,63 @@ struct AdaptiveStageView: View {
                                      needsYou: needsYou,
                                      audioOutputNotice: notices?.audioOutputNotice,
                                      speakerGateNotice: notices?.speakerGateNotice,
-                                     audioInputNotice: notices?.audioInputNotice),
+                                     audioInputNotice: notices?.audioInputNotice,
+                                     routeLine: Self.routeLine(routes: liveRoutes, hoverRested: orbHoverRested,
+                                                               notice: notices?.routeNotice),
+                                     routeDetail: liveRoutes?.detail),
             onConnect: { Task { await client.connect() } },
             onReconnectAudio: {
                 notices?.clearAudioOutputNotice()
                 Task { await client.reconnect() }
             },
             onDismissNotice: { notices?.clearAudioOutputNotice() })
+    }
+
+    /// Where hearing, thinking and voice run, for the session that is live
+    /// now. Nil when not connected or when the bot has not said.
+    private var liveRoutes: VoiceRoutes? {
+        guard case .connected = client.state else { return nil }
+        return client.voiceRoutes
+    }
+
+    /// The route words for the one status line, or nil for the plain voice
+    /// state. Resting the pointer on the orb names the providers; otherwise
+    /// the summary shows only while it is news (ConsoleNoticeState.routeNotice).
+    static func routeLine(routes: VoiceRoutes?, hoverRested: Bool, notice: String?) -> String? {
+        guard let routes else { return nil }
+        if hoverRested {
+            for line in [routes.providers, routes.summary] {
+                if let line, !line.isEmpty { return line }
+            }
+        }
+        return notice
+    }
+
+    private func orbHoverChanged(_ inside: Bool) {
+        orbHoverTask?.cancel()
+        orbHoverTask = nil
+        guard inside else {
+            orbHoverRested = false
+            return
+        }
+        orbHoverTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(VoiceRouteTuning.hoverDelaySeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            orbHoverRested = true
+        }
+    }
+
+    /// The orb for every layout slot, with the local/cloud ring drawn over it.
+    /// The ring is a static overlay that takes no pointer events, so the orb
+    /// stays the microphone control and its renderer is unchanged.
+    private var orb: some View {
+        VoiceWaveView(voiceState: voiceState, wakePulse: client.wakePulse,
+                      needsYou: needsYou, interactive: true, presentation: voicePresentation)
+            .overlay {
+                if let routes = liveRoutes { VoiceRouteRing(routes: routes) }
+            }
+            .onHover { orbHoverChanged($0) }
+            .matchedGeometryEffect(id: Self.orbGeometryID, in: orbSpace)
     }
 
     /// Interface cleanup Phase 2: the orb is the microphone (click toggles,
@@ -157,9 +210,7 @@ struct AdaptiveStageView: View {
                                                          stageHeight: Double(size.height))
         return VStack(spacing: 0) {
             Spacer(minLength: 0)
-            VoiceWaveView(voiceState: voiceState, wakePulse: client.wakePulse,
-                          needsYou: needsYou, interactive: true, presentation: voicePresentation)
-                .matchedGeometryEffect(id: Self.orbGeometryID, in: orbSpace)
+            orb
                 .frame(width: side, height: side)
             orbControls.frame(maxWidth: AdaptiveLayoutMetrics.voiceRailWidth)
             Spacer(minLength: 0)
@@ -179,20 +230,14 @@ struct AdaptiveStageView: View {
                         VStack(spacing: 0) {
                             conversationAndResults
                             Divider()
-                            VoiceWaveView(voiceState: voiceState, wakePulse: client.wakePulse,
-                                          needsYou: needsYou, interactive: true,
-                                          presentation: voicePresentation)
-                                .matchedGeometryEffect(id: Self.orbGeometryID, in: orbSpace)
+                            orb
                                 .frame(minHeight: 150, maxHeight: 220)
                             orbControls
                         }
                     case .rail:
                         HStack(spacing: 0) {
                             VStack(spacing: 0) {
-                                VoiceWaveView(voiceState: voiceState, wakePulse: client.wakePulse,
-                                              needsYou: needsYou, interactive: true,
-                                          presentation: voicePresentation)
-                                    .matchedGeometryEffect(id: Self.orbGeometryID, in: orbSpace)
+                                orb
                                     .frame(height: AdaptiveLayoutMetrics.railOrbSlotHeight)
                                 orbControls
                                 Spacer(minLength: 0)
@@ -205,10 +250,7 @@ struct AdaptiveStageView: View {
                             compactStageContent
                             Divider()
                             HStack(spacing: 0) {
-                                VoiceWaveView(voiceState: voiceState, wakePulse: client.wakePulse,
-                                              needsYou: needsYou, interactive: true,
-                                          presentation: voicePresentation)
-                                    .matchedGeometryEffect(id: Self.orbGeometryID, in: orbSpace)
+                                orb
                                     // Keep the compact rail shallow while giving
                                     // the measured lobe enough horizontal travel
                                     // to remain legible at the default width.
