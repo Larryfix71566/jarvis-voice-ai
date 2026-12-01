@@ -117,6 +117,24 @@ Historical snapshot of who was working on what (2026-10-28 handoffs): moved to t
 
 ### Needs work: not yet built (proposed, claimed, in progress, in review, blocked)
 
+<details id="ws-45">
+<summary>WS-45 — Controlled remote development gateway · Codex</summary>
+
+**Workstream:** Larry approved the proposed Mortimer Remote Development Gateway and instructed ChatGPT to implement it on 2026-12-01. The gateway must preserve the already-deployed local voice and support controlled diagnostics and sandbox development without exposing personal records or giving a remote model unrestricted shell access. This claim does not transfer WS-04 remote access, WS-05 execution, or WS-44 speech ownership.
+
+- **Owner:** `codex` (gateway implementation); Larry retains merge, activation, and privilege decisions.
+- **Status:** claimed (upon merge of this claim-only PR); no runtime implementation or acceptance yet.
+- **Implemented by:** unassigned until source work begins.
+- **Remaining work / acceptance:** isolated read-only diagnostic core and hostile-input tests; verify connector entitlement and secure tunnel locally; explicit owner approval of any later task-execution scope; local Codex/Claude subscription worker, separate sandbox and audited approval flow only after scope expansion; Mac integration and independent review. Preserve the existing local voice. No live deployment, public listener, arbitrary shell, secret access, or automatic merge.
+- **Model version:** not recorded for future implementation.
+- **Where:** claim branch `codex/ws45-dev-gateway-claim-20261201` into `main`; initial implementation branch `codex/ws45-dev-gateway-phase1-20261201` into `next`, after the claim lands and current main is reconciled.
+- **Plan:** [Remote development gateway plan](docs/plans/MORTIMER_REMOTE_DEVELOPMENT_GATEWAY_PLAN.md).
+- **Scope:** Phase 1 only: new `services/mortimer-dev-gateway/**` (isolated diagnostic core, stdio MCP adapter if supported, documentation and contained tests), WS-45 plan and its own dated roadmap-log entries. No modifications to existing runtime, speech service, shared config, workflows, deployment, auth, existing sandbox, self-edit allowlist, or other workstream paths. No new port, launchd label, migration or shared configuration key reserved. Any tunnel configuration, network transport, execution worker, job submission, or additional privilege is separately gated.
+- **Next step:** larry: merge the claim PR; codex: reconcile main into a dedicated next-based branch, implement and test the read-only core, then open a source PR into next.
+- **Updated:** 2026-12-01 (new claim).
+
+</details>
+
 <details id="ws-44">
 <summary>WS-44 — Voice latency and local speech · Claude</summary>
 
