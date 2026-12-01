@@ -2,7 +2,7 @@
 date: 2026-12-01
 system: codex
 rows: [WS-27]
-prs: []
+prs: [447]
 ---
 # WS-27 Option 2: chart renderer and result adapter
 
