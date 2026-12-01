@@ -104,7 +104,8 @@ def speech_part(service: Any) -> dict:
         return _part(CLOUD, _CLOUD_SERVICES[name])
     if name in _URL_SERVICES:
         where, on_this_mac = place_for_url(getattr(service, "_base_url", None))
-        return _part(where, _URL_SERVICES[name], getattr(service, "_voice", None),
+        return _part(where, getattr(service, "_engine_label", None) or _URL_SERVICES[name],
+                     getattr(service, "_voice", None),
                      on_this_mac=on_this_mac)
     return unknown_part()
 

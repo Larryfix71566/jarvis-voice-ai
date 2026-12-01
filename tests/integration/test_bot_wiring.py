@@ -671,6 +671,16 @@ def test_voice_routes_follow_the_built_speech_service(runtime, fakes):
         "where": "local", "on_this_mac": True, "provider": "Kokoro", "detail": "bm_daniel"}
 
 
+def test_voice_routes_label_the_designed_voice(runtime, fakes):
+    runtime.settings.jarvis_tts_provider = "designed"
+    runtime.settings.jarvis_local_tts_voice = "bm_daniel"
+    runtime.settings.jarvis_local_tts_url = None
+    build_pipeline(FakeTransport(), runtime)
+    assert runtime.voice_routes["voice"] == {
+        "where": "local", "on_this_mac": True,
+        "provider": "Designed voice (Qwen3-TTS)", "detail": "designed:jarvis"}
+
+
 async def test_agent_events_pushed_as_app_messages(runtime, fakes, monkeypatch,
                                                    capsys):
     """Plan Phase 6 step 6.3: delegate_start/delegate_done -> {"type":"agent",...}.

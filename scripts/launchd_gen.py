@@ -68,12 +68,12 @@ KNOWN_SERVICES = (*ALL_SERVICES, *OPTIONAL_SERVICES)
 
 
 def speech_wanted(flag: bool = False, environ: dict | None = None) -> bool:
-    from jarvis.bot.providers import TTSConfigError, tts_provider
+    from jarvis.bot.providers import TTS_LOCAL_PROVIDERS, TTSConfigError, tts_provider
 
     if flag:
         return True
     try:
-        return tts_provider(environ) == "kokoro"
+        return tts_provider(environ) in TTS_LOCAL_PROVIDERS
     except TTSConfigError:
         return False
 

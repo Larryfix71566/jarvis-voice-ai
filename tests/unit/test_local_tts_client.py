@@ -23,14 +23,22 @@ class FakeSpeech:
         self.requests = []
         self.chunks = [b"\x01\x00" * 100, b"\x02\x00" * 100]
         self.status = 200
+        self.statuses = {}  # voice -> status override
+        self.warms = []
+        self.warm_status = 200
         self.disconnected = asyncio.Event()
         self.first_sent = asyncio.Event()
         self.endless = False
 
+    async def warm(self, request):
+        self.warms.append(await request.json())
+        return web.json_response({"ok": True}, status=self.warm_status)
+
     async def synthesize(self, request):
         self.requests.append(await request.json())
-        if self.status != 200:
-            return web.json_response({"ok": False, "error": "nope"}, status=self.status)
+        status = self.statuses.get(self.requests[-1]["voice"], self.status)
+        if status != 200:
+            return web.json_response({"ok": False, "error": "nope"}, status=status)
         resp = web.StreamResponse(headers={"X-Sample-Rate": "24000"})
         await resp.prepare(request)
         try:
@@ -52,6 +60,7 @@ async def fake():
     f = FakeSpeech()
     app = web.Application()
     app.router.add_post("/synthesize", f.synthesize)
+    app.router.add_post("/warm", f.warm)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -124,3 +133,76 @@ async def test_task_cancellation_stops_the_stream(fake):
     with pytest.raises(asyncio.CancelledError):
         await task
     await asyncio.wait_for(fake.disconnected.wait(), timeout=3)
+
+
+def _designed(url):
+    return _service(url, fallback_voice="bm_fb", engine_label="Designed")
+
+
+async def test_primary_503_retries_with_fallback_voice(fake):
+    fake.statuses = {"bm_test": 503}
+    frames = await _collect(_designed(fake.url).run_tts("Hi.", "c"))
+    assert [r["voice"] for r in fake.requests] == ["bm_test", "bm_fb"]
+    assert all(r["text"] == "Hi." for r in fake.requests)
+    assert any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    assert not [f for f in frames if isinstance(f, ErrorFrame)]
+
+
+async def test_each_request_tries_the_primary_voice_first(fake):
+    svc = _designed(fake.url)
+    fake.statuses = {"bm_test": 503}
+    await _collect(svc.run_tts("one", "c"))
+    fake.statuses = {}
+    await _collect(svc.run_tts("two", "c"))
+    assert [r["voice"] for r in fake.requests] == ["bm_test", "bm_fb", "bm_test"]
+
+
+async def test_both_voices_failing_yields_exactly_one_error_frame(fake):
+    fake.status = 500
+    frames = await _collect(_designed(fake.url).run_tts("x", "c"))
+    assert len(frames) == 1 and isinstance(frames[0], ErrorFrame)
+    assert "bm_test" in frames[0].error and "bm_fb" in frames[0].error
+    assert len(fake.requests) == 2
+
+
+async def test_connection_error_does_not_trigger_fallback():
+    svc = _designed("http://127.0.0.1:9")
+    frames = await _collect(svc.run_tts("x", "c"))
+    assert len(frames) == 1 and isinstance(frames[0], ErrorFrame)
+    assert "unreachable" in frames[0].error
+
+
+async def test_no_fallback_configured_non_200_is_one_error_frame(fake):
+    fake.status = 503
+    frames = await _collect(_service(fake.url).run_tts("x", "c"))
+    assert len(frames) == 1 and isinstance(frames[0], ErrorFrame)
+    assert "503" in frames[0].error and len(fake.requests) == 1
+
+
+@pytest.fixture
+def bare_start(monkeypatch):
+    """pipecat's own start() needs a running TaskManager; the warm-up is ours."""
+    from pipecat.services.tts_service import TTSService
+
+    async def noop(self, frame):
+        return None
+
+    monkeypatch.setattr(TTSService, "start", noop)
+
+
+async def test_start_warms_only_when_a_fallback_is_set(fake, bare_start):
+    from pipecat.frames.frames import StartFrame
+
+    await _designed(fake.url).start(StartFrame())
+    assert fake.warms == [{"voice": "bm_test"}]
+    fake.warms.clear()
+    await _service(fake.url).start(StartFrame())
+    assert fake.warms == []
+
+
+async def test_warm_errors_are_swallowed(fake, bare_start):
+    from pipecat.frames.frames import StartFrame
+
+    fake.warm_status = 500
+    await _designed(fake.url).start(StartFrame())
+    await _designed("http://127.0.0.1:9").start(StartFrame())
