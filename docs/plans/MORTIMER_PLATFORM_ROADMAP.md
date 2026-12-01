@@ -2,6 +2,8 @@
 
 **Status:** APPROVED by Larry 2026-08-26 (was DRAFT); track plans written 2026-08-26/27.
 
+**2026-11-29, voice:** R7 and T3.4 ("TTS stays ElevenLabs") are replaced by Larry's direction that ElevenLabs goes, with local speech on the current Mac. The sequence and the row are in [release closure plan §10](MORTIMER_RELEASE_CLOSURE_PLAN.md#10-program-sequence-from-2026-11-29-ws-44) (row WS-44).
+
 **T6 skills scope update, 2026-09-28:** the
 [Skills Workspace and Skill Creation Implementation Plan](MORTIMER_SKILLS_WORKSPACE_IMPLEMENTATION_PLAN.md)
 is the current implementation contract for the skill-authoring and inspection

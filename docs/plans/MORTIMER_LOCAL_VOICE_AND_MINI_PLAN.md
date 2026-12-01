@@ -3,6 +3,16 @@
 **Status:** DRAFT for Larry's approval, 2026-08-26. Implements roadmap track T3
 (`docs/plans/MORTIMER_PLATFORM_ROADMAP.md` §2.3, items T3.1–T3.5), gated by G3 (§4).
 
+**2026-11-29:** Partly replaced by [release closure plan §10](MORTIMER_RELEASE_CLOSURE_PLAN.md#10-program-sequence-from-2026-11-29-ws-44) (row WS-44). Local TTS comes to the current Mac now, and ElevenLabs goes.
+
+Replaced:
+- non-goal 1 and R7;
+- the `af_heart` default;
+- the six-of-eight A/B as the gate for leaving ElevenLabs;
+- waiting for the Mac mini.
+
+Still the design reference: L1, L2, L5, L13, Step 5, the `vad_stop` line and §8 D.
+
 **Author / origin (Larry's words, quoted from the roadmap so intent survives):**
 
 - *"can we move the voice piece to the mac mini?"* (roadmap §Origin)

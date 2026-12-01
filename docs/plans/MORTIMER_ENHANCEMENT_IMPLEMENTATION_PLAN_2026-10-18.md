@@ -183,6 +183,614 @@ from answer distributions, not a permission or correctness guarantee.
 ZDR: verify the exact account/endpoint terms before any pilot. No such account
 configuration is established here. Official documentation checked 2026-10-18.
 
+### 3.4 Bitcoin research, then a native workspace
+
+This public-market research track takes **Option 2 → Option 3** under this
+plan. It follows existing acceptance priorities and requires fresh, scoped
+dispatches for implementation. It is not part of WS-35 C9 or the active
+WS-37 interface and WS-38 request-resolution work.
+
+#### Option 2: Read-only research skill and chart-first result
+
+- Start offline with a pinned, independently reproducible BTC/USD daily
+  snapshot. Use one deterministic local calculator and a dated output shared
+  by the card, exports, Daily Brief and future workspace. Record the provider,
+  licensing, input checksum, price fixing time, acquisition time and method
+  version. Use synthetic fixtures in source control unless redistribution is
+  cleared. Carry both the provider date label and UTC fixing time; Coin Metrics
+  daily `PriceUSD` labeled D fixes at the following UTC midnight.
+- One explicit voice or typed request returns one result in the existing
+  carousel. Put the daily price chart first, with the preceding 84-day closing
+  high and low lines, 200-day moving average, provisional low, retest and
+  reversed-signal markers. Give the cutoff, stance and next condition in text
+  alongside an accessible chart summary. Reuse the existing graph/media result
+  and authenticated asset path described by the
+  [interface contract](https://github.com/Larryfix71566/jarvis-voice-ai/blob/00af821c18819bd6735240f2b588c8f521c908f1/docs/contracts/MORTIMER_INTERFACE_CONTRACTS.md);
+  verify asset loading rather than assuming local file URLs work. Do not change the
+  bar-only v1 chart contract. If the image cannot display, return the same
+  figures and stance as text. No new permanent navigation.
+- The rolling band excludes the current close. Use 200 consecutive closes
+  through the current fix for the average. A recovery trigger requires both
+  a close above the prior 84-day closing high and seven consecutive closes
+  above their respective 200-day averages. Missing dates or insufficient
+  warm-up make the affected signal unavailable. Track a provisional low and
+  any later lower close; distinguish a partial recovery, a qualifying signal
+  and a reversal. Historical lows are retrospective, and halving midpoints are
+  context, not signals. Show historical misses and sample size, not an implied
+  probability. Secondary ETF, macro, on-chain and sentiment evidence stays
+  separately dated; social posts are leads, not indicators.
+- **Exit:** Validate calculations against frozen reference values, including a
+  later reversal and no look-ahead. On the identified Mac app and bot build,
+  verify voice/typed parity, chart-without-Inspect, accessibility, text fallback,
+  stale/missing data and intact approval and protected-content behavior. Larry
+  records the gate before Option 3 starts.
+
+#### Backtest of the recovery rule (amended 2026-11-26)
+
+Larry asked for backtesting on 2026-11-26. TradingView has no data API, so it
+stays an optional manual check; the backtest is the Option 2 calculator run
+over full history, not a second implementation.
+
+- **Data:** Coin Metrics community `PriceUSD` daily (CC BY-NC 4.0, no key, no
+  cost). Its GitHub CSV archive covers 2010-07-18 to 2026-05-23 with no gaps
+  but stopped updating on 2026-05-24; the tail comes from the keyless
+  community API, unverified at writing. The first build step checks that
+  endpoint and records whether `PriceUSD` is still offered after Coin Metrics'
+  announced community-data retirements (Talos, 2025-10-27); if not, use the
+  free CM Reference Rate and record a method change. Pin the joined file as
+  the snapshot above. Run a one-time Bitstamp daily-close comparison as a join
+  check only; never mix series. Keep real data out of git; commit the
+  manifest, checksum and synthetic fixtures.
+- **Replay:** for every fix time after warm-up, call the same calculator with
+  only rows whose fix time is at or before it, and store each day's state.
+  Reports come only from that table. A faster incremental path must match the
+  truncated call on sampled dates. A future-perturbation test (change every
+  price after a date; the state at that date must not change) proves no
+  look-ahead. The replay uses the provisional low; the retrospective low is
+  report-only.
+- **Cycle definition:** a bear starts at the first close at least 50% below
+  the prior all-time closing high and ends at the next new high. Through
+  2026-05-23 that gives seven completed bears, three since 2014.
+- **Report:** one row per bear: start, low (marked retrospective), broken
+  provisional lows, first partial recovery, first qualifying signal, delay
+  and percentage above the low, reversals, the close 180 days after the signal
+  and the worst drawdown inside it (unfinished until 180 days pass). Totals
+  give cycles, signals, reversals, signals lower after 180 days, data range,
+  snapshot checksum and method version, plus every firing outside a bear.
+  Counts with sample size only; never an implied probability.
+- **Overfitting guard:** the 84-day, seven-close, 200-day and 180-day values
+  are fixed as written before the first run. The backtest has no tunable
+  parameters and the product has no parameter sweep. A later rule change is a
+  written plan change, decided on data through 2018 and reported separately
+  for 2019 onward.
+- **Exit:** the Option 2 exit above, plus synthetic series (flat, V-shaped,
+  slow grind, reversal), rule edges (equal is not above, six closes is not
+  seven, current close excluded), missing dates, checksum refusal and
+  card/brief/replay parity for the same fix.
+
+#### Second indicator: price against the 4-year average (amended 2026-11-26)
+
+Larry asked on 2026-11-26 to test a claim from a paid trade-alert seller's
+video: dips below the 4-year moving average marked buying zones. It is a lead
+under test, not a trusted signal.
+
+- **Definition:** the mean of the previous 1,460 daily closes, current close
+  excluded; the indicator is the close's distance from it. Same calculator
+  module, replay and future-perturbation test as the recovery rule. Warm-up
+  means it starts on 2014-07-17 for Bitcoin and is unavailable before.
+- **Report:** one row per episode below the line (episodes split by a 90-day
+  gap): first and last close below, days below and longest run, further
+  drawdown before the turn, closes 180 and 365 days after the first close
+  below ("unfinished" until then), and every bear it missed, with totals,
+  data range and checksum. Counts with sample size only. The 365-day horizon
+  is fixed for this indicator only, before the real run.
+- **Orientation probe (unpinned CSV, not committed):** five episodes since
+  2014 (January and August 2015, March 2020, June 2022 to March 2023, June to
+  October 2023); all higher 365 days later, one lower at 180 days, a further
+  22% fall after the first 2022 close below; it missed the 2018 bear (4.5%
+  above the average at the low).
+- **200-week variant:** the previous 1,400 closes, reported beside it in the
+  backtest only; the product shows the 4-year average alone.
+- **Total crypto market cap:** optional and not built. No free, verified
+  daily history source was found; a claim must name its source and cost
+  first, and the series is never mixed with Bitcoin's.
+- **Where it shows:** a line on the workspace's long-range chart, a context
+  line on the card and in the Daily Brief ("Bitcoin is X% above/below its
+  4-year average") from the daily fix. Never a buy signal and never an input
+  to the stance.
+- **Exit:** window excludes the current close; fewer than 1,460 closes is
+  unavailable; equal is not below; no look-ahead; card, brief and replay
+  agree on one fix.
+
+#### Daily Brief: One Bitcoin recommendation
+
+After the Option 2 card, add a separately gated section to the **existing**
+Daily Brief; it does not wait for Option 3. Use the same local calculation
+from public data. Give a concise market stance (**Wait for confirmation**,
+**Watch the recovery**, or **Recovery rule met**), the main reason, one
+condition that would change it, and the UTC cutoff. Lead with a change,
+broken provisional low, or reversal; otherwise label the stance unchanged.
+A trigger is not proof of a bull market. Do not use holdings, suggest position
+sizes or prices to trade at, or place orders. If spoken, read the stance and
+one next check under the existing protected-output rules.
+
+Enable only after testing a current-data path and setting a provider-specific
+grace window. A missed daily fix beyond that window yields **No fresh call**
+and the last verified cutoff, not a recycled recommendation. Delayed secondary
+feeds can be omitted or labeled with their own cutoff. Bitcoin failure must not
+hold up mail, calendar, or the rest of the brief. Keep confidential brief
+inputs and outputs on their existing path; the market tool receives no mail or
+calendar payload, no cloud model gets the combined brief, and the public
+composed-answer path cannot carry confidential results. Reuse the existing
+cadence, with no separate notifications or schedule. Verify all stances,
+reversals, unchanged and missing data, card/brief parity for the same fix,
+and isolation from other brief sections.
+
+**Frozen acceptance example (not a current recommendation):** “Wait for
+confirmation. The July low is still provisional. Watch for seven closes
+above the 200-day average and a close above the prior 84-day high. Data:
+November 23, 2026, 00:00 UTC.” The frozen fix is $61,103.71; its 200-day
+average is $72,319.11 and prior 84-day closing high is $86,520.80.
+
+**Additions (amended 2026-11-26):** Larry asked that what the backtest and
+live price add reach the brief. The rules above still bind: one stance from
+the daily fix, no holdings, sizes, trade prices or orders, and a Bitcoin
+failure never holds up the brief. Defaults:
+
+- **Progress toward the rule (on):** closes above the 200-day average out of
+  seven and the prior 84-day closing high to beat, from the daily fix.
+- **History clause (on change days only):** when the stance changes, a
+  provisional low breaks, the rule fires or a signal reverses, one clause of
+  backtest counts with the sample size and data range (for example, fired
+  after N of M past bears; K were lower 180 days later). Never a percentage
+  chance.
+- **Last price (on):** one public fetch while the brief is built, with its
+  venue and time, labelled as not a close and never used for the stance. It is
+  omitted as "live price unavailable" after a 5-second timeout and never
+  delays the brief.
+- **Cycle age (off):** days since the last halving against past cycles at the
+  same age; context only.
+- **4-year average (on):** one context line, distance from the 4-year
+  average at the daily fix; never a buy signal or a stance input.
+- **Spoken:** still the stance and one next check only.
+
+#### Option 3: Native Mac workspace
+
+Open from the Bitcoin result first; a command-palette entry can follow. Put
+charts above the evidence and sources:
+
+1. **Current bear:** Default view, with toggles for price, closing-high and
+   closing-low lines, and the moving average. Surface the provisional low,
+   retests, prior signal reversals and current rule state.
+2. **Past recoveries:** Separate historical lows from first qualifying signals;
+   show delay, price difference and available 180-day outcomes, including
+   failures. Do not grade an unfinished horizon.
+3. **Halving cycles:** Compare cycles at the same age. Label observed versus
+   estimated calendar midpoints and distinguish them from the mined halfway
+   block. Do not use either midpoint as a trading signal.
+
+Review and separately claim a bounded, versioned, read-only native series
+payload. Keep v1 bar charts unchanged and fall back to the Option 2 card and
+text for older clients. Verify keyboard and VoiceOver access, large text,
+contrast, narrow windows, and performance against the existing Mac gates.
+iPhone follows separately after its result transport and device acceptance.
+
+Use fresh owner/branch/scope claims before code, including any shared renderer
+or routing handoff. A separately scoped public refresh may atomically replace
+a validated local snapshot; on failure retain the last known good snapshot
+and show its age. Keep rollback independent of other routing and preserve the
+card fallback. No accounts, exchange credentials, orders, background
+monitoring, deployment or harness-controller changes are part of this design.
+The 2026-11-26 live price layer below changes the background-monitoring line
+only as far as polling while the workspace is on screen and single fetches
+for a card request or brief.
+
+**Live price layer (amended 2026-11-26):** Larry asked for current pricing
+shown as a graph next to the snapshot charts.
+
+- Draw a live point and a "today so far" candle at the right edge of the daily
+  chart and the halving-cycle graphs, styled apart from closed days, labelled
+  with venue and time, with a stale warning after 2 minutes without an update
+  and "No live price" when the feed fails. Snapshot series are unchanged.
+- The Option 2 card makes one fetch per request and shows a "last price" line;
+  it does not poll.
+- Default feed: Kraken public Ticker (`/0/public/Ticker`, no authentication
+  declared, today's open/high/low start at midnight UTC, matching the daily
+  fix day). Fallback: Coinbase Exchange public ticker (documented public limit
+  10 requests per second per IP). Poll every 30 seconds only while the
+  workspace is on screen; stop when hidden, minimised or closed. No background
+  task, schedule or notification. Check both venues' terms at claim time.
+- A live price is never a close: stance, rule, backtest and brief stance read
+  daily closes only. After the UTC day changes the candle reads "awaiting
+  official close" until the next validated daily fix.
+- **Exit:** feed down, stale and malformed replies; polling stops when hidden;
+  changing live values moves no computed state; every live value shows venue
+  and time.
+
+#### Dashboard charts and reference bands (amended 2026-11-27)
+
+Larry asked on 2026-11-27, in his Claude Duet channel, for charts for the
+Bitcoin data (21:41:16 UTC, "I want some charts/dashboards for the bitcoin
+data as well"), for upper and lower bounds on the chart (21:43:05 UTC). Offered
+the power-law corridor, the rainbow chart, Mayer Multiple bands and Bollinger
+Bands, he answered "Add each of the are beneficial" (21:44:40 UTC). He agreed
+to a short brief with the charts on a dashboard (21:46:03 UTC, "Agreed. I like
+to see axis data for each for reference") and asked for these to be added to
+Mortimer (21:47:05 UTC). The brief layout itself is a WS-13 change, proposed
+for the mail, calendar and brief plan §R.0g in PR #428. A test stand-in of the dashboard,
+built outside Mortimer from this section's rules, is the prototype; nothing
+here depends on it. He then asked for halving markers on the chart (22:06:49
+UTC, "On the bitcoin chart add indicators for each halving and the halfway
+point between halvings"), and on 2026-11-28 answered "All defaults" (15:31:27
+UTC) to the open choices in this section and the two below.
+
+**Rule that binds every band:** the four bands are reference lines drawn on
+charts. They are never inputs to the stance, the recovery rule, the 4-year
+average line, the backtest or the history clause, and the brief's stance text
+never names a band. A band is computed only from validated daily closes of the
+pinned snapshot above, never from a live price, and draws nothing where its
+window or warm-up is incomplete. No band label says buy, sell, cheap, expensive
+or any equivalent.
+
+**Three charts.** One plain line of text under each chart says where the
+latest close sits; that line is also the chart's accessible summary.
+
+1. **Cycle view (all history, log price).** Daily closes from the first
+   snapshot row, the power-law corridor's floor and ceiling, and the rainbow
+   zones between them, and the halving markers below. Plain line, for
+   example: "Low (zone 2 of 7): the close sits 28% of the way from the
+   power-law floor ($29,505) to the ceiling ($372,161)." (Figures from the
+   test stand-in's 2026-11-27 fix, not reproduced here.)
+2. **Stance view (last 365 days).** Daily closes, the 200-day average and the
+   prior 84-day closing high exactly as Option 2 defines them, and the Mayer
+   bands. Plain line, for example: "The close is 0.84x its 200-day average."
+3. **Short-term view (last 90 days).** Daily closes and the Bollinger Bands.
+   Plain line, for example: "The close is inside the bands, in the lower
+   third."
+
+**Axes on every chart.** Larry asked to see the axis data on each chart. Every
+chart has a title, a labelled date axis with tick values (years on the cycle
+view, months on the other two), a labelled USD price axis with tick values in
+dollars, a legend naming every line and band, and a footer with the source and
+the daily fix it was drawn from. The cycle view's price axis is logarithmic,
+says so in its label, and puts ticks at round values that stay readable at
+the narrowest supported window. Tick labels never overlap or truncate.
+
+**Halving markers (cycle view only).** A solid vertical line at each halving,
+dated by the UTC day its block was mined: block 210,000 on 2012-11-28,
+420,000 on 2016-07-09, 630,000 on 2020-05-11 and 840,000 on 2024-04-20. A
+dotted vertical line at the calendar midpoint between two consecutive
+halvings, rounded down to the day: 2014-09-18, 2018-06-10, 2022-05-01 and
+2026-04-16. The next halving (block 1,050,000) is drawn as a dashed line at
+its estimated date, about 2028-04-11, and labelled "est."; the latest
+midpoint depends on it, so it is labelled "est." too. The halving table and
+the estimate are fixed constants in the method version, each recorded with
+its source (the block's own timestamp; for the estimate, the tip height, the
+date it was read and the blocks left at the 10-minute target). They change
+only through a reviewed change, never at runtime, and Mortimer adds no
+blockchain data source for them. The chart note says the next halving and the
+latest midpoint are estimates. Markers are reference lines like the bands:
+never stance inputs, and absent from the stance and short-term views, where
+at most one would show. Tags shorten on narrow windows (halving year only on
+the narrowest) and never overlap.
+
+**Decided parameters.** Claude proposed these and Larry chose them on
+2026-11-28 (15:31:27 UTC, "All defaults", Claude Duet channel). Each is a
+fixed, written parameter, never tuned against the backtest.
+
+- **Power-law corridor:** both lines are refitted at each daily fix over
+  every snapshot close through the fix, with x = log10(days since 2009-01-03)
+  and y = log10(close). The floor is an ordinary least-squares fit of y on x
+  over every close, shifted down to touch the lowest close relative to that
+  fit. The ceiling is an ordinary least-squares fit through each halving
+  cycle's highest close (cycles split at the halving dates above), shifted up
+  to touch the highest of those relative to its own fit. By construction no
+  close sits below the floor or above the ceiling; the chart says so, says
+  the current cycle's high can still change, and describes the corridor as a
+  fit to the past, not a forecast. Coefficients, the closes that set each
+  shift and the cycle highs are recorded with the output. Why the ceiling has
+  its own fit: on the test stand-in, offsetting the floor's fit by its
+  largest residual let one June 2011 spike put the ceiling near $2.2 million
+  (orientation, not reproduced here). Not chosen: published fixed
+  coefficients from a third-party model.
+- **Rainbow zones:** seven zones of equal width in log price between that
+  floor and ceiling, numbered 1 (lowest) to 7 and named by position only:
+  Floor zone, Low, Lower middle, Middle, Upper middle, High, Ceiling zone.
+  No trading names (the popular chart's labels such as "fire sale" are not
+  used). Seven matches the test dashboard; the earlier draft of this
+  section said nine.
+- **Mayer bands:** 0.8x and 2.4x the 200-day average defined in Option 2
+  (no second average). The plain line gives the close's Mayer Multiple
+  (close divided by that average) to two decimals.
+- **Bollinger Bands:** a 20-close simple average through the fix, plus and
+  minus 2 population standard deviations of the same 20 closes.
+
+**Where it shows.** The three charts are a dashboard that opens to the latest
+validated daily fix every time, from the brief's Bitcoin section, the Option 2
+result and the command palette. Decided (Larry, 2026-11-28, "All
+defaults"): the dashboard is the Option 3 workspace's default view, ahead of
+its current-bear, past-recoveries and halving-cycle views, and it uses the same reviewed, versioned native series
+payload; the v1 bar-only chart contract does not change. Until Option 3 lands,
+the brief and the Option 2 card are unchanged and show no dashboard control.
+Not chosen: an earlier dashboard result in the carousel, rendered as chart
+images through the existing graph/media asset path. The dashboard
+holds public market data only: no mail, calendar or other brief content
+reaches it, and the market tool still receives no brief payload. The live
+price layer may draw its live point on the stance and short-term views; it
+moves no band, line or plain-line text.
+
+- **Exit:** frozen reference values for each band on synthetic series and on
+  the pinned snapshot's fix of 2026-11-23; every band unavailable, not zero,
+  before its warm-up (200 closes for Mayer, 20 for Bollinger); a parameter-perturbation test (change every band
+  parameter; stance, rule state, 4-year line, backtest output and brief stance
+  text are byte-identical); a live-price test (changing live values moves no
+  band); every chart shows labelled axes with tick values, a legend, the
+  source and the fix on the identified Mac build, including the narrowest
+  window, large text and VoiceOver reading the plain line; the plain line and
+  the chart agree for the same fix; no band label carries a trading word;
+  halving markers sit on the four table dates and the midpoints computed from
+  them, the next halving and latest midpoint carry "est.", and no marker tag
+  overlaps another at the narrowest window; and card, brief and dashboard
+  show the same fix.
+
+#### Daily Brief: days like today and levels to watch (amended 2026-11-27)
+
+Larry asked on 2026-11-27 whether the data supports a forecast. The answer
+was that it does not, and two daily brief lines were offered instead; he
+replied "Add both to the plan" (23:02:21 UTC, Claude Duet channel).
+Both join the 2026-11-26 Additions above, under the same rules: they come from
+the daily fix, never from a live price; they are never stance inputs; they say
+nothing about buying or selling, sizes or prices to trade at; a failure omits
+the line and never holds up the brief; and the spoken brief is still the
+stance and one next check only.
+
+- **Days like today (on, daily).** The ratio is the close divided by the
+  200-day average defined in Option 2. A matching day is any past fix whose
+  ratio lies within a band around today's ratio. Consecutive matching days
+  form a stretch; a gap of more than 30 days without a matching day starts a
+  new stretch. Each stretch is scored once, from its first matching day: it
+  is higher at a horizon when the close that many days later is above that
+  first close (equal is not higher). A stretch counts at a horizon only when
+  that full horizon has passed by today's fix, so the counts can differ by
+  horizon. Brief line, counts and sample size only, never a percentage or a
+  chance: "Days like today (0.84x the 200-day average): since 2011, higher 30
+  days later in 8 of 21 past stretches, 90 days in 12 of 21, a year in 10 of
+  19. This describes the past; it is not a forecast." The dashboard's stance
+  view also shows each horizon's 10th-to-90th percentile range and median
+  change; the brief line does not. Same calculator, replay table and
+  future-perturbation test as the backtest.
+- **Levels to watch (on, daily).** Two prices, both existing stance inputs
+  recomputed at each fix: the 200-day average (a close above it meets the
+  first condition of the recovery rule) and the provisional low (a close
+  below it breaks that low, which the brief already leads with). Brief line:
+  "Levels to watch: a close above $71,912.30 (the 200-day average) or below
+  $58,525.08 (the provisional low)." When the close is already above the
+  200-day average, the upper level is the prior 84-day closing high instead;
+  when it is above both, the line gives the provisional low alone. The line
+  never offers a level already crossed, and no other level is added.
+
+**Decided parameters** (proposed by Claude, chosen by Larry on 2026-11-28,
+15:31:27 UTC, "All defaults"): a band of today's ratio plus or minus 0.04
+(0.80x to 0.88x when today is 0.84x); the 30-day gap that splits stretches; scoring from each
+stretch's first day; horizons of 30, 90 and 365 days, fixed before the first
+real run and never tuned; and a floor of five scored stretches, below which
+the line reads "Days like today: too few past stretches to count".
+
+**Orientation figures (unpinned, not committed).** The figures in the
+examples above came from the channel's test stand-in on 2026-11-27, run over
+Coin Metrics daily closes through the 2026-11-26 label (ratio 0.84x, first
+matching day 2011-09-06): higher in 8 of 21 stretches at 30 days (10th to
+90th percentile -24% to +28%), 12 of 21 at 90 days (-42% to +60%) and 10 of
+19 at 365 days (-50% to +163%, median +51%). The levels were $71,912.30 and
+the provisional low of $58,525.08 (Coin Metrics label 2026-06-30, fixed at
+2026-07-01 00:00 UTC). This PR did not reproduce them; the first build step
+recomputes them on the pinned snapshot and records any difference.
+
+- **Self-check fixture.** Two parts, both committed with expected values
+  written before the code:
+  1. **Synthetic series:** built so that the expected answers are known by
+     construction: three stretches split by gaps longer than 30 days, two
+     runs of matching days split by a gap of exactly 30 days (one stretch),
+     a stretch whose 365-day horizon runs past the series end (counted at 30
+     and 90 days only), a close exactly equal 30 days later (not higher), a
+     ratio exactly on the band edge (inside), and fewer than five stretches
+     in a variant (the "too few" line). For levels: a series whose close sits
+     between the two levels, one above the 200-day average (the line names the
+     84-day high), one above both (the provisional low alone), and one where the provisional low has
+     just broken and a new one starts.
+  2. **Frozen fix:** at the 2026-11-23 fix already frozen above ($61,103.71
+     close, $72,319.11 200-day average), the confirm level equals that
+     average to the cent, the invalidate level equals the provisional low
+     recorded when the snapshot is pinned, and the ratio (0.845, to three
+     decimals) and stretch counts are recorded with the snapshot checksum.
+     The daily self-check refuses to publish either line when a recomputation
+     of this fix does not match, and says so in place of the line.
+- **Exit:** the fixture passes; no look-ahead (future-perturbation test);
+  neither line moves the stance or any other brief line when its parameters
+  change; the brief line never carries a percentage; card, brief, dashboard
+  and replay agree on the same fix.
+
+#### Daily Brief: trend regime line (amended 2026-11-27)
+
+Larry asked on 2026-11-27 for a bear trigger to match the bull one. A
+symmetric regime rule was proposed, and he replied "Add it to the plan"
+(23:04:19 UTC, Claude Duet channel). It is one more daily brief line, under
+the same rules as the Additions above: daily fix only, never a live price, no
+buying or selling language, sizes or prices to trade at, a failure omits the
+line, and the spoken brief is unchanged.
+
+- **Rule.** The regime turns **Bull** after seven consecutive closes above
+  their respective 200-day averages (Option 2's average) and **Bear** after
+  seven consecutive closes below them. Otherwise it keeps its prior state.
+  Equal is neither above nor below and resets neither count. Before the
+  first flip after warm-up (200 closes for the average, then seven more) the
+  regime is unavailable, not assumed.
+- **Brief line.** The current regime, the date and close of the last flip,
+  the level that would flip it and progress toward it, for example: "Trend
+  regime: Bear since November 18, 2026 ($62,897). It turns Bull after 7
+  straight closes above the 200-day average ($71,912.30); 0 of 7 so far."
+  The dashboard's stance view shades Bull and Bear periods and marks each
+  flip.
+- **Relation to the stance.** The Bull flip is the first half of the
+  recovery rule, but the regime is a label shown beside the stance, not an
+  input to it: a Bull regime does not mean "Recovery rule met", and the
+  existing caution holds that a trigger is not proof of a bull market. The
+  stance rules, backtest of the recovery rule and history clause are
+  unchanged.
+- **Backtest.** Same calculator, replay table and future-perturbation test
+  as the recovery rule. The report lists every flip (date, close, direction),
+  how many flips moved in their own direction before the next flip, and the
+  compounded change while Bull and while Bear, with counts and the data
+  range, never as an implied probability.
+
+**Decided** (proposed by Claude, chosen by Larry on 2026-11-28, 15:31:27
+UTC, "All defaults"):
+- the seven-close hold, fixed before the first real run and never tuned;
+- the regime stays a label beside the stance, not a stance input; making it
+  an input would change the stance rules and needs its own plan change and
+  backtest under the overfitting guard;
+- the labels are "Bull" and "Bear". The plan's caution about calling a bull
+  market still holds: the line names the regime and never says "bull
+  market".
+
+**Orientation figures (unpinned, not committed).** From the channel's test
+stand-in on 2026-11-27, over Coin Metrics daily closes 2012-01-01 to the
+2026-11-26 label: 32 flips, of which 12 of the 31 completed ones moved in
+their own direction before the next; compounded change about 12,000x while
+Bull and 0.95x while Bear. Alternatives tested the same way: a single close
+across the 200-day average gave 104 flips; a 50-day/200-day crossing gave 25
+flips but rose about 2x while Bear, so it turned later. Last flips: Bull at
+the 2026-08-25 close of $78,601 and Bear at the 2026-11-18 close of $62,897.
+This PR did not reproduce them; the first build step recomputes them on the
+pinned snapshot and records any difference.
+
+- **Self-check fixture.** Committed with expected values written before the
+  code: a synthetic series with a clean Bull flip on the seventh close, six
+  closes above followed by one below (no flip), a close exactly equal to the
+  average inside a run, a Bear flip, a whipsaw that flips twice inside 20
+  days, and a series too short for warm-up (unavailable). At the frozen
+  2026-11-23 fix, the regime, last flip date and close, and the count toward
+  the next flip are recorded with the snapshot checksum; the daily self-check
+  withholds the line, and says so, when a recomputation of that fix differs.
+- **Exit:** the fixture passes; no look-ahead; changing the hold length moves
+  no stance, rule state or other brief line; the line never carries buying
+  or selling language; card, brief, dashboard and replay agree on one fix.
+
+#### Daily Brief: plain-English summary (amended 2026-11-30)
+
+Larry read a short, plain-English Bitcoin summary in his Claude Duet channel
+on 2026-11-30 and asked for it in the brief ("Add this easy to understand
+summary to our daily at the beginning of the bitcoin section", 17:46:26 UTC)
+and in this plan ("Add it to Mortimer plan", 17:48:16 UTC). It joins the
+Additions above under the same rules: daily fix only, never a live price;
+never an input to the stance; no holdings, sizes, prices to trade at or
+orders; a failure omits it and never holds up the brief; and the spoken brief
+is still the stance and one next check only. The summary is not spoken.
+
+- **Position.** First thing under the Bitcoin heading, ahead of the stance,
+  its reason, the next condition, progress and every other Bitcoin line
+  above. Those lines are unchanged and still follow it, so a reader who wants
+  the detail still has it; the summary repeats some of their figures in
+  plain words on purpose.
+- **Shape.** One headline sentence, five labelled bullets in this order, and
+  one closing line:
+  1. **Where it is:** the latest daily close and its move from the close
+     before, for example "closed at $61,100, up 2% from the day before."
+  2. **The line that matters:** the provisional low in dollars, described as
+     the lowest daily close of this downturn with the day it was set, and the
+     close's distance above it.
+  3. **If it closes below:** "the 'bottom is in' idea is off, and a lower
+     bottom is back on the table." On the day the low breaks, this bullet
+     says so instead and gives the new low being tracked.
+  4. **What would be good news:** a close above the 200-day average
+     (Option 2's), in dollars, called "its average over the last 200 days",
+     with the close's distance below it. When the close is already above
+     that average, the bullet gives the progress toward the recovery rule in
+     words (for example "3 of the 7 straight closes above it that would
+     count") and the prior 84-day closing high to beat; when both are met, it
+     says the recovery rule is met. This mirrors "Levels to watch": it never
+     names a level already crossed.
+  5. **Big picture:** where the close sits by its own history, from the
+     rainbow zone at the same fix in the position words below (for example
+     "lower middle by its own history, 3rd lowest of 7 bands"), and the trend
+     as "down" or "up" from the trend regime line's Bear or Bull. With no
+     regime yet, the trend clause is left out.
+  The closing line restates the stance in plain words: **Wait for
+  confirmation** reads 'So the call is still "wait": no recovery signal yet,
+  and the low hasn't broken' (or "...and the low has broken, so a new low is
+  being tracked" on that day); **Watch the recovery** reads 'So the call is
+  "watch": it is above its 200-day average, with N of 7 straight closes so
+  far'; **Recovery rule met** reads "The recovery rule is met. That isn't
+  proof of a lasting rise." **No fresh call** replaces the whole summary with
+  one sentence naming the last verified close and its date; it never shows a
+  stale summary.
+- **Headline.** Says what changed when something did, using the stance's
+  existing lead rule: the stance changed, the provisional low broke, the
+  close crossed the 200-day average, the recovery rule fired or a signal
+  reversed. Otherwise it says nothing has changed, for example "Bitcoin is
+  holding above its line in the sand, and nothing has changed." The bullets
+  are reworded on those days as described above; on other days only the
+  figures move.
+- **Position words.** Bands 1 and 2 are "low", 3 "lower middle", 4 "middle",
+  5 "upper middle", and 6 and 7 "high", always followed by "by its own
+  history" and the band's rank ("2nd lowest of 7 bands"). These follow the
+  zone names already decided above. The band rule above still binds: no
+  "cheap", "expensive", "buy", "sell" or any equivalent; the summary is not
+  stance text, and the zone it names never feeds the stance.
+- **Numbers.** Every figure comes from the same daily fix as the rest of the
+  section, never the live last price. Dollars are rounded to the nearest
+  $100 and percentages to whole numbers, half away from zero; distances are
+  computed from unrounded values as (close minus level) divided by level.
+  A distance that rounds to 0% reads "less than 1%". The day of the low is
+  the provider's date label, which for a 00:00 UTC fix is the US Eastern
+  calendar day of that close (so the 2026-06-30 label reads "June 30"; the
+  frozen stance example above, which names the fix month, is unchanged).
+- **Plain words only.** The summary never says "200-day MA", "moving
+  average", "Mayer", "provisional low", "regime", "rainbow", "power law",
+  "fix" or "UTC"; the lines under it keep their exact terms.
+- **Worked example (frozen fix, not a current recommendation).** At the
+  2026-11-23 00:00 UTC fix frozen above (close $61,103.71, 200-day average
+  $72,319.11), with the close before $60,122.61, the provisional low
+  $58,525.08 from the 2026-06-30 label, the close in rainbow band 3 of 7 and
+  the regime Bear since 2026-11-18:
+
+  > Bitcoin is holding above its line in the sand, and nothing has changed.
+  >
+  > - **Where it is:** closed at $61,100, up 2% from the day before.
+  > - **The line that matters:** $58,500, the lowest daily close of this
+  >   downturn, set on June 30. It's 4% above that.
+  > - **If it closes below:** the "bottom is in" idea is off, and a lower
+  >   bottom is back on the table.
+  > - **What would be good news:** a close above $72,300, its average over
+  >   the last 200 days. It's 16% below that now.
+  > - **Big picture:** lower middle by its own history (3rd lowest of 7
+  >   bands), and the trend is down.
+  >
+  > So the call is still "wait": no recovery signal yet, and the low hasn't
+  > broken.
+
+  The prior close, provisional low, band and regime in this example come
+  from the channel's test stand-in over Coin Metrics daily closes and were
+  not reproduced in this PR (the close sits 29% of the way up the corridor,
+  just above the edge between bands 2 and 3); the first build step recomputes them on the pinned snapshot
+  and records any difference with the snapshot checksum.
+- **Self-check fixture.** Committed with expected text written before the
+  code: the worked example above at the frozen fix, word for word; a
+  synthetic series for each change day (low broken, 200-day average crossed,
+  stance changed to each value, rule fired, signal reversed); a close above
+  both levels; rounding edges (a distance of exactly 0.5%, one that rounds to
+  0%, and a dollar figure ending in exactly $50); a band on each position
+  word; no regime yet; and a missed fix (No fresh call). The daily self-check
+  withholds the summary, and says so, when a recomputation of the frozen fix
+  differs.
+- **Exit:** the fixture passes; changing the live last price changes no word
+  of the summary; changing the summary's wording or rounding moves no stance,
+  rule state or other brief line; no word from the plain-words or band lists
+  above appears; every figure in it equals, after rounding, the figure for
+  the same fix in the lines under it (levels to watch, progress, regime, 4-year
+  line); it is the first Bitcoin line at the narrowest supported Mac window
+  and at large text; and card, brief, dashboard and replay agree on one fix.
+
 ## 4. Durable task, evidence and proactive follow-through contract
 
 The proposed WS-24 record is the overall-task authority; agent runs, attempts,
@@ -338,3 +946,9 @@ must document reversible migration or compatible forward recovery before claim.
 Current main/PRs, prior bench, routing/local-runtime refusal and mail/finance
 constraints inspected; official source checks are linked. No runtime changes,
 models installed, private records read, paid benchmarks, merge or deployment.
+
+2026-11-24 (daily batch): #408 merged into `main` on 11-23 (`6ff8702`) added §3.4, the Bitcoin research track (read-only skill and chart-first card, a separately gated Daily Brief recommendation, later a native Mac workspace). Documentation only; implementation needs fresh scoped dispatches ([log](../roadmap-log/2026-11-23-ws-27-bitcoin-research-enhancement-design.md)).
+
+2026-11-30 (daily batch): #426 merged into `main` on 11-28 (`1a38ecc`) amended §3.4: Option 2 gains a recovery-rule backtest over full Coin Metrics history (no look-ahead, per-bear counts, a frozen rule) and a 4-year-average context line; Option 3 gains a live price layer polled only while the workspace is on screen; the Daily Brief gains progress, history and last-price lines. Documentation only; first build step: check the Coin Metrics community API from Larry's Mac ([log](../roadmap-log/2026-11-26-ws-27-bitcoin-backtest-live-price-brief.md)).
+
+2026-11-30 (daily batch): #427 merged into `main` on 11-28 (`08736d3`) added the dashboard charts and reference bands, the "days like today" and "levels to watch" brief lines and the Bull/Bear trend regime label to §3.4, each with a self-check fixture; Larry chose every proposed default on 11-28 ("All defaults"), now recorded as decided, with halving markers. Documentation only; the brief's layout is WS-13's revision 9, #428 ([log](../roadmap-log/2026-11-27-ws-27-bitcoin-dashboard-bands.md)).
