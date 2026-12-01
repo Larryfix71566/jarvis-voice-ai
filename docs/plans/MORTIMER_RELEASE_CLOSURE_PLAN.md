@@ -1,6 +1,7 @@
 # Mortimer release closure plan: acceptance on main, new interface on `next`
 
 - **Status:** adopted 2026-11-11 (#327). The freeze is WS-33 and the WS-17 combined-source review claim. The three lanes are rows WS-34 (Claude), WS-35 (Codex) and WS-36 (Kimi), approved by Larry on 2026-11-11 (decision 6) and on `main` since #329. **2026-11-18: Mortimer is non-production; the freeze is lifted and acceptance moves to the enhanced build from `next`** (ROADMAP.md §0 rule 15).
+- **2026-11-29:** §10 adds the program sequence for all open work, led by voice latency, the missing replies and local speech (row WS-44; Larry, 21:49:16 UTC, "Yes to both").
 - **Source of truth:** this file. The Claude Doc "Mortimer combined implementation plan" in Larry's account mirrors it; when they differ, this file wins (ROADMAP.md §0 rule 11 still ranks ROADMAP.md above it).
 - **Built at:** `origin/main` `4e58eaa`; checked again at `b9024ed` (2026-11-11, after #322 and #324). Line numbers below are from those commits.
 - **Written by:** Claude (Opus), from Claude's 2026-11-10 deep review, the 2026-11-10 interface review and mockups, ROADMAP.md and AGENTS.md.
@@ -161,6 +162,128 @@ Decision 1 (freeze with `next`) is Larry's 01:58:16 answer. Larry answered decis
 - Every size and day count in §5.
 - What causes the `PhoneRemoteAuthority` failure (F1 investigates).
 
+## 10. Program sequence from 2026-11-29 (WS-44)
+
+This section orders all open Mortimer work. Its first priority is voice latency, the missing voice replies, and the move from ElevenLabs to local speech. Every other piece keeps its own row and plan; this section only sequences it. The voice work that had no row (the TTS provider switch, the turn-end wait and local speech) belongs to row WS-44, whose Plan field points here.
+
+Source analysis, kept outside the repo in Larry's Claude Duet project files:
+- `mortimer/arch-review-2026-11-29/ARCH_REVIEW_VOICE_LATENCY_2026-11-29.md` ("the review"), with `log-evidence.md` beside it.
+- `mortimer/unified-plan-2026-11-29/MORTIMER_UNIFIED_PLAN_2026-11-29.md` ("the full draft"), which holds the long-form evidence, quotes and file references.
+
+This section is the plan of record. Where the two differ, this section wins. Line numbers below are from `next` `228f850`. The full draft was written by Claude Fable 5.2 and checked against the repo by Claude Opus 5.5.
+
+### 10.1 Larry's direction (UTC, Claude Duet channel)
+
+- 2026-11-29 17:45:56: "Ok let's take this review and create an implementation plan but I want the new plan to consider and incorporate any existing plans that we have. I want all work merged intelligently into one cohesive plan. I want to prioritize the items in this latest review and the change from elevenlabs to local voice handling since we want that done by tomorrow."
+- 17:47:51: "We can start with the preset voice for quick implementation knowing we will clone the voice in the end. I would say let's take what we need for the cloining before we change to the preset voice"
+- 17:49:23: "If we can't clone directly then let's take current settings that make the voice sound like it does so that we can emulate it for our implementation"
+- 21:49:16: "Yes to both". This answered two questions: should this plan live here with a new row WS-44, and should local speech run as its own process with its own Python environment rather than bumping numpy in the bot's environment?
+
+### 10.2 What day 1 (Monday 2026-11-30) delivers, and what it does not
+
+There is room for one deploy in a day: the deploy runs the full Swift and Python suites, which takes 20 to 40 minutes. So day 1 is a few small PRs into `next`, Larry merges them, he deploys once, and then runs the Mac steps in one sitting (§10.3).
+
+**ElevenLabs is not switched off on day 1.** No TTS switch exists in the code yet. Kokoro needs numpy 2, while `requirements-lock.txt` pins `numpy==1.26.4`. And in the cloud container Kokoro was slower to first audio than ElevenLabs is on the Mac. ElevenLabs stays as the fallback until local speech passes its Mac check; its code is removed only after the cloned voice is in (§10.4, rows 1 and 11).
+
+| Item | Row | Fits day 1 | What it is | Pass check on the Mac |
+|---|---|---|---|---|
+| A | WS-40 | yes, PR | Fix the bridge so it accepts a second tool call from the same assistant reply. Today `jarvis/subscription_tools.py` (around `:600-607`) refuses it when `self.pending` is non-empty, and `jarvis/bot/subscription_llm.py` (`:498-500`) then pushes only an error frame. Keep every other refusal: unknown name, bad or repeated id, bad arguments, the 32-call cap, and identical name plus arguments. Log which condition fired. On any failed voice request, speak one fixed sentence (`TTSSpeakFrame`, no model in the path). Add a unit test for two tool events in one message, and one for the spoken failure line. No new key. | One request that needs two specialists gets one spoken answer, two `subagent_done` lines and no voice errors |
+| B | WS-44 | yes, no PR | Capture the `jarvis` voice before anything is switched. Save: its id and settings (`config/voices.yaml` `jarvis` entry; `eleven_flash_v2_5`, stability 0.5, similarity_boost 0.75 from `jarvis/bot/pipeline.py`); the raw JSON of `GET /v1/voices/<id>` and `/v1/voices/<id>/settings` (its `category` says whether this is a Voice Design voice); reference clips, each with a transcript file (two of 3-5 s, two of 10-20 s, two of about 30 s); and the 8 A/B sentences. Keep the original bytes plus a 24 kHz mono 16-bit WAV copy of each. Saved to `~/MortimerVoiceReference/<date>/` on the Mac, outside the repo, and backed up off the Mac. Claude writes the script; Larry runs it. | Every clip plays and has a transcript; both JSON files are saved; there is a copy off the Mac |
+| C | WS-43 | yes, flags only | Turn on streaming and the pre-started CLI. The keys are already reserved: `JARVIS_VOICE_STREAMING_ENABLED=1` and `JARVIS_VOICE_EFFORT=low`. The CLI arguments change, so a new voice tool receipt is needed. | Receipt exits 0; no voice errors; talking over a reply does not break the next turn; median first audio is lower than the baseline taken earlier in the same sitting |
+| D | WS-44 | yes, no PR | Measure Kokoro on the Mac in a throwaway venv: list the voices, synthesize "One moment." and the 8 sentences with a British male preset, record time to first audio and real-time factor, and watch CPU. | Go if first audio for a short opening sentence is about 0.4 s or less and the real-time factor is well under 1. The 0.4 s line is a proposal; Larry can set it |
+| E | WS-44 | stretch | Run local speech as its own process (§10.5), with a thin TTS client in the bot behind `JARVIS_TTS_PROVIDER` (default `elevenlabs`). Reuse the design in `MORTIMER_LOCAL_VOICE_AND_MINI_PLAN.md` L1, L2, L5, L13 and Step 5: one factory module `jarvis/bot/providers.py`, the only place the switch is read, and the ElevenLabs key required only when the provider is `elevenlabs`. The default local voice is the preset chosen in D, not `af_heart`. `set_voice` does nothing while Kokoro is active. No Swift change. | All 13 turns are heard; no voice errors; barge-in still stops speech; first audio is within what item D accepted |
+| F | WS-44 | measure only, small PR | Make the turn-end silence window a setting, `JARVIS_VAD_STOP_SECS` (default 2.5, so nothing changes until it is set). Add the `TURN vad_stop->first_audio` log line designed in LOCALVOICE, because today's clock starts after the wait. Rebuild the D-010 two-phrase test clip (exactly 2.000 s gap) with `say` and `ffmpeg`, then run it plus 10 normal turns at 2.5, 1.2 and 0.8 s. Never 0.2 s (`DEVIATIONS.md` D-010). | No pass line on day 1; this is the evidence for the turn-end decision |
+
+Day-1 PRs in merge order:
+1. This docs PR, into `main`.
+2. Item A, into `next`.
+3. Item F, into `next`.
+4. Item E, into `next`, only if green.
+
+Claude Sonnet 5.5 threads build A, E and F; plans and reviews use Claude Opus 5.5 or Fable 5.2. Nobody reviews their own PR; review before merge is optional.
+
+### 10.3 The day-1 Mac sitting (outline; exact paste blocks are given on the day)
+
+1. **From the phone, before the sitting:** revoke the retired Anthropic, OpenAI, Moonshot and DeepSeek keys, using `revoke-paid-keys-checklist-2026-11-28.md`. Leave OpenRouter.
+2. **On the current build `0f72008`:**
+   - Run the voice capture (item B), first, so it cannot be forgotten.
+   - Run the Kokoro measurement (item D), which decides go or no-go for item E.
+   - Back up `.env` and the vault.
+   - Run C5 and C6 (the 13 turns and the latency probe, which give the buffered baseline) if they have not already been done.
+   - Run the last-look checks 1 to 11.
+   - Do three quick reads from the review: is pre-start on, did "One moment" play, and how long the CLI identity check takes.
+3. **Deploy `next` once,** at the commit holding item A (and F and E if they merged), using the method in `redeploy-after-pr422.md` §1. Then make the first turn and check the receipt.
+4. **On the new build:** run item A's check. Then remove the retired key names from `.env` and the vault, restart, and run `check_env` and the subscription probe.
+5. **One flag at a time, each followed by a receipt and a measurement:**
+   - streaming (item C);
+   - the stop-window runs (item F);
+   - Kokoro (item E), if step 2 was a go.
+   Then decide what stays on overnight.
+
+### 10.4 After day 1, in order
+
+| # | Work | Row |
+|---|---|---|
+| 1 | Finish item E if it slipped. Then switch ElevenLabs off on the Mac, flag only, once E passes; the key stays in the vault until cloning is settled. | WS-44 |
+| 2 | Turn-end option (b): a short wait, plus merging a follow-on utterance into the same turn if Larry speaks again before the reply starts. Built behind `JARVIS_VAD_STOP_SECS`; measured on the D-010 clip plus 10 live turns. Option (c), letting Deepgram Flux end the turn, is dropped: per D-010 it also split on the 2 s pause. | WS-44 |
+| 3 | A code-side filler line as soon as a delegation starts; today only the model ever says "One moment". | WS-42 |
+| 4 | Cache the per-turn CLI identity check (`jarvis/subscription_tools.py`, around `:153-169`). | WS-40 |
+| 5 | Split routing: single-specialist requests go straight to `delegate_task`, `hand_off` is used only for multi-step requests, and the orchestrator's CLI is pre-started. This is a new tool menu, so it needs new receipts, and it is a design change to option B, recorded in WS-42's plan. | WS-42 |
+| 6 | Measure the router model over 10 delegated turns. Stay on CLI 2.1.291 this week with a model that runs on it; Fable 5.2 needs CLI 2.1.321 or later, which voids every receipt, so treat the CLI bump as its own step with WS-41. | WS-42 |
+| 7 | The rest of WS-40: confirm the keys are revoked; settle spoken-password guard decisions 1 to 4; fix the missing `JARVIS_SERVICE_TOKEN` for mcp-web, mcp-apps and mcp-selfedit. | WS-40 |
+| 8 | WS-41 Mac proof: C6, then the 06:30 job and its spoken notice. | WS-41 |
+| 9 | Cloning bake-off: Pocket TTS against Qwen3-TTS 0.6B on the Mac, using the day-1 reference clips and the 8 sentences. Measure time to first audio, real-time factor and peak memory, then run the blind A/B. `scripts/tts_ab.py` is built first. | WS-44 |
+| 10 | Put the winning cloned voice behind the same provider key, served by the same speech process. Add a per-voice reference field in `config/voices.yaml` so `set_voice` works again. No pipecat upgrade is needed. | WS-44 |
+| 11 | Remove the ElevenLabs code (about 39 files, plus `sync_voices.py`, Swift `AppMessage`/`JarvisConfig`, `status/providers.py`, `vault.py`, `model_prices.yaml` and the tests). Only after row 10, or after Larry accepts a preset voice for good. Needs an app rebuild. | WS-44 |
+| 12 | Acceptance sittings 1 and 2, the rewritten UI boxes and C10. Held until rows 1 to 6 are in, so the build under test stops moving; only last-look checks run before then. | WS-09, WS-10, WS-11, WS-35 |
+| 13 | The remaining closure-lane items (§4). | WS-34, WS-35, WS-36 |
+| 14 | Merge `next` into `main` once acceptance closes (§2). | — |
+| 15 | Local speech-to-text, only if the rule becomes "no metered bills at all". Deepgram takes 0.26 to 0.52 s and is not the bottleneck. | WS-44 |
+| 16 | WS-27, WS-30 and the backlog are unchanged. | their rows |
+
+### 10.5 Local speech runs as its own process (decided 21:49:16)
+
+The bot's environment keeps `numpy==1.26.4`. Local speech runs as a separate localhost service with its own Python environment and its own numpy 2. The bot reaches it through a thin TTS client.
+
+The reasons:
+- With the flag off, nothing else changes.
+- A failure is undone by turning the flag off, not by rolling back the day's deploy.
+- The same socket can later serve Pocket TTS or Qwen3-TTS without a pipecat upgrade.
+
+Reserved in ROADMAP.md §3: port `7863`, launchd label `com.mortimer.speech`, `JARVIS_TTS_PROVIDER`, `JARVIS_LOCAL_TTS_VOICE` and `JARVIS_VAD_STOP_SECS`.
+
+A throwaway CI branch that bumps numpy in the bot's environment may be run for information only; it is never merged as part of this plan.
+
+### 10.6 What this section supersedes
+
+| Plan or run list | Effect |
+|---|---|
+| The 2026-11-29 review | Absorbed: fixes 1 to 8 are items A, C, E and F, and §10.4 rows 2 to 6. |
+| `MORTIMER_LOCAL_VOICE_AND_MINI_PLAN.md` (backlog T3) | Partly replaced. Its non-goal 1 and R7 ("TTS stays ElevenLabs"), the `af_heart` default, the six-of-eight A/B as the gate for leaving ElevenLabs, and the assumption that local speech waits for the Mac mini are replaced. Still used as the design reference: L1, L2, L5, L13, Step 5, the `vad_stop` line, and §8 D. Unchanged: the local LLM, Whisper, relocation and hardware sizing. |
+| `MORTIMER_PLATFORM_ROADMAP.md` R7 and T3.4 | Replaced by Larry's direction that ElevenLabs goes. |
+| `MORTIMER_ORCHESTRATION_SPLIT_DESIGN_2026-11-23.md` (WS-42) | Amended: option B stays, routing narrows to multi-step requests only, and the filler and pre-start are added. |
+| Voice-cloning shortlist (2026-11-27) and its Codex review prompt | Absorbed into §10.4 rows 9 and 10. Its line "Kokoro is wired behind `JARVIS_TTS_PROVIDER`" is wrong: at `228f850` the code has no such key and no Kokoro import. |
+| Mac run lists `deploy-next-e655fbe-2026-11-24.md` parts C and D1, `c5-c6-after-c3`, `last-look-checks-after-c5-c6`, `revoke-paid-keys-checklist`, `redeploy-after-pr422.md` §1 | Absorbed into §10.3, wording unchanged. |
+| Voice model bench, voice evaluation protocol, model-selection test plan | Unchanged, at lower priority: the review found model choice moves replies by only about 0.3 s. |
+
+### 10.7 Open decisions (recommendations in brackets)
+
+1. Which cloning model? Pocket TTS or Qwen3-TTS 0.6B. [Decide by the bake-off on the Mac, not by published figures.]
+2. The router model and the CLI pin. [Stay on 2.1.291 this week; bump the CLI as one deliberate step.]
+3. Turn-end option. [(b), after the day-1 measurements; (c) dropped.]
+4. Where local speech runs. [TTS on the current Mac now, gated by item D. STT, the local LLM and relocation stay with the Mac mini.]
+5. Who owns a Voice Design voice, and whether ElevenLabs' use policy limits using output as a cloning reference. Both unclear: the policy page could not be read. [Capture anyway (item B). If cloning stays unclear, emulate: tune a Kokoro preset, or a blend of presets, against the saved settings and clips.]
+6. The pass line for item D. [About 0.4 s to first audio.]
+
+### 10.8 Not tested
+
+- Everything on the Mac: Kokoro's time to first audio, CPU use and sample rate there, streaming on a real CLI, and whether CLI 2.1.291 takes `--effort` together with `--include-partial-messages`.
+- Kokoro's preset names (check with `Kokoro.get_voices()`), and whether pipecat 1.4.0's `TTSService` takes a small custom subclass cleanly (item E's unit test with a fake server settles it).
+- Whether the four failures after 11:25 on 2026-11-29 were all the same bridge condition (item A's new log line settles it).
+- Whether Mortimer's suite passes under numpy 2 (not needed under §10.5).
+- Whether port `7863` is free on Larry's Mac (`lsof -i :7863` before first use).
+- Kokoro in the cloud container (4-core Xeon, not the Mac), kokoro-onnx 0.6.1 with numpy 2.4: first audio 0.31-0.37 s for a short phrase, 0.73-1.34 s for 50-95 character sentences, real-time factor 0.23-0.37. ElevenLabs's first audio on the Mac is 0.12-0.26 s.
+
 ## Progress log
 
 Only the daily batch PR adds lines here; other PRs record status in their own `docs/roadmap-log/` file (Larry, 2026-11-12 16:41:17 UTC, "Adopt the batch rule"; `AGENTS.md`, *Status records and the daily batch*).
@@ -196,3 +319,16 @@ Only the daily batch PR adds lines here; other PRs record status in their own `d
 - 2026-11-18 (daily batch): Mortimer is a non-production application (Larry, 01:22:44 UTC). Via #383 on `main`: rule 15's code freeze replaced, review before merge optional (rule 14, C3), batch review optional (rule 16); Larry merges, no self-review, boxes ticked only with evidence. Frozen-build acceptance stopped: `7e8adc9` deployed 11-16 (M2), M6 and M7 pass, 548 and 802 unrecorded, box 201 failed (wall of text; not investigated); sittings 1 and 2 and C10's full scene move to the enhanced build on `next` ([log](../roadmap-log/2026-11-18-nonprod-no-freeze.md)). `main` merged into `next` via #384, docs only ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-18-merge-main-into-next.md)); the allowlist check skips pushes to `main` and `next` via #386 ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-18-ws-34-allowlist-push-to-next.md)). Larry's C1b human-only patch merged into `next` via #382 (PR state; no log file).
 - 2026-11-18 (daily batch): WS-35 C10 preflight #378 merged into `next`: no metric shown measurable on the unmodified `7e8adc9` build and no app change shown necessary; the external driver lacks Accessibility and event permissions and there is no offline scene entry point; app not run, n=0 ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-17-ws35-c10-external-measurement-design.md)).
 - 2026-11-18 (daily batch): WS-36, merged into `next`: C6 compile fixes #375 ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-17-ws-36-c6-swift-build-fix.md)); C6 rendering repair #376, Kimi's work finished by Claude on Larry's "You fix it" with no test skipped or tolerance widened ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-17-ws-36-c6-rendering-test-repair.md)); C7a #385, moved to Claude under rule 14: the activity row, inline approve and decline, `hasPendingDraft`, Space routing and the typed-turn binding ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-18-ws-36-c7a-claude-activity-row-approvals.md)). Open into `next`, not merged: #387 (weather intent fix) and #388 (Fable visual review document) (PR state; no log files).
+- 2026-11-18 (daily batch, 11-19): merged into `next` after the 11-18 batch: C3 composed answers on by default #390 (WS-34, [log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-18-ws-34-c3-composed-answers-default-on.md)); the weather fix #387 (no row): "Okay. Show me the weather." no longer parses "okay. show me the" as a place, and a bare city answering Mortimer's "which place" counts as the weather target ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-18-weather-filler-and-location-answer.md)); Fable's visual review #388 (PR state; no log file). Astra's independent interface review #391 landed on `main` (no row, documentation only, [log](../roadmap-log/2026-11-18-astra-independent-visual-review.md)).
+- 2026-11-19 (daily batch): WS-37 interface cleanup, merged into `next`: Phase 1 #393, Phase 2 #397, the Inspect dot #401 (open decision 3) and the carousel orb glass #402; detail in the cleanup plan's §10. `main` merged into `next` via #395 (docs only, [log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-merge-main-into-next.md)).
+- 2026-11-19 (daily batch): WS-38 request resolution: design note #400 and the 2A claim #403 on `main` ([log](../roadmap-log/2026-11-19-ws-38-request-resolution-design-note.md), [log](../roadmap-log/2026-11-19-ws-38-claim-2a.md)); 2A failure classes merged into `next` via #404 ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-ws-38-failure-classes.md)).
+- 2026-11-19 (daily batch): merged into `next`: WS-15 follow-up #398 (device fix on connect; the chip uses the device's label; Mac check open, [log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-ws-15-device-location-at-connect.md)); WS-35 B1 follow-up #396 (CC7a scroll test flake, [log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-ws35-b1-cc7a-scroll-test-flake.md)); Mortimer's tone #399, which adds the WS-39 row and the `JARVIS_PERSONALITY` §3 reservation on `next` only, so `main`'s `ROADMAP.md` gets them at the next merge of `next` into `main`; `JARVIS_PERSONALITY=formal` restores the earlier persona ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-ws-39-mortimer-playful-tone.md)).
+- 2026-11-24 (daily batch): WS-35 C9: claim #406 on `main` (no log); the disconnected iPhone preview orb #411 merged into `next`: synthetic levels only, explicit start and stop, C6 drawing moved into a shared local Swift package with a Mac adapter; hosted Mac package tests and the iPhone simulator UI test not yet verified ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-23-ws35-c9-iphone-preview-orb.md)).
+- 2026-11-24 (daily batch): merged into `next` on 11-23, each adding its own row and §3 reservation on `next` only, so `main`'s `ROADMAP.md` gets them at the next merge of `next` into `main`: WS-40, the pay-per-token Anthropic, OpenAI, Kimi and DeepSeek API paths removed and voice on the Claude subscription, #407, then the tool capability receipts #410 (recorded in the WS-40 row on `next`, no log of its own); WS-41, the daily new-model check #409 ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-23-ws-41-daily-model-check.md)); WS-42, the `hand_off` tool and text orchestrator behind `JARVIS_ORCHESTRATOR_ENABLED`, #413 ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-23-ws-42-orchestrator-handoff.md)); WS-43, streamed voice replies and a pre-started Claude CLI behind `JARVIS_VOICE_STREAMING_ENABLED`, #414 ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-23-ws-43-voice-streaming.md)). Also #412 (no row or log): scheduler, librarian, analyst, systems and background moved from Sonnet 5 to Sonnet 5.5 on Larry's approval, per its commit message. None of these has been run on the Mac yet; each row's next step is Larry's deploy and Mac checks.
+- 2026-11-24 (daily batch): the weather backup fetch #415 (no row) merged into `next`: a reuse refusal that only means the retained card can't be reused now falls through to a live fetch; an intent mismatch reports `not_requested` instead of `invalid_request`; plain phrasing such as the 11-18 21:51 ET request reads as local; outcome lines are logged without place, coordinates or weather body. WS-17's refuse-without-fetching rule is reversed for those soft refusals at Larry's request ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-weather-backup-fetch.md)).
+- 2026-11-26 (daily batch): WS-43 streaming #414 is merged into `next` and the row now says in-progress; Codex's first-turn warm-up and latency probe follow-up: claim #417 on `main`, #419 merged into `next` ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-24-ws-43-codex-first-turn-warmup-latency.md)). WS-37: follow glow off by default #418 and redrawn #420, merged into `next`; detail in the cleanup plan's §10.
+- 2026-11-26 (daily batch): merged into `next` 11-24 with no log file of its own: #421, which logs the cause class of a failed subscription voice turn (per its commit message); #422, which lets the Claude subscription route carry every privacy level while account and password details stay off every external route, on Larry's 21:05:48 UTC decision, and edits the WS-40 row and the model-use enhancements plan on `next` directly. The WS-39 to WS-42 rows still exist only on `next`, so `main`'s `ROADMAP.md` can't record #399, #409, #412, #413 or #422 against them until they reach `main`.
+- 2026-11-30 (daily batch): WS-44 row, §10 and its §3 reservations via #431 on `main` (`f50b980`) ([log](../roadmap-log/2026-11-29-ws-44-program-sequence.md)); day-1 item F (`JARVIS_VAD_STOP_SECS` and the `vad_stop` latency line) #432 and item E (Kokoro as its own process behind `JARVIS_TTS_PROVIDER`) #434 merged into `next` 11-29, neither run on the Mac ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-29-ws-44-vad-stop-setting.md), [log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-29-ws-44-local-speech-service.md)). Detail in the WS-44 row.
+- 2026-11-30 (daily batch): WS-40, whose row is on `next` only, merged into `next`: the spoken password guard #424 (11-26), off by default behind `JARVIS_SPOKEN_CREDENTIAL_GUARD_ENABLED`, with Larry's four design §7 decisions open and live speech untested ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-26-ws-40-spoken-credential-guard.md)); #429 (11-28, no log): voice turns on `d91a667` failed before sending because the console tool's 3,577-character description passed the 2,000-character cap, now 8,000, and `ModelExecutionInputError` detail is logged (per its commit message); §10 day-1 item A #433 (11-29): the native bridge batches a second tool call from one assistant reply instead of refusing it, logs `native_tool_refused condition=…`, and a failed voice request now speaks a fixed sentence; nothing proved on the Mac ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-29-ws40-bridge-second-tool-call.md)).
+- 2026-11-30 (daily batch): merged into `next`: WS-37 Phase 3 and WS-38 1A together via #425 (11-26) ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-20-ws-37-interface-cleanup-phase3.md), [log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-ws-38-fallbacks.md)); WS-35's memory graph frame-time self-check now compares main-thread work, #430 (11-28) ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-29-ws-35-graph-frame-sensitivity-check.md)). Detail in the rows and the cleanup plan's §10.
+- 2026-11-30 (daily batch): on `main` 11-28, documentation only: WS-13 revision 9, a sectioned brief, #428 ([log](../roadmap-log/2026-11-27-ws-13-sectioned-brief.md)); WS-27 Bitcoin backtest, live price and brief lines #426 and the dashboard with reference bands #427 ([log](../roadmap-log/2026-11-26-ws-27-bitcoin-backtest-live-price-brief.md), [log](../roadmap-log/2026-11-27-ws-27-bitcoin-dashboard-bands.md)). Detail in the rows and the enhancement plan's §7.

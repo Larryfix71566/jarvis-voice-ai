@@ -1,0 +1,23 @@
+{
+  "method": "ws27-priceusd-v1",
+  "metric": "PriceUSD",
+  "asset": "btc",
+  "fixing": "following-utc-midnight",
+  "provider": "Coin Metrics Community",
+  "license": "https://creativecommons.org/licenses/by-nc/4.0/",
+  "acquired_utc": "2026-12-01T03:08:10.278309+00:00",
+  "sha256": "6e96369e9031e14cc3d0ebf8e98f9e689e564805c4b64aaee86ba1d30e432f72",
+  "rows": 5980,
+  "first_label": "2010-07-18",
+  "last_label": "2026-11-30",
+  "sources": [
+    {
+      "url": "https://raw.githubusercontent.com/coinmetrics/data/f1a36afb962731c387bb03982758ab0103063da5/csv/btc.csv",
+      "sha256": "06495ff8e643432e6948b7b4686ce44fc106217287dabdc1b38351d9ddec46c3"
+    },
+    {
+      "url": "https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=btc&metrics=PriceUSD&frequency=1d&start_time=2026-05-20&end_time=2026-11-30&page_size=500",
+      "sha256": "0508bdc1250228146f7564e1b84f519624fc0e22aa3188506104e63345329603"
+    }
+  ]
+}
