@@ -2,7 +2,7 @@
 date: 2026-12-01
 system: claude
 rows: [WS-40, WS-42, WS-44, WS-39, WS-41]
-prs: []
+prs: [445, 446]
 ---
 # Four packages of the enhancement program go to Codex; the rows that lived only on `next` come to `main`
 
