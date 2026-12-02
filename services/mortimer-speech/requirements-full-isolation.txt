@@ -1,0 +1,3 @@
+# Opt-in on top of --designed. Model weights and the native binary stay local.
+sherpa-onnx==2.0.3
+scipy==1.18.1
