@@ -2,7 +2,7 @@
 date: 2026-12-02
 system: codex
 rows: [WS-44]
-prs: []
+prs: [456]
 ---
 # WS-44: opt-in Full Isolation in the local speech service
 
@@ -22,7 +22,8 @@ prs: []
   Daniel returned 200 on the existing retry. Against the chosen preview,
   aligned 10 ms RMS envelope correlations on three fixture lines were
   .9925/.9951/.9848; that measures similarity, not audible equivalence.
-  Focused Python suite, syntax, Swift compile and diff checks run locally.
+  49 focused Python tests passed; Ruff F, syntax, Swift compile and diff
+  checks passed locally.
 - **Not changed:** deployed voice, harness, listener port, bot, apps, and
   launch settings. No private sample, transcript, model or audio in git.
   PCM timings are not acoustic latency and aren't an acceptance result.
