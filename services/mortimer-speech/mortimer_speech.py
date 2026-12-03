@@ -35,7 +35,7 @@ import os
 import sys
 import threading
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as WorkerTimeout
 from pathlib import Path
 from typing import Any, AsyncIterator, NamedTuple, Protocol
 
@@ -64,6 +64,7 @@ DESIGNED_MODEL_DEFAULT = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
 VOICE_DESIGN_MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
 VOICE_FILE = "voice.json"
 STREAMING_INTERVAL_S = 0.32
+FULL_ISOLATION = "full-isolation-v1"
 
 ENGINE_KEY: "web.AppKey[Any]" = web.AppKey("engine")
 
@@ -120,6 +121,7 @@ class DesignedVoice(NamedTuple):
     ref_text: str
     lang_code: str
     description: str
+    output_effect: str | None = None
 
 
 def designed_dir() -> Path:
@@ -166,9 +168,23 @@ def _load_voice_dir(sub: Path) -> DesignedVoice:
     lang = meta.get("lang_code")
     if not isinstance(lang, str) or not lang:
         lang = "english"
+    effect = meta.get("output_effect")
+    if effect is not None:
+        if effect != FULL_ISOLATION:
+            raise ValueError("unknown designed voice output effect")
+        # No hub lookup on this opt-in route. The operator supplies a local
+        # model snapshot and keeps its private reference inside the voice dir.
+        model_path = Path(model).expanduser()
+        if (not model_path.is_absolute() or not model_path.is_dir()
+                or not (model_path / "config.json").is_file()):
+            raise ValueError("Full Isolation requires a local model snapshot")
+        if sub.is_symlink() or ref_path.resolve().parent != sub.resolve():
+            raise ValueError("Full Isolation reference escapes the voice directory")
+        model = str(model_path.resolve())
     desc = meta.get("description")
     return DesignedVoice(voice=voice, model=model, ref_audio=ref_path, ref_text=ref_text,
-                         lang_code=lang, description=desc if isinstance(desc, str) else "")
+                         lang_code=lang, description=desc if isinstance(desc, str) else "",
+                         output_effect=effect)
 
 
 def discover_designed_voices(base: Path) -> dict[str, DesignedVoice]:
@@ -206,12 +222,20 @@ def _default_load_reference(path: str) -> Any:
     return load_audio(path, sample_rate=SAMPLE_RATE)
 
 
+def _default_load_isolation(spec: DesignedVoice) -> Any:
+    from full_isolation import PreparedIsolation
+
+    helper = Path(sys.executable).parent / "mortimer-full-isolation-pitch"
+    return PreparedIsolation(spec.ref_audio.parent, helper, stop=threading.Event())
+
+
 class DesignedVoiceEngine:
     """Qwen3-TTS Base voice cloning. All MLX work runs on one thread."""
 
     name = "qwen3-tts"
 
-    def __init__(self, voices: dict[str, DesignedVoice], *, load_model=None, load_reference=None):
+    def __init__(self, voices: dict[str, DesignedVoice], *, load_model=None,
+                 load_reference=None, load_isolation=None):
         self._voices = dict(voices)
         self._load_model = load_model or _default_load_model
         self._load_reference = load_reference or _default_load_reference
@@ -219,6 +243,10 @@ class DesignedVoiceEngine:
         self._states: dict[str, str] = {v: "cold" for v in self._voices}
         self._models: dict[str, Any] = {}
         self._refs: dict[str, Any] = {}
+        self._effects: dict[str, Any] = {}
+        self._load_isolation = load_isolation or _default_load_isolation
+        self._turn: asyncio.Future | None = None
+        self._stop: threading.Event | None = None
         self._pending: set[Any] = set()
         self._speed_logged = False
 
@@ -231,6 +259,8 @@ class DesignedVoiceEngine:
     def _load(self, voice: str) -> None:
         spec = self._voices[voice]
         try:
+            if spec.output_effect == FULL_ISOLATION:
+                self._effects[voice] = self._load_isolation(spec)
             model = self._models.get(spec.model)
             if model is None:
                 model = self._load_model(spec.model)
@@ -239,8 +269,13 @@ class DesignedVoiceEngine:
             self._states[voice] = "ready"
             log.info("designed voice %s ready", voice)
         except Exception as exc:  # noqa: BLE001
-            log.exception("designed voice %s failed to load", voice)
-            self._states[voice] = f"failed: {exc}"
+            if spec.output_effect == FULL_ISOLATION:
+                # Local assets and transcript must not end up in logs or /health.
+                log.warning("Full Isolation voice failed to load (%s)", type(exc).__name__)
+                self._states[voice] = "failed: local voice or effects unavailable"
+            else:
+                log.exception("designed voice %s failed to load", voice)
+                self._states[voice] = f"failed: {exc}"
 
     def warm(self, voice: str) -> str:
         state = self._states[voice]
@@ -262,33 +297,67 @@ class DesignedVoiceEngine:
         spec = self._voices[voice]
         model = self._models[spec.model]
         ref = self._refs[voice]
+        effects = self._effects.get(voice)
+        if self._turn is not None and not self._turn.done():
+            raise VoiceNotReady("busy")
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
-        stop = threading.Event()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+        stop = self._stop = threading.Event()
 
-        def put(item: tuple[str, Any]) -> None:
+        def put(kind: str, value: Any = None) -> None:
+            if stop.is_set():
+                return
+            coro = queue.put((kind, value))
             try:
-                loop.call_soon_threadsafe(queue.put_nowait, item)
-            except RuntimeError:  # loop already closed
-                pass
+                pending = asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError:
+                coro.close()
+                return
+            while not stop.is_set():
+                try:
+                    pending.result(timeout=0.05)
+                    return
+                except WorkerTimeout:
+                    pass
+            pending.cancel()
 
         def produce() -> None:
-            import numpy as np  # lazy: only the real engine path needs it
+            from contextlib import nullcontext
+
             gen = None
             try:
-                gen = model.generate(text=text, ref_audio=ref, ref_text=spec.ref_text,
-                                     lang_code=spec.lang_code, stream=True,
-                                     streaming_interval=STREAMING_INTERVAL_S)
-                for result in gen:
-                    if stop.is_set():
-                        break
-                    rate = int(result.sample_rate)
-                    if rate != SAMPLE_RATE:
-                        raise RuntimeError(f"qwen3-tts returned {rate} Hz, expected {SAMPLE_RATE}")
-                    audio = np.array(result.audio, dtype=np.float32).reshape(-1)
-                    put(("chunk", (np.clip(audio, -1.0, 1.0) * 32767).astype(np.int16).tobytes()))
+                import numpy as np  # lazy: only the real engine path needs it
+
+                with (effects.stream(stop) if effects is not None else nullcontext()) as effect:
+                    gen = model.generate(
+                        text=text, ref_audio=ref, ref_text=spec.ref_text,
+                        lang_code=spec.lang_code, stream=True,
+                        streaming_interval=STREAMING_INTERVAL_S,
+                    )
+                    results = iter(gen)
+                    while not stop.is_set():
+                        try:
+                            result = next(results)
+                        except StopIteration:
+                            break
+                        if stop.is_set():
+                            break
+                        rate = int(result.sample_rate)
+                        if rate != SAMPLE_RATE:
+                            raise RuntimeError(f"qwen3-tts returned {rate} Hz, expected {SAMPLE_RATE}")
+                        audio = np.array(result.audio, dtype=np.float32).reshape(-1)
+                        if effect is None:
+                            put("chunk", (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+                        else:
+                            for pcm in effect.feed(audio):
+                                put("chunk", pcm)
+                    if effect is not None and not stop.is_set():
+                        for pcm in effect.finish():
+                            put("chunk", pcm)
             except Exception as exc:  # noqa: BLE001 - surfaced to the consumer
-                put(("error", exc))
+                if effects is not None and not stop.is_set():
+                    log.warning("Full Isolation synthesis failed (%s)", type(exc).__name__)
+                put("error", exc if effects is None else VoiceNotReady("local synthesis failed"))
             finally:
                 close = getattr(gen, "close", None)
                 if close is not None:
@@ -296,9 +365,9 @@ class DesignedVoiceEngine:
                         close()
                     except Exception:  # noqa: BLE001
                         pass
-                put(("done", None))
+                put("done")
 
-        loop.run_in_executor(self._executor, produce)
+        turn = self._turn = loop.run_in_executor(self._executor, produce)
         try:
             while True:
                 kind, value = await queue.get()
@@ -307,12 +376,15 @@ class DesignedVoiceEngine:
                 elif kind == "error":
                     raise value
                 else:
+                    await asyncio.shield(turn)
                     return
         finally:
-            stop.set()  # barge-in / cancellation / normal end: producer stops
+            stop.set()  # Client gone: discard buffered audio and do not flush.
 
     def shutdown(self) -> None:
-        self._executor.shutdown(wait=False)
+        if self._stop is not None:
+            self._stop.set()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 class CombinedEngine:
@@ -407,8 +479,10 @@ async def synthesize(request: web.Request) -> web.StreamResponse:
                 started = True
             await resp.write(chunk)
     except VoiceNotReady as exc:
-        if started:  # cannot happen; engines raise this before any audio
-            raise
+        if started:  # No fallback after sending audio.
+            if request.transport is not None:
+                request.transport.close()
+            return resp
         return _bad(f"voice {voice!r} is not ready ({exc.state}); it is loading, try again",
                     status=503, state=exc.state)
     except (ConnectionResetError, ConnectionError):
@@ -516,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
 
         app.on_startup.append(_warm_all)
         app.on_cleanup.append(_shutdown)
-    web.run_app(app, host=HOST, port=port, print=None)
+    web.run_app(app, host=HOST, port=port, print=None, handler_cancellation=True)
     return 0
 
 

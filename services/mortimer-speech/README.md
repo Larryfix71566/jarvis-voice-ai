@@ -111,3 +111,33 @@ nothing (it says so).
 `aiohttp`; it skips if that is absent. Kokoro itself is never needed by tests.
 `test_mortimer_speech_designed.py` and `test_design_voice.py` cover the designed
 voice with injected fake loaders; mlx is never needed.
+
+### Full Isolation (opt-in designed voice)
+
+Full Isolation v1 keeps the selected British reference's tone, applies the
+24 kHz richness EQ, local DPDFNet noise isolation, continuous Core Audio
+pitch (+100 cents, unchanged pace), and clarity EQ. No echo is added.
+Kokoro and other designed voices are unchanged when not using this effect.
+
+On an Apple silicon Mac with Python 3.12 and Xcode command-line tools, use
+`bash setup.sh --full-isolation` **in a separate checkout for evaluation**.
+This installs the optional packages and compiles a private pipe-only pitch
+helper into that checkout's venv. It does not download the denoiser or
+change the active voice. Place the owner-approved reference and its existing
+`voice.json` in your private designed-voice directory, and add
+`"output_effect": "full-isolation-v1"`. Set the manifest's existing `model`
+field to an absolute path to the already downloaded local Qwen3-TTS Base
+snapshot. The opt-in route will not fetch a missing Qwen model.
+
+Place the pinned Ceva-IP DPDFNet HR model, `dpdfnet8_48khz_hr.onnx`, alongside
+that manifest. The service verifies SHA-256
+`7b3afbb260a08fe9af3d16e3bda992971be1e7e951d1dee7c2d235f5c43f5631` on load.
+Never commit the reference, its transcript, the model weights, or generated
+audio. Neither the pitch helper nor the ONNX denoiser makes a network request.
+
+The existing `/warm` and `/health` endpoints report readiness. A failure
+before the first PCM chunk returns 503 so the existing designed-mode client
+can retry once with its configured Kokoro fallback. After audio begins, a
+failure cuts the stream instead of speaking the same reply in two voices.
+Client disconnect stops further generation at the next yield and aborts
+the pitch process without flushing its buffered audio.
