@@ -2,7 +2,7 @@
 date: 2026-12-03
 system: claude
 rows: [WS-27, WS-13]
-prs: []
+prs: [457]
 ---
 # WS-27: a morning price block in the brief's Bitcoin section
 
