@@ -694,8 +694,8 @@ is still the stance and one next check only. The summary is not spoken.
   plain words on purpose.
 - **Shape.** One headline sentence, five labelled bullets in this order, and
   one closing line:
-  1. **Where it is:** the latest daily close and its move from the close
-     before, for example "closed at $61,100, up 2% from the day before."
+  1. **Last close** (renamed 2026-12-03 from "Where it is"): the latest
+     daily close and its move from the close before, for example "closed at $61,100, up 2% from the day before."
   2. **The line that matters:** the provisional low in dollars, described as
      the lowest daily close of this downturn with the day it was set, and the
      close's distance above it.
@@ -756,7 +756,7 @@ is still the stance and one next check only. The summary is not spoken.
 
   > Bitcoin is holding above its line in the sand, and nothing has changed.
   >
-  > - **Where it is:** closed at $61,100, up 2% from the day before.
+  > - **Last close:** closed at $61,100, up 2% from the day before.
   > - **The line that matters:** $58,500, the lowest daily close of this
   >   downturn, set on June 30. It's 4% above that.
   > - **If it closes below:** the "bottom is in" idea is off, and a lower
@@ -790,6 +790,149 @@ is still the stance and one next check only. The summary is not spoken.
   the same fix in the lines under it (levels to watch, progress, regime, 4-year
   line); it is the first Bitcoin line at the narrowest supported Mac window
   and at large text; and card, brief, dashboard and replay agree on one fix.
+
+#### Daily Brief: morning price block (amended 2026-12-03)
+
+On 2026-12-03 the brief's test stand-in in Larry's Claude Duet channel
+reported the 00:00 UTC close ($58,913.25) as where Bitcoin was, while the
+channel's later check found it had fallen about 10% overnight, to a low near
+$52,500 at 4:57 AM Eastern (as reported by Admirals, citing Kraken), below
+the $58,525.08 provisional low. Larry asked to "at least look at pricing [in]
+the morning too and provide what additional insight we can from that
+additional data" (14:09:40 UTC). Claude proposed the block below, kept out of
+the stance, and asked whether it should go in the test brief, this plan or
+both; he answered "Both" (14:12:40 UTC). Those figures came from news
+write-ups read in the channel and were not reproduced in this PR.
+
+The rules of the Additions above still bind: one stance from the daily fix,
+no holdings, sizes, prices to trade at or orders, a Bitcoin failure never
+holds up the brief, and the spoken brief is still the stance and one next
+check only. This block is not spoken; changing that needs its own plan change.
+
+- **Hard rule: the morning price is never a close.** It never changes the
+  stance, the stance history, the stored daily closes, the provisional low
+  being tracked, the trend regime, progress toward the rule, levels to watch,
+  days like today, the history clause, the backtest or the replay. The stance
+  stays close-based. The "if it closed here" line below is computed and shown,
+  never stored, never written to history or replay, and never shown as the
+  stance.
+- **Replaces the last price line.** This block replaces the 2026-11-26
+  **Last price** line. Its fetch, venue, 5-second timeout and "never delays
+  the brief" rule carry over unchanged.
+- **Content.** Under the label **This morning**:
+  1. The latest price, its time (the fetch time in the Mac's local time) and
+     venue, and its change from the last daily close, for example "$55,000 at
+     8:00 AM (Kraken), down 10% from last night's close of $61,100."
+  2. The low and high since that close, for example "Since then: low $54,200,
+     high $61,400."
+  3. Where the price sits against three existing levels, each with its
+     distance: the provisional low, the 200-day average (Option 2's) and the
+     Mayer 0.8x band (0.8 times that average, as in the dashboard bands).
+     Equal is neither above nor below and reads "at".
+  4. **If it closed here:** the stance the existing rules would give with
+     this price taken as the close for the current UTC day, labelled
+     provisional, with the time of that close in the Mac's local time (00:00
+     UTC is 7 PM Eastern in standard time, 8 PM in daylight time). For
+     example: 'If it closed here: the low would break and a new low would be
+     tracked; the call would stay "wait". This counts only at tonight's 7 PM
+     close.'
+  5. **Why it moved** (only when the move exceeds 3% either way): one line
+     naming the outlet and its time and giving its account as that outlet's
+     claim, for example "<outlet> says <reason> (<time>)." It comes from one
+     public search through the existing mcp-web `web_search` tool; the query
+     carries only public terms (Bitcoin, the direction and the date), never
+     mail, calendar or any other brief content, and only the public search
+     result is summarised. When no source names a cause, or the search does
+     not answer within 5 seconds, the line reads "Why it moved: no reported
+     reason found yet." It never delays the brief.
+- **Words.** The block uses the plain-English summary's plain words and
+  rounding (dollars to the nearest $100, whole percentages, "less than 1%",
+  distances from unrounded values), so it says "the lowest daily close of
+  this downturn" for the provisional low, "its average over the last 200
+  days" for the 200-day average and "0.8 times that average" for the 0.8x
+  band. The band rule binds: no "cheap", "expensive", "buy", "sell" or any
+  equivalent, and no price to trade at.
+- **Placement.** The move is (price minus last close) divided by last close,
+  from unrounded values.
+  - **More than 3% either way** (exactly 3% is not more): the block goes
+    first under the Bitcoin heading, ahead of the plain-English summary, and
+    the summary's headline and closing line lead with the overnight move and
+    say it counts only at a daily close. For example, headline: "Bitcoin is
+    down 10% since last night's close, to about $55,000, below its line in
+    the sand. That only counts if it closes there tonight at 7 PM." Closing
+    line, after the existing stance wording: "This morning's drop changes
+    that only if it holds to tonight's close." (or "rise" for a move up).
+  - **Otherwise:** the summary stays first and unchanged, and the block goes
+    after the detailed Bitcoin lines, where the last price line was.
+- **Summary changes.** The plain-English summary's first bullet is renamed
+  **Last close** (never "Where it is"); its figures are unchanged. Every
+  summary bullet still comes from the daily fix. The one exception to the
+  2026-11-30 "daily fix only, never a live price" rule is the headline and
+  closing line on a day the move exceeds 3%, which name this block's move and
+  price and nothing else. The worked example above reads "Last close:" in its
+  first bullet; nothing else in it changes, because its move is under 3%.
+- **Data.** Mortimer on the Mac takes the price from the venues the live
+  price layer above already names: Kraken public Ticker first, Coinbase
+  Exchange public ticker as the fallback, one fetch each at most, no
+  authentication, venue terms checked at claim time. Kraken's "today" low and
+  high start at midnight UTC, the same instant as the daily fix, so they are
+  the low and high since the close. A fallback reply's range is used only if
+  it is measured from 00:00 UTC; a rolling 24-hour range is never shown as
+  "since the close", and without a matching range the line reads "Range since
+  the close unavailable." When the daily fix is missing (**No fresh call**),
+  the block measures from the last verified close and names its date.
+- **No price.** When both venues fail, time out or reply with a missing,
+  non-numeric or non-positive price, the block is one line, "Morning price
+  unavailable; the figures below are from last night's close", and the
+  summary keeps its close-based headline. An overnight move cannot be shown
+  that day, and the brief says so rather than implying nothing changed.
+- **Worked example (frozen fix, hypothetical morning price, not a current
+  recommendation).** At the 2026-11-23 fix frozen above (close $61,103.71,
+  200-day average $72,319.11, so the 0.8x band is $57,855.29) with the
+  provisional low $58,525.08, and a hypothetical Kraken price of $55,000.00
+  at 8:00 AM with a low of $54,200 and a high of $61,400 since the close (a
+  move of -9.99%, so the block leads):
+
+  > **This morning:** $55,000 at 8:00 AM (Kraken), down 10% from last
+  > night's close of $61,100. Since then: low $54,200, high $61,400.
+  >
+  > - Below the lowest daily close of this downturn ($58,500) by 6%.
+  > - Below its average over the last 200 days ($72,300) by 24%.
+  > - Below 0.8 times that average ($57,900) by 5%.
+  > - **If it closed here:** the low would break and a new low would be
+  >   tracked; the call would stay "wait". This counts only at tonight's
+  >   7 PM close.
+  > - **Why it moved:** <outlet> says <reason> (<time>).
+
+  The summary under it then opens "Bitcoin is down 10% since last night's
+  close, to about $55,000, below its line in the sand. That only counts if
+  it closes there tonight at 7 PM." Its bullets keep the frozen close
+  figures, with "Last close: closed at $61,100, up 2% from the day before."
+  The distances were computed in this PR from the frozen figures above
+  (-9.99%, -6.02%, -23.95%, -4.94%); the morning price, range and cause are
+  invented for the example.
+- **Self-check fixture.** Committed with expected text written before the
+  code: the worked example above, word for word apart from the news line; a
+  move of exactly +3.00% and -3.00% (block after the detail lines, summary
+  unchanged) and of +3.01% and -3.01% (block first, headline and closing line
+  lead with the move); a price exactly equal to each level ("at"); a price
+  below the provisional low (the line says the low would break); a price
+  above the 200-day average with N closes already above it (the line counts
+  N+1 of 7, provisional); Kraken timing out and Coinbase answering, with and
+  without a range from 00:00 UTC; both venues failing (unavailable line); a
+  malformed reply; the news search timing out and finding no cause (each
+  gives the "no reported reason" line); and a missed fix (measured from the
+  last verified close, named by date).
+- **Exit:** the fixture passes; changing the morning price changes no stance,
+  history, stored close, regime, progress, level, days-like-today, history
+  clause or detail line, and no summary word except the headline and closing
+  line on a day the move exceeds 3%; the 2026-11-30 exit check that the live
+  price changes no word of the summary is read with that exception; the
+  block never delays the brief beyond its fetch and search timeouts; no word
+  from the plain-words or band lists appears; every close figure in the
+  block equals the same fix's figure in the lines under it; the block is
+  readable at the narrowest supported Mac window and at large text; and
+  card, brief, dashboard and replay still agree on one fix.
 
 ## 4. Durable task, evidence and proactive follow-through contract
 
