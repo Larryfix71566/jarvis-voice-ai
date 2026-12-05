@@ -2,7 +2,7 @@
 date: 2026-12-05
 system: codex
 rows: [WS-44]
-prs: []
+prs: [459]
 ---
 
 # WS-44: claim the blind listening comparison
