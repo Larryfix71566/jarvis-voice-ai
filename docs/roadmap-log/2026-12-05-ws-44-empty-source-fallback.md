@@ -2,7 +2,7 @@
 date: 2026-12-05
 system: codex
 rows: [WS-44]
-prs: []
+prs: [458]
 ---
 # WS-44: preserve fallback when Full Isolation receives no source audio
 
