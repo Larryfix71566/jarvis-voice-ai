@@ -133,6 +133,11 @@ stay in the separate public report. Any future evidence navigation needs an
 explicitly claimed host-owned local control and an isolated public result,
 not external links embedded in the confidential brief.
 
+**Sandbox evaluation owner.** Proposed comparisons use WS-27's existing
+P1/P2/P5 sequence and
+[Model Watch test matrix](MORTIMER_ENHANCEMENT_IMPLEMENTATION_PLAN_2026-10-18.md#321-model-watch-candidate-intake-and-sandbox-comparisons).
+WS-13 consumes eligible evidence; it does not run or duplicate those tests.
+
 **Read/display has no execution side effects.** Importing or showing a report
 must not invoke model-sync certification/proposal, subscription alias probes,
 benchmarks, model downloads, installation, registry edits, voice replacement
