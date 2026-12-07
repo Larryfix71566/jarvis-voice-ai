@@ -74,8 +74,9 @@ this revision covers only the brief's own layout and does not depend on them. D1
   (D8 a), Bitcoin section included. Spoken output is unchanged.
 
 **Not decided here.** The brief's schedule (`JARVIS_BRIEF_TIME` stays
-unreserved), any new section beyond Mail and Bitcoin, and Calendar's place
-before P2 lands. The section order above is decided.
+unreserved), sections beyond Mail, Bitcoin and Model Watch (§R.0g.1), and
+Calendar's place before P2 lands. The section order above is decided; the
+requested Model Watch addition follows §R.0g.1.
 
 **Files when claimed.** The section heading and order in `jarvis/brief.py`,
 the typed section kind in JarvisKit `DisplayPayload`, and
@@ -90,6 +91,85 @@ the Mail section and its timing unchanged; no mail text reaches the dashboard
 payload. Mac (Larry): the card shows labelled Mail and Bitcoin sections that
 read cleanly at the narrowest window and at large text, and the Bitcoin
 control opens the dashboard at the latest fix.
+
+#### R.0g.1 Model Watch — voice and routing (Larry, 2026-12-06)
+
+**Request and scope.** Larry asked, "Add this to Mortimer daily briefing",
+referring to the Mortimer Model Watch for meaningful, verified improvements
+in voice latency, routing accuracy and local deployment feasibility. This
+adds a public-research input to the **one WS-13 Daily Brief assembler** in
+ROADMAP §5.1. WS-41 remains the model-source owner. Subscription-plan changes
+belong to the separate subscription watch; this section concerns capabilities.
+
+**Brief presentation.** Show a short **Model Watch — voice and routing**
+section after Bitcoin (when enabled) and before Problems, preserving the
+relative order of the other sections. Include only a new, qualifying finding;
+otherwise omit the section and its heading. Lead with a speech-friendly
+summary: candidate and exact version, the meaningful verified comparison,
+local feasibility and the recommended next sandbox test. Keep the detailed
+comparison, sources and test proposal in a separate public evidence report.
+Published results, estimates and measurements actually executed in Mortimer
+must remain distinguishable. A release announcement or generic leaderboard
+rank alone does not qualify.
+
+**Evidence retained in the public report.** Require a stable report/finding
+identity, evidence date, exact model/runtime version, original source links,
+the baseline and candidate measurements with comparable conditions, known
+hardware/quantization/context/concurrency, limitations, and a proposed bounded
+sandbox comparison. Prioritize speech-end-to-first-audible-response and p95
+latency, correct intent/tool/arguments and critical misroutes, and combined
+memory use with the local voice stack running. Unknown Mac hardware or
+baseline timings remain unknown; unrelated GPU results do not establish a
+local speedup. Preserve the accepted local voice and hands-free behavior.
+
+**Local assembly and privacy.** The source collects public model/benchmark
+material independently. The local assembler validates report identity, age,
+evidence fields and eligibility before including the short section, and
+deduplicates by finding/version and delivered evidence revision. It must not
+send mail, calendar, financial data, personal context or the combined brief
+back to the research source. The whole combined card stays confidential
+under D4/D8. Its existing no-URL/no-share/no-export rules remain; source links
+stay in the separate public report. Any future evidence navigation needs an
+explicitly claimed host-owned local control and an isolated public result,
+not external links embedded in the confidential brief.
+
+**Read/display has no execution side effects.** Importing or showing a report
+must not invoke model-sync certification/proposal, subscription alias probes,
+benchmarks, model downloads, installation, registry edits, voice replacement
+or pipeline/configuration changes. A suggested sandbox test remains a
+recommendation; the watch grants no execution or adoption approval. This
+input must not delay or change private Mail delivery if it is unavailable.
+
+**Integration and timing boundary.** The current `daily_brief` tool is
+mail-only. The existing model status interfaces expose generated reports;
+no ChatGPT-watch-to-Mortimer import or delivery receipt has been verified.
+The watch now emits a briefing-ready section in its own output. That is not
+proof of import, native display or speech. Its approximately 08:00 Eastern
+check is later than the existing 06:30 local status job; neither establishes
+the unresolved combined Daily Brief schedule. The eventual assembler uses
+the latest eligible completed report before its cutoff and shows the evidence
+date. Same-morning inclusion, a transport, a new schedule or a live connection
+is not established by this design amendment.
+
+**Implementation gate.** This is a bounded design/claim amendment only. Before
+code, name and claim the actual public-report transport, local validation and
+deduplication storage, WS-13 assembler/tool changes, typed native section and
+any evidence control. Coordinate any WS-41 or shared payload changes with
+their owners and reserve actual shared identifiers under ROADMAP §3. Reuse
+the existing plan and result delivery; do not add another brief scheduler or
+model registry. Record receipt of import, native presentation and speech
+separately from report generation.
+
+**Acceptance for that later implementation.** Synthetic offline cases cover
+one new verified finding shown once; duplicates and no qualifying findings
+omitted; stale/malformed/unverifiable evidence withheld without being called
+a gain; local-only private content; no inference or configuration side effects;
+source failure leaving Mail and its timing unchanged; confidential-card
+restrictions; and cutoff behavior for reports completed after brief assembly.
+The Mac check must record the actual section, readable/accessible presentation,
+delivery identity and (when enabled) spoken summary. Documentation and offline
+cases alone do not close live delivery acceptance.
+
 
 ### R.0f Revision 8 (2026-11-03, Larry: mail headlines on request before P2)
 
