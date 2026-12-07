@@ -2,7 +2,7 @@
 date: 2026-12-06
 system: codex
 rows: [WS-13]
-prs: []
+prs: [461]
 ---
 
 # WS-13 — Model Watch in the unified Daily Brief
