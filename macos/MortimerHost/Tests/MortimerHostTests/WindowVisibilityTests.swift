@@ -39,8 +39,83 @@ final class WindowVisibilityTests: XCTestCase {
     /// 7ef13e35…, closure C5 record). The assertion that follows is unchanged;
     /// only the wait is bounded instead of fixed.
     private func pumpEvents(until condition: () -> Bool, timeout: TimeInterval = 3) {
-        let deadline = Date().addingTimeInterval(timeout)
-        repeat { pumpEvents(for: 0.05) } while !condition() && Date() < deadline
+        let started = Date()
+        let deadline = started.addingTimeInterval(timeout)
+        // Diagnostics only: `turns` and `longestTurn` are recorded, never
+        // read by the loop. The loop is the original one: pump 0.05 s,
+        // evaluate the condition once, stop when it holds or the deadline
+        // has passed.
+        var turns = 0
+        var longestTurn: TimeInterval = 0
+        var met = false
+        repeat {
+            let turnStarted = Date()
+            pumpEvents(for: 0.05)
+            met = condition()
+            turns += 1
+            longestTurn = max(longestTurn, Date().timeIntervalSince(turnStarted))
+        } while !met && Date() < deadline
+        var summary = "turns=\(turns) met=\(met)"
+        summary += " longestTurn=" + elapsedText(longestTurn)
+        summary += " pumped=" + elapsedText(Date().timeIntervalSince(started))
+        lastPumpSummary = summary
+    }
+
+    // MARK: Diagnostics (hosted-runner investigation, 2026-12-07)
+    //
+    // Nothing below is read by a wait, a bound or an assertion condition. On
+    // the hosted runner this file's hide/show/miniaturize test takes about
+    // 18 s where the deployment Mac takes 1.5 s, and its two intermittent
+    // failures (the settle bound, and the report after miniaturize) carried
+    // no record of which phase used the time. These lines record it.
+
+    /// What the most recent bounded pump did. One turn is 0.05 s of pumping
+    /// plus one condition check, so a `longestTurn` of seconds means the main
+    /// thread was held inside AppKit while the bound kept running.
+    private var lastPumpSummary = "no bounded pump yet"
+    private var phaseClock = Date()
+    private var phaseTimings: [String] = []
+
+    private func elapsedText(_ interval: TimeInterval) -> String {
+        String(format: "%.3f", interval)
+    }
+
+    /// Records the wall-clock time since the previous mark under `name`.
+    private func markPhase(_ name: String, pumped: Bool = false) {
+        let now = Date()
+        var entry = name + "=" + elapsedText(now.timeIntervalSince(phaseClock))
+        if pumped { entry += "{" + lastPumpSummary + "}" }
+        phaseTimings.append(entry)
+        phaseClock = now
+    }
+
+    /// H app hidden, V window.isVisible, O occlusion state has .visible,
+    /// M miniaturized, A app active; "-" means not. Only properties AppKit
+    /// already holds in this process, so sampling them asks the window
+    /// server nothing.
+    private func fixtureFlags(_ window: NSWindow) -> String {
+        var flags = ""
+        flags += NSApp.isHidden ? "H" : "-"
+        flags += window.isVisible ? "V" : "-"
+        flags += window.occlusionState.contains(.visible) ? "O" : "-"
+        flags += window.isMiniaturized ? "M" : "-"
+        flags += NSApp.isActive ? "A" : "-"
+        return flags
+    }
+
+    /// This process's other windows: how many exist, how many are visible,
+    /// and the first few visible ones (earlier suites' fixtures, if any).
+    private func windowCensus(fixture: NSWindow) -> String {
+        let others = NSApp.windows.filter { $0 !== fixture }
+        let visibleOthers = others.filter { $0.isVisible }
+        var listed: [String] = []
+        for other in visibleOthers.prefix(8) {
+            listed.append("\(type(of: other)) level=\(other.level.rawValue) occlusion=\(other.occlusionState.rawValue) frame=\(other.frame)")
+        }
+        var census = "otherAppWindows=\(others.count) visibleOthers=\(visibleOthers.count)"
+        census += " fixtureLevel=\(fixture.level.rawValue) fixtureFrame=\(fixture.frame)"
+        census += " [" + listed.joined(separator: "; ") + "]"
+        return census
     }
 
     /// Puts a fixture window in front of every other app's windows. These
@@ -58,7 +133,7 @@ final class WindowVisibilityTests: XCTestCase {
         window.orderFrontRegardless()
     }
 
-    private func waitForVisibleFixture(_ window: NSWindow, until condition: () -> Bool) {
+    private func waitForVisibleFixture(_ window: NSWindow, phase: String = "unnamed", until condition: () -> Bool) {
         // One visible report can precede a queued application hide. Require
         // the existing 0.3 s settling period plus one 0.05 s event-pump turn
         // to stay visible, inside the original three-second readiness bound.
@@ -66,7 +141,17 @@ final class WindowVisibilityTests: XCTestCase {
         // checks retain their unmodified pump and actual observer assertions.
         var visibleSince: Date?
         var settled = false
+        // Diagnostics only (the wait reads none of it): one trace entry per
+        // sample, giving seconds since the bound started, the fixture flags
+        // before this helper restores anything, and what the sample decided.
+        let started = Date()
+        var trace: [String] = []
+        var firstSteadyAt = "never"
+        var brokenStreaks = 0
         pumpEvents(until: {
+            let hadStreak = visibleSince != nil
+            let sampledAt = elapsedText(Date().timeIntervalSince(started))
+            let stamp = sampledAt + " " + fixtureFlags(window)
             if NSApp.isHidden || !window.isVisible || !window.occlusionState.contains(.visible) {
                 visibleSince = nil
             }
@@ -74,15 +159,38 @@ final class WindowVisibilityTests: XCTestCase {
             if !window.isVisible { window.orderFrontRegardless() }
             guard !NSApp.isHidden && window.isVisible
                 && window.occlusionState.contains(.visible) && condition() else {
+                // The guard has already failed. Re-reading the window state
+                // only tells the trace which half failed: the window itself,
+                // or the caller's condition (the observer's report).
+                let windowReady = !NSApp.isHidden && window.isVisible
+                    && window.occlusionState.contains(.visible)
+                trace.append(stamp + (windowReady ? " condition-unmet" : " window-not-visible"))
+                if hadStreak { brokenStreaks += 1 }
                 visibleSince = nil
                 return false
             }
             let now = Date()
             if visibleSince == nil { visibleSince = now }
             settled = now.timeIntervalSince(visibleSince!) >= 0.3 + 0.05
+            if firstSteadyAt == "never" { firstSteadyAt = sampledAt }
+            trace.append(stamp + " steady=" + elapsedText(now.timeIntervalSince(visibleSince!)))
             return settled
         })
-        XCTAssertTrue(settled, "The owned fixture must settle visibly within the original three-second bound")
+        var outcome = "phase=\(phase) "
+        outcome += lastPumpSummary
+        outcome += " samples=\(trace.count) firstSteadyAt=\(firstSteadyAt) brokenStreaks=\(brokenStreaks)"
+        lastPumpSummary = outcome
+        if !settled {
+            var failure = "VISIBILITY_WAIT_FAILED \(outcome)"
+            failure += " flagsNow=\(fixtureFlags(window)) onSpace=\(window.isOnActiveSpace) "
+            failure += windowCensus(fixture: window)
+            print(failure)
+            var history = "VISIBILITY_WAIT_TRACE phase=\(phase)"
+            history += " flags=H(app hidden)V(isVisible)O(unoccluded)M(miniaturized)A(app active): "
+            history += trace.joined(separator: " | ")
+            print(history)
+        }
+        XCTAssertTrue(settled, "The owned fixture must settle visibly within the original three-second bound [\(outcome)]")
     }
 
     func testVisibleFixtureRecoversFromAnApplicationHideAfterShowing() throws {
@@ -110,7 +218,7 @@ final class WindowVisibilityTests: XCTestCase {
         // events settle; the explicit hide below is still a separate phase.
         app.unhideWithoutActivation()
         show(window)
-        waitForVisibleFixture(window, until: { reports.last == true })
+        waitForVisibleFixture(window, phase: "initial-show", until: { reports.last == true })
         XCTAssertTrue(window.isVisible)
         XCTAssertTrue(window.occlusionState.contains(.visible))
         XCTAssertEqual(reports.last, true)
@@ -120,7 +228,7 @@ final class WindowVisibilityTests: XCTestCase {
         pumpEvents(until: { app.isHidden && reports.last == false })
         XCTAssertTrue(app.isHidden)
         XCTAssertEqual(reports.last, false)
-        waitForVisibleFixture(window, until: { reports.last == true })
+        waitForVisibleFixture(window, phase: "after-application-hide", until: { reports.last == true })
         XCTAssertFalse(app.isHidden, "Visible fixture preparation must restore its own hidden application")
         XCTAssertTrue(window.isVisible)
         XCTAssertTrue(window.occlusionState.contains(.visible))
@@ -148,7 +256,7 @@ final class WindowVisibilityTests: XCTestCase {
             self.pumpEvents(until: { NSApp.isHidden })
             deliveredHiddenState = NSApp.isHidden
         }
-        waitForVisibleFixture(window, until: { window.occlusionState.contains(.visible) })
+        waitForVisibleFixture(window, phase: "deferred-application-hide", until: { window.occlusionState.contains(.visible) })
         pumpEvents(for: 0.3)
         XCTAssertTrue(deliveredHiddenState, "The real late-hide event must have occurred")
         XCTAssertFalse(NSApp.isHidden, "A first visible sample must not miss a pending application hide")
@@ -157,38 +265,86 @@ final class WindowVisibilityTests: XCTestCase {
     }
 
     func testActualWindowHideShowAndDetachUpdateVisibility() throws {
+        // Diagnostics only: every `markPhase` records wall-clock time for the
+        // step above it and the last lines of the test print them, on a pass
+        // as well as a failure, so hosted runs can be compared phase by phase.
+        let testStarted = Date()
+        phaseClock = testStarted
+        phaseTimings = []
         let originalPolicy = try prepareVisibleWindowServer()
+        markPhase("prepare")
+        var reportTimeline: [String] = []
+        defer {
+            // Declared first, so it runs last: "teardown" covers closing the
+            // window and restoring the activation policy.
+            markPhase("teardown")
+            var phases = "VISIBILITY_PHASES total=" + elapsedText(Date().timeIntervalSince(testStarted))
+            phases += " " + phaseTimings.joined(separator: " ")
+            print(phases)
+            print("VISIBILITY_REPORTS " + reportTimeline.joined(separator: " "))
+        }
         defer { _ = NSApp.setActivationPolicy(originalPolicy) }
         let view = WindowVisibilityView(frame: NSRect(x: 0, y: 0, width: 300, height: 160))
         var reports: [Bool] = []
-        view.changed = { reports.append($0) }
+        view.changed = {
+            reports.append($0)
+            // Diagnostics only: each observer report with its time in the test.
+            reportTimeline.append("\($0)@" + String(format: "%.3f", Date().timeIntervalSince(testStarted)))
+        }
         let window = NSWindow(contentRect: view.frame, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.contentView = view
+        markPhase("fixture")
         show(window)
-        waitForVisibleFixture(window, until: { reports.last == true })
+        markPhase("show-call")
+        waitForVisibleFixture(window, phase: "initial-show", until: { reports.last == true })
+        markPhase("show-settled", pumped: true)
         print("VISIBILITY_FIXTURE active=\(NSApp.isActive) screens=\(NSScreen.screens.count) onSpace=\(window.isOnActiveSpace) frame=\(window.frame) occlusion=\(window.occlusionState.rawValue)")
+        print("VISIBILITY_WINDOWS " + windowCensus(fixture: window))
         XCTAssertTrue(window.isVisible)
         XCTAssertTrue(window.occlusionState.contains(.visible), "Fixture must have a visibly unoccluded window; policy=\(NSApp.activationPolicy()) hidden=\(NSApp.isHidden)")
         XCTAssertEqual(reports.last, true, "A visible window must resume animation")
+        markPhase("show-asserts")
         window.orderOut(nil)
+        markPhase("orderOut-call")
         pumpEvents(until: { reports.last == false })
+        markPhase("orderOut-reported", pumped: true)
         XCTAssertEqual(reports.last, false, "Ordering the window out must suspend animation")
         show(window)
-        waitForVisibleFixture(window, until: { reports.last == true })
+        markPhase("reshow-call")
+        waitForVisibleFixture(window, phase: "show-after-orderOut", until: { reports.last == true })
+        markPhase("reshow-settled", pumped: true)
         XCTAssertEqual(reports.last, true)
+        // Diagnostics only: when `isMiniaturized` first read true, measured
+        // from just before the call. The condition's result is the original
+        // expression, unchanged.
+        let miniaturizeStarted = Date()
+        var miniaturizedAfter = "never"
         window.miniaturize(nil)
-        pumpEvents(until: { window.isMiniaturized && reports.last == false })
+        markPhase("miniaturize-call")
+        pumpEvents(until: {
+            if miniaturizedAfter == "never" && window.isMiniaturized {
+                miniaturizedAfter = elapsedText(Date().timeIntervalSince(miniaturizeStarted))
+            }
+            return window.isMiniaturized && reports.last == false
+        })
+        markPhase("miniaturize-reported[isMiniaturizedAfter=\(miniaturizedAfter)]", pumped: true)
+        let miniaturizeEvidence = "flags=\(fixtureFlags(window)) isMiniaturizedAfter=\(miniaturizedAfter) \(lastPumpSummary)"
         XCTAssertTrue(window.isMiniaturized, "The fixture must actually minimize the window")
-        XCTAssertEqual(reports.last, false)
+        XCTAssertEqual(reports.last, false, "after miniaturize: \(miniaturizeEvidence)")
         window.deminiaturize(nil)
+        markPhase("deminiaturize-call")
         show(window)
-        waitForVisibleFixture(window, until: { !window.isMiniaturized && reports.last == true })
+        markPhase("deminiaturize-show-call")
+        waitForVisibleFixture(window, phase: "deminiaturize", until: { !window.isMiniaturized && reports.last == true })
+        markPhase("deminiaturize-settled", pumped: true)
         XCTAssertFalse(window.isMiniaturized)
         XCTAssertEqual(reports.last, true)
         window.contentView = nil
+        markPhase("detach-call")
         pumpEvents(until: { reports.last == false })
+        markPhase("detach-reported", pumped: true)
         XCTAssertEqual(reports.last, false)
     }
 
@@ -220,7 +376,7 @@ final class WindowVisibilityTests: XCTestCase {
         defer { if window.isVisible { window.close() } }
         window.contentView = view
         show(window)
-        waitForVisibleFixture(window, until: { window.occlusionState.contains(.visible) })
+        waitForVisibleFixture(window, phase: "wave-initial-show", until: { window.occlusionState.contains(.visible) })
         pumpEvents(for: 0.3)
         let started = samples
         pumpEvents(for: 0.2)
@@ -233,7 +389,7 @@ final class WindowVisibilityTests: XCTestCase {
         pumpEvents(for: 0.2)
         XCTAssertEqual(samples, suspended, "A hidden wave must stop requesting animation samples")
         show(window)
-        waitForVisibleFixture(window, until: { window.occlusionState.contains(.visible) })
+        waitForVisibleFixture(window, phase: "wave-show-after-orderOut", until: { window.occlusionState.contains(.visible) })
         pumpEvents(for: 0.3)
         let resumed = samples
         pumpEvents(for: 0.2)
@@ -262,7 +418,7 @@ final class WindowVisibilityTests: XCTestCase {
         defer { window.close() }
         window.contentView = view
         show(window)
-        waitForVisibleFixture(window, until: { window.occlusionState.contains(.visible) })
+        waitForVisibleFixture(window, phase: "reduced-motion-initial-show", until: { window.occlusionState.contains(.visible) })
         pumpEvents(for: 0.3)
         XCTAssertTrue(window.occlusionState.contains(.visible))
         XCTAssertGreaterThan(samples, 0, "The reduced-motion view must still present its initial state")
