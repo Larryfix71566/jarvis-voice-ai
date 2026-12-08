@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-35]
-prs: []
+prs: [470]
 ---
 # 2026-12-07: WS-35 hosted `WindowVisibilityTests` failure: evidence so far, diagnostics added (Claude)
 
