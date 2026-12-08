@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-37]
-prs: []
+prs: [473]
 ---
 # 2026-12-07: WS-37 the plan §5.3 tests that were never written (Claude)
 
