@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-27, WS-13]
-prs: []
+prs: [463]
 ---
 # Plans: "selected" local voice, not "accepted"
 
