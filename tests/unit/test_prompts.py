@@ -1,5 +1,9 @@
 """Unit tests for jarvis/prompts.py."""
 
+import hashlib
+import re
+from pathlib import Path
+
 import pytest
 
 from jarvis.prompts import (
@@ -14,6 +18,7 @@ from jarvis.prompts import (
     TONE_PLAYFUL,
     UI_CONTROL_ADDENDUM,
     VOICE_ADDENDUM,
+    apply_personality,
     build_supervisor_prompt,
     render_agent_catalog,
     render_voice_catalog,
@@ -917,6 +922,13 @@ def test_formal_differs_from_playful_only_by_the_two_spans():
         "no \"I can't\" quips (rule 10)",
         "drop the jokes",
         "user.style",
+        # 2026-12-07, ROADMAP.md section 5.1 (Larry, 2026-12-06): "Tone applies
+        # to ordinary conversation; fixed approval, error/status and privacy
+        # semantics prevail."
+        "previews and confirmations, approvals,",
+        "status reports about your own systems (keys, services, models, what is running)",
+        "privacy or sensitive information",
+        "When a [system] note has you tell the user something, say it plainly, with no joke.",
     ],
 )
 def test_tone_guard_rails_are_present_in_the_playful_prompt(needle):
@@ -948,3 +960,124 @@ def test_no_stray_placeholders_in_either_personality(personality):
     p = build_supervisor_prompt(**_FMT, personality=personality)
     assert "{jarvis_name}" not in p and "{user_name}" not in p
     assert "{units}" not in p and "{timezone}" not in p
+
+
+# --- WS-39 guard rails, 2026-12-07 (ROADMAP.md section 5.1) ----------------
+
+# sha256 and length of apply_personality(SUPERVISOR_PROMPT, "formal"): the
+# formal template before .format(). A tone edit must never move these; the
+# 2026-12-07 guard-rail edit left both unchanged (same values at 76646189).
+# Update them only for a deliberate, logged edit to the Supervisor text
+# outside the persona sentence and the Tone paragraph.
+FORMAL_TEMPLATE_SHA256 = "95c2de0eb9d1abbbdf54e071aa1863d688b724d5d44a736bb6b6f63c8d15b5b4"
+FORMAL_TEMPLATE_CHARS = 12730
+
+# TONE_PLAYFUL was 1,345 characters after the 2026-12-07 edit (1,133 before);
+# the ceiling is that plus 10%. The paragraph rides on every voice turn, so
+# raising this number needs a deliberate decision, not a bigger number in the
+# same commit that adds the words.
+MAX_TONE_PLAYFUL_CHARS = 1479
+
+_PERSONALITY_SYMBOLS = ("apply_personality", "TONE_PLAYFUL", "PERSONA_PLAYFUL")
+
+
+def _tone_sentences() -> list[str]:
+    """TONE_PLAYFUL cut into its sentences (bullets lose their "- ")."""
+    out: list[str] = []
+    for line in TONE_PLAYFUL.split("\n"):
+        out += [s.strip() for s in re.split(r"(?<=\.)\s+", line.removeprefix("- ")) if s.strip()]
+    return out
+
+
+def _code_built_spoken_lines() -> dict[str, str]:
+    from jarvis import prompts as P
+    from jarvis.bot import plan_watcher, research_watcher
+
+    return {
+        "prompts.VOICE_REQUEST_FAILED_SPOKEN": P.VOICE_REQUEST_FAILED_SPOKEN,
+        "prompts.APPROVAL_WHICH_TEMPLATE": P.APPROVAL_WHICH_TEMPLATE,
+        "plan_watcher.DONE_TEMPLATE": plan_watcher.DONE_TEMPLATE,
+        "plan_watcher.AWAITING_CHOICE_TEMPLATE": plan_watcher.AWAITING_CHOICE_TEMPLATE,
+        "plan_watcher.ERROR_TEMPLATE": plan_watcher.ERROR_TEMPLATE,
+        "research_watcher.DONE_TEMPLATE": research_watcher.DONE_TEMPLATE,
+        "research_watcher.ERROR_TEMPLATE": research_watcher.ERROR_TEMPLATE,
+    }
+
+
+def test_tone_sentence_splitter_sees_the_whole_paragraph():
+    sentences = _tone_sentences()
+    assert len(sentences) >= 12
+    assert all(s in TONE_PLAYFUL for s in sentences)
+    assert sum(len(s) for s in sentences) > 0.95 * len(TONE_PLAYFUL) - 2 * len(sentences)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [{}, {"orchestrator": True}, {"orchestrator": True, "fast_path": True}],
+    ids=["delegate", "hand_off", "fast_path"],
+)
+def test_formal_prompt_contains_none_of_the_tone_text(flags):
+    p = build_supervisor_prompt(**_FMT, personality="formal", **flags)
+    assert TONE_PLAYFUL not in p and PERSONA_PLAYFUL not in p
+    for sentence in _tone_sentences():
+        assert sentence not in p, sentence
+    assert "[system] note has you" not in p and "No humor" not in p
+
+
+def test_formal_template_bytes_do_not_move_with_the_tone():
+    formal = apply_personality(SUPERVISOR_PROMPT, "formal")
+    assert len(formal) == FORMAL_TEMPLATE_CHARS
+    assert hashlib.sha256(formal.encode()).hexdigest() == FORMAL_TEMPLATE_SHA256
+    assert len(SUPERVISOR_PROMPT) - len(formal) == (
+        len("\n\n" + TONE_PLAYFUL) + len(PERSONA_PLAYFUL) - len(PERSONA_FORMAL)
+    )
+
+
+def test_code_built_spoken_lines_carry_no_tone_text():
+    """The fixed lines code speaks with no model are the same under both
+    personalities, because nothing outside jarvis/prompts.py touches the
+    personality at all.
+
+    This pins CONSTRUCTION, not model behaviour. It shows that these seven
+    module-level constants hold none of the playful tone text, and that
+    apply_personality, TONE_PLAYFUL and PERSONA_PLAYFUL are named in no jarvis
+    module but prompts.py, so no code path can restyle a canned line. It says
+    nothing about how a model words a reply, including a "[system]" note it is
+    told to relay (KEYHEALTH_TEMPLATE and the like): that is the Tone
+    paragraph's job and is not tested here.
+
+    The list was traced by hand on 2026-12-07 from every `TTSSpeakFrame(` in
+    jarvis/ (seven sites); a new site has to be added here by hand.
+    Covered: subscription_llm.py (VOICE_REQUEST_FAILED_SPOKEN); pipeline.py's
+    _speak_fixed and _speak_fixed_line, which BareYesGate and
+    TypedRequestSession call with ApprovalBook.yes_verdict's
+    APPROVAL_WHICH_TEMPLATE; _speak_plan (PlanWatcher's three templates);
+    _speak_research (ResearchWatcher's two).
+    NOT covered, because the text is not a module-level constant:
+    - pipeline.py handle_ui_noop speaks the client's "ui/noop" reason verbatim;
+    - PlanWatcher._announce's "ready but couldn't be auto-saved" f-string;
+    - _speak_progress: ProgressWatcher joins the f-strings that
+      progress_watcher._fmt_delegation_line and _fmt_selfedit_line return;
+    - the runtime values formatted into the templates above (error text,
+      candidate names, file name, approval items).
+    """
+    lines = _code_built_spoken_lines()
+    assert len(lines) == 7
+    sentences = _tone_sentences()
+    for name, line in lines.items():
+        assert isinstance(line, str) and line.strip(), name
+        assert PERSONA_PLAYFUL not in line, name
+        for sentence in sentences:
+            assert sentence not in line, (name, sentence)
+
+    package = Path(__file__).resolve().parents[2] / "jarvis"
+    users = sorted(
+        path.relative_to(package).as_posix()
+        for path in package.rglob("*.py")
+        if any(sym in path.read_text(encoding="utf-8") for sym in _PERSONALITY_SYMBOLS)
+    )
+    assert users == ["prompts.py"]
+
+
+def test_tone_paragraph_stays_inside_its_length_ceiling():
+    assert len(TONE_PLAYFUL) <= MAX_TONE_PLAYFUL_CHARS
