@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-17]
-prs: []
+prs: [472]
 ---
 # 2026-12-07: WS-17 roadmap result keeps its interactive view under a composed layout (Claude)
 
