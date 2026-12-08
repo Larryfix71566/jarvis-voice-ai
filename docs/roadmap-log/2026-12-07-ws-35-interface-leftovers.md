@@ -14,7 +14,7 @@ prs: [469]
   - **Box 549 (WS-34's C8 nit, assigned to `claude` in that row's Next step).** `docs/acceptance/mac-acceptance-2026-11-11.md`: the source checklist's box 549 now carries the wording `ROADMAP.md` already has (the carousel is on the main screen; the second screen keeps its grid, decision 4).
 - **Evidence:** the workflow parses and its matrix reads `macos/JarvisKit, macos/MortimerHost, ios/MortimerPhoneCore, shared/MortimerOrbRendering`. Whether the new job compiles and passes is this PR's own CI run; the package has never been tested by CI before.
 - **Left:**
-  - The hosted `WindowVisibilityTests.testActualWindowHideShowAndDetachUpdateVisibility` timing failure (failed on the `next` push of `e3317a0`, passed on `c5c81df` and `7664618`). A helper was reading the hosted logs when the session reached its usage limit; no cause is established and no change is in this PR.
+  - The hosted `WindowVisibilityTests.testActualWindowHideShowAndDetachUpdateVisibility` timing failure (failed on the `next` push of `e3317a0`, passed on `c5c81df` and `7664618`). No cause is established and no change is in this PR; the evidence from the hosted logs and a diagnostics-only change are in #470.
   - C10's title and sections 1 to 3 still speak of the freeze build; retargeting them waits on Larry's route choice.
   - C9's simulator run, C10's measurements and the frame-time probes need the Mac.
-- **Next actor:** Larry: merge. Claude: the `WindowVisibilityTests` diagnosis.
+- **Next actor:** Larry: merge.
