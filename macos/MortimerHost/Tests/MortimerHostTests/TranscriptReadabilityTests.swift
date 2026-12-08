@@ -48,6 +48,15 @@ final class TranscriptReadabilityTests: XCTestCase {
         XCTAssertEqual(ConversationThreadRowView.timeOpacity(hovering: true), 1)
     }
 
+    /// The string VoiceOver gets as the row's "Time" custom content is the
+    /// short time the hover shows.
+    func testAccessibilityTimeIsTheShortTimeShownOnHover() {
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        let spoken = ConversationThreadRowView.accessibilityTime(time)
+        XCTAssertFalse(spoken.isEmpty)
+        XCTAssertEqual(spoken, time.formatted(date: .omitted, time: .shortened))
+    }
+
     // MARK: Rendered
 
     private func accessible(_ root: Any) -> [NSObject] {

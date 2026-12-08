@@ -160,7 +160,7 @@ struct VoiceWaveAnimation: View {
         guard let setMicEnabled, holdTask == nil,
               pushToTalk.begin(micEnabled: micEnabled?() ?? false) else { return }
         holdTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .seconds(OrbPushToTalkGuard.holdSeconds))
             guard !Task.isCancelled, pushToTalk.promote() else { return }
             setMicEnabled(true)
         }
