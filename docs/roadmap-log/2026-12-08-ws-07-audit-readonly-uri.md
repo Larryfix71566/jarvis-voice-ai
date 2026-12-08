@@ -2,7 +2,7 @@
 date: 2026-12-08
 system: claude
 rows: [WS-07]
-prs: []
+prs: [488]
 ---
 # WS-07: the guard audit's read-only database open could be defeated by the path
 
