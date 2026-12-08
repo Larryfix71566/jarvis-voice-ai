@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-37]
-prs: []
+prs: [468]
 ---
 # 2026-12-07: WS-37 interface cleanup leftovers (Claude)
 
