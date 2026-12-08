@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-07]
-prs: []
+prs: [471]
 ---
 # WS-07: the guard audit lists events and separates them from startup-setting lines
 
