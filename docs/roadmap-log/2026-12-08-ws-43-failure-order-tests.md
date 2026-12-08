@@ -9,7 +9,7 @@ prs: [486]
 System: Claude (sub-agent of Larry's Claude session, 2026-12-08). Session: https://claude.ai/code/session_01EHREEWP49cWouJTX4gp9RZ
 
 Branch `claude/ws43-failure-order-tests-20261208`, cut from `next` at `bb93c3ac`,
-which holds the fix merged as PR #477. No PR yet. Follow-up to
+which holds the fix merged as PR #477. PR #486. Follow-up to
 `2026-12-07-ws-43-midstream-failure-order.md` after an independent review
 (approve with nits, nothing blocking).
 
