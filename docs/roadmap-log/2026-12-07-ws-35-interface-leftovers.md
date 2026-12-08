@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-35, WS-34]
-prs: []
+prs: [469]
 ---
 # 2026-12-07: WS-35 leftovers: C10 wording, orb package in CI, box 549 (Claude)
 
