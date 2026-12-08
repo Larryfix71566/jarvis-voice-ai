@@ -120,7 +120,7 @@ sandbox comparison. Prioritize speech-end-to-first-audible-response and p95
 latency, correct intent/tool/arguments and critical misroutes, and combined
 memory use with the local voice stack running. Unknown Mac hardware or
 baseline timings remain unknown; unrelated GPU results do not establish a
-local speedup. Preserve the accepted local voice and hands-free behavior.
+local speedup. Preserve the selected local voice and hands-free behavior.
 
 **Local assembly and privacy.** The source collects public model/benchmark
 material independently. The local assembler validates report identity, age,

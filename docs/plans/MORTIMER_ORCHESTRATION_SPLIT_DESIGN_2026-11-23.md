@@ -340,6 +340,16 @@ Larry approved building it in his Claude Duet channel on 2026-11-30 ("Build both
 
 ---
 
+## 9b. Immediate local voice acknowledgement (WS-42 package 2)
+
+Larry selected acknowledgement at accepted spoken input on December 7, 2026. The earlier measurement of 12 delegated turns produced model acknowledgement text on ten. The two silent tool calls motivate an acknowledgement owned by the app.
+
+With `JARVIS_LOCAL_ACK_ENABLED=1` and the selected voice service on the Mac, enqueue “One moment, checking that now.” when the user aggregator first binds a verified spoken input to a new foreground request. A sequence belongs to one session and can trigger the sentence once. Startup, typed input, approval callbacks, stop commands and tool continuations do not start an acknowledgement. This also covers direct answers and clarifying questions because the routing decision is still pending.
+
+The foreground hook queues a fixed sentence without adding it to model history. The existing supervisor and tool callbacks run independently of synthesis. Only responses bound to an acknowledged turn suppress familiar leading progress phrases at playback. The underlying model text and substantive answer remain available. The existing speech queue handles interruptions and the prefix filter drops any withheld text on interruption. The flag defaults off.
+
+For live acceptance, try a direct question and a delegated request with subscription streaming both off and on. Listen for one acknowledgement before the answer. Interrupt during it, verify the speaker stops, and ask a new question. A request that only stops speech should not itself produce another acknowledgement.
+
 ## 10. Decisions for Larry
 
 1. Build option B (hand-off plus a text orchestrator), behind a flag, after the acknowledgement fix?

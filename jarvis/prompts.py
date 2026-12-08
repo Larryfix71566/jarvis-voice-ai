@@ -10,6 +10,13 @@ from __future__ import annotations
 
 import os
 
+LOCAL_ACK_SENTENCE = "One moment, checking that now."
+LOCAL_ACK_GUIDANCE = (
+    "For spoken requests the local voice already acknowledges receipt. "
+    "Begin directly with the answer, question or tool call. Omit any spoken "
+    "progress preamble, including the delegation acknowledgement in rules 1 and 10."
+)
+
 # Golden Rules (Larry 2026-08-18). Deliberately SHORT and placed FIRST,
 # before the specialists list and the numbered rules, so they get primacy
 # in a long prompt on a small dispatcher model.
