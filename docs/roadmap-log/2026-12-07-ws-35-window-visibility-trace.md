@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-35]
-prs: []
+prs: [480]
 ---
 # 2026-12-07: WS-35 hosted `WindowVisibilityTests`: the slow phase is the initial show; trace on every run (Claude)
 
