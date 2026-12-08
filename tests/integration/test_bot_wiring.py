@@ -572,7 +572,7 @@ async def test_registered_handlers_accept_pipecat_params(runtime, fakes, monkeyp
     voice_id = catalog["default"]
     row = next(v for v in catalog["voices"] if v["id"] == voice_id)
 
-    async def offered(base_url, timeout_s=2.0):
+    async def offered(base_url, timeout_s=2.0, designed=True):
         # What the local speech service would answer; no network here.
         return ServiceVoices(voices=tuple(v["local_voice"] for v in catalog["voices"]),
                              designed={})
@@ -587,7 +587,7 @@ async def test_registered_handlers_accept_pipecat_params(runtime, fakes, monkeyp
 
     # With the speech service not answering the tool refuses with the fixed
     # sentence and the voice does not change.
-    async def down(base_url, timeout_s=2.0):
+    async def down(base_url, timeout_s=2.0, designed=True):
         return None
 
     monkeypatch.setattr(voice_switch, "fetch_service_voices", down)
@@ -2156,7 +2156,7 @@ async def test_voice_set_message_uses_the_sessions_one_switcher(monkeypatch, tmp
     async def fake_digest(settings_arg, session_id):
         return False
 
-    async def fetch(base_url):
+    async def fetch(base_url, designed=True):
         return service["answer"]
 
     def fake_build_pipeline(transport, runtime):
@@ -2200,8 +2200,19 @@ async def test_voice_set_message_uses_the_sessions_one_switcher(monkeypatch, tmp
             raise AssertionError("run_session never installed its handlers")
         await captured["task"].handlers["on_pipeline_started"](captured["task"], None)
         await transport.handlers["on_client_connected"](transport, None)
-        app_message = connection.handlers["app-message"]
+        raw_app_message = connection.handlers["app-message"]
         switcher = captured["runtime"].voice_switcher
+
+        async def app_message(conn, message):
+            # The switch runs as its own task (review finding M1); each
+            # voice/set is answered by exactly one voice/current.
+            before = len(sent("voice/current"))
+            await raw_app_message(conn, message)
+            for _ in range(500):
+                if len(sent("voice/current")) > before:
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError("no voice/current after voice/set")
 
         # On connect: the catalog id whose local_voice is the active voice.
         assert sent("voice/catalog") == [
@@ -2241,3 +2252,229 @@ async def test_voice_set_message_uses_the_sessions_one_switcher(monkeypatch, tmp
     await asyncio.wait_for(
         asyncio.gather(bp.run_session(transport, webrtc_connection=connection), drive()),
         timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_voice_set_does_not_hold_up_the_microphone(monkeypatch, tmp_path):
+    """Review finding M1. On the WebSocket path the client-message processor
+    sits directly after transport.input() and awaits each handler, so a
+    handler that waits for the speech service holds every microphone frame
+    behind it. The switch therefore runs as its own task: an audio frame sent
+    right after `voice/set` passes at once, `voice/current` still follows
+    when the switch finishes, and of two quick switches the later one wins
+    even when the earlier one is slower. Uses the real ClientMessageProcessor."""
+    import time
+
+    from pipecat.frames.frames import InputAudioRawFrame, InputTransportMessageFrame
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from jarvis.bot.ws_transport import ClientMessageProcessor
+
+    from jarvis import notices
+    from jarvis.bot.voice_switch import (
+        ServiceVoices,
+        VoiceSwitcher,
+    )
+    from jarvis.db import run_migrations
+
+    monkeypatch.setenv("JARVIS_DB_PATH", str(tmp_path / "session.db"))
+    run_migrations()
+    settings = SimpleNamespace(
+        deepgram_api_key="dg", openai_api_key="sk", openai_base_url="http://llm",
+        openai_model="m", jarvis_name="Jarvis",
+        jarvis_user_name="Boss", jarvis_timezone="America/New_York",
+        jarvis_units="imperial",
+        jarvis_interruption_notice_enabled=True,
+        jarvis_late_result_neutralize_enabled=True,
+        jarvis_memory_sweep_interval_s=300.0,
+    )
+    captured: dict = {}
+    notices._reset_live_session_for_tests()
+    catalog = {"default": "jarvis", "voices": [
+        {"id": "jarvis", "label": "Jarvis", "local_voice": "designed:jarvis"},
+        {"id": "daniel", "label": "Daniel", "local_voice": "bm_daniel"},
+        {"id": "ghost", "label": "Ghost", "local_voice": "bm_ghost"},
+    ]}
+    service = {"answer": ServiceVoices(voices=("designed:jarvis", "bm_daniel"),
+                                       designed={"designed:jarvis": "ready"})}
+    pushed: list = []
+
+    class FakeTask:
+        def __init__(self, pipeline, observers=None, params=None, rtvi_observer_params=None):
+            self._ended = asyncio.Event()
+            self.handlers: dict = {}
+            captured["task"] = self
+
+        async def cancel(self):
+            self._ended.set()
+
+        async def wait_ended(self):
+            await self._ended.wait()
+
+        def event_handler(self, name):
+            def register(fn):
+                self.handlers[name] = fn
+                return fn
+            return register
+
+    class FakeRunner:
+        async def run(self, task):
+            await task.wait_ended()
+
+    class FakeQuiet:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    class FakeRegistry(FakeQuiet):
+        async def start(self):
+            pass
+
+    class FakeUserAggregator:
+        def add_messages(self, messages):
+            pass
+
+        async def push_context_frame(self, *a, **kw):
+            pass
+
+    user_agg = FakeUserAggregator()
+
+    class FakeAggregators:
+        def user(self):
+            return user_agg
+
+        def assistant(self):
+            return SimpleNamespace()
+
+    class FakePusher:
+        def bind(self, task):
+            pass
+
+        async def push(self, frame):
+            pushed.append(frame)
+
+    class FakeConnection:
+        """The SmallWebRTC connection: its app-message event is the receive path."""
+
+        def __init__(self):
+            self.handlers = {}
+
+        def event_handler(self, name):
+            def deco(fn):
+                self.handlers[name] = fn
+                return fn
+            return deco
+
+    async def fake_fold(settings_arg, session_id, **kwargs):
+        return True
+
+    async def fake_digest(settings_arg, session_id):
+        return False
+
+    delays: list[float] = []
+
+    async def fetch(base_url, designed=True):
+        await asyncio.sleep(delays.pop(0))
+        return service["answer"]
+
+    def fake_build_pipeline(transport, runtime, client_messages=None):
+        captured["runtime"] = runtime
+        pusher = FakePusher()
+        # What build_pipeline does: one switcher on the runtime, starting
+        # from the provider's voice (here the kokoro default, bm_daniel).
+        runtime.voice_switcher = VoiceSwitcher(
+            catalog, push_frame=pusher.push, active_voice="bm_daniel", fetch=fetch)
+        return FakePipeline([]), FakeLLM("k", "u", "m"), FakeAggregators(), pusher
+
+    monkeypatch.setattr(bp, "load_settings", lambda: settings)
+    monkeypatch.setattr(bp, "bridge_settings_to_env", lambda s: None)
+    monkeypatch.setattr(bp, "run_migrations", lambda *a, **kw: None)
+    monkeypatch.setattr(bp, "setup_logging", lambda *a, **kw: None)
+    monkeypatch.setattr(bp, "SkillRegistry", FakeRegistry)
+    monkeypatch.setenv("JARVIS_REGISTRY_SHARED_ENABLED", "false")
+    monkeypatch.setattr(bp, "load_voice_catalog", lambda: catalog)
+    monkeypatch.setattr(bp, "build_pipeline", fake_build_pipeline)
+    monkeypatch.setattr(bp, "PipelineTask", FakeTask)
+    monkeypatch.setattr(bp, "PipelineRunner", FakeRunner)
+    monkeypatch.setattr(bp, "RemindersWatcher", FakeQuiet)
+    monkeypatch.setattr(bp, "MemorySweepWatcher", FakeQuiet)
+    monkeypatch.setattr(bp, "update_memory_from_session", fake_fold)
+    monkeypatch.setattr(bp, "write_session_digest", fake_digest)
+    monkeypatch.setattr(bp, "record_call", lambda **kw: None)
+
+    transport = HandlerCapturingTransport()
+    processor = ClientMessageProcessor()
+    forwarded: list = []
+
+    async def record(frame, direction=FrameDirection.DOWNSTREAM):
+        forwarded.append(frame)
+
+    processor.push_frame = record
+
+    def sent(kind):
+        return [m["data"] for m in transport.sent if m["data"].get("type") == kind]
+
+    async def deliver(message):
+        await processor.process_frame(
+            InputTransportMessageFrame(message=message), FrameDirection.DOWNSTREAM)
+
+    async def until(predicate, seconds=5.0):
+        deadline = time.monotonic() + seconds
+        while not predicate():
+            assert time.monotonic() < deadline, "timed out"
+            await asyncio.sleep(0.01)
+
+    async def drive():
+        for _ in range(500):
+            if ("on_client_connected" in transport.handlers and "runtime" in captured
+                    and processor.handlers):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("run_session never bound its handlers")
+        await captured["task"].handlers["on_pipeline_started"](captured["task"], None)
+        await transport.handlers["on_client_connected"](transport, None)
+        switcher = captured["runtime"].voice_switcher
+        assert switcher.current == "daniel"
+
+        # 1. A switch that takes 1.5 s; an audio frame right behind it.
+        delays.append(1.5)
+        audio = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+        started = time.monotonic()
+        await deliver({"type": "voice/set", "voice": "jarvis"})
+        await processor.process_frame(audio, FrameDirection.DOWNSTREAM)
+        waited = time.monotonic() - started
+        assert audio in forwarded
+        assert waited < 0.5, f"the microphone frame waited {waited:.2f}s behind voice/set"
+        assert sent("voice/current") == [] and switcher.current == "daniel"
+        await until(lambda: len(sent("voice/current")) == 1)
+        assert time.monotonic() - started >= 1.4
+        assert sent("voice/current")[-1] == {"type": "voice/current", "voice": "jarvis"}
+        assert switcher.current == "jarvis" and len(pushed) == 1
+
+        # 2. Two quick switches, the first one slower: the later one wins.
+        delays.extend([0.6, 0.05])
+        await deliver({"type": "voice/set", "voice": "daniel"})
+        await deliver({"type": "voice/set", "voice": "jarvis"})
+        await until(lambda: len(sent("voice/current")) == 3)
+        assert [m["voice"] for m in sent("voice/current")] == ["jarvis", "daniel", "jarvis"]
+        assert [f.delta.voice for f in pushed] == ["designed:jarvis", "bm_daniel", "designed:jarvis"]
+        assert switcher.current == "jarvis"
+
+        # 3. A switch still in flight at teardown is cancelled, not left running.
+        delays.append(30.0)
+        await deliver({"type": "voice/set", "voice": "daniel"})
+        await asyncio.sleep(0.05)
+        await transport.handlers["on_client_disconnected"](transport, None)
+
+    await asyncio.wait_for(
+        asyncio.gather(bp.run_session(transport, client_messages=processor), drive()),
+        timeout=20)
+    await asyncio.sleep(0.05)
+    assert captured["runtime"].voice_switcher.current == "jarvis"
+    assert len(sent("voice/current")) == 3

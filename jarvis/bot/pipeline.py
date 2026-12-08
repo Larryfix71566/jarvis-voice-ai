@@ -2996,7 +2996,7 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             offer_pending=lambda: runtime.pending_content_offer is not None)
         typed_tasks: set[asyncio.Task] = set()
 
-        def _spawn_typed(coro: Any) -> None:
+        def _spawn_typed(coro: Any, failed: str = "typed_request_handler_failed") -> None:
             # Detached on purpose: on the WebSocket this handler runs on the
             # client-message processor's input task, which must stay free to
             # carry the very InterruptionFrame start_typed_turn waits for.
@@ -3006,7 +3006,7 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001
-                    _logger.warning("typed_request_handler_failed")
+                    _logger.warning("%s", failed)
             task = asyncio.create_task(guarded())
             typed_tasks.add(task)
             task.add_done_callback(typed_tasks.discard)
@@ -3023,14 +3023,32 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 return
             _spawn_typed(typed_session.handle_decide(msg))
 
+        # One switch at a time, in arrival order (asyncio.Lock wakes waiters
+        # first come, first served), so of two quick voice/set messages the
+        # later one is applied last and wins.
+        voice_set_lock = asyncio.Lock()
+
         async def handle_voice_set(message: Any) -> None:
             msg = _unwrap_client_message(message)
             if msg is None or msg.get("type") != "voice/set":
                 return
             _log_client_app_message_received("voice/set")
+            # Detached, like a typed turn: on the WebSocket this handler runs
+            # on the client-message processor, directly after
+            # transport.input(), and the switch waits on the speech service
+            # (up to 2 s a request). Awaited here it would hold every
+            # microphone frame behind it. Session teardown cancels it.
+            _spawn_typed(_apply_voice_set(str(msg.get("voice", ""))),
+                         failed="voice_set_handler_failed")
+
+        async def _apply_voice_set(query: str) -> None:
+            async with voice_set_lock:
+                await _apply_voice_set_locked(query)
+
+        async def _apply_voice_set_locked(query: str) -> None:
             # The same switch the set_voice tool uses. It asks the local
             # speech service first and changes nothing on a refusal.
-            result = await voice_switcher.switch(str(msg.get("voice", "")))
+            result = await voice_switcher.switch(query)
             if result.reason in ("not_offered", "unusable"):
                 # A known voice the service will not speak: say the fixed
                 # sentence (no model). Not attempted when the speech service

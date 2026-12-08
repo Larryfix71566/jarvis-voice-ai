@@ -29,6 +29,8 @@ class FakeSpeech:
         self.disconnected = asyncio.Event()
         self.first_sent = asyncio.Event()
         self.endless = False
+        self.hold = None
+        self.received = asyncio.Event()
 
     async def warm(self, request):
         self.warms.append(await request.json())
@@ -36,6 +38,9 @@ class FakeSpeech:
 
     async def synthesize(self, request):
         self.requests.append(await request.json())
+        self.received.set()
+        if self.hold is not None:
+            await self.hold.wait()  # a test decides when this request answers
         status = self.statuses.get(self.requests[-1]["voice"], self.status)
         if status != 200:
             return web.json_response({"ok": False, "error": "nope"}, status=status)
@@ -286,6 +291,32 @@ async def test_a_sentence_in_progress_keeps_its_voice(fake):
     fake.endless = False
     await _collect(svc.run_tts("next", "c"))
     assert [r["voice"] for r in fake.requests] == ["bm_test", "bm_other"]
+
+
+async def test_a_voice_change_mid_sentence_does_not_reach_that_sentence(fake):
+    """One sentence, one voice, pinned where it can differ: the primary voice
+    is still being asked for when the voice changes to the fallback voice,
+    and then answers 503. The sentence was started as bm_test, so it retries
+    with the fallback and is spoken. If run_tts re-read the voice it would
+    see primary == fallback and give up with an error instead. The next
+    sentence uses the new voice."""
+    fake.hold = asyncio.Event()
+    fake.statuses = {"bm_test": 503}
+    svc = _service(fake.url, fallback_voice="bm_fb")
+    task = asyncio.create_task(_collect(svc.run_tts("first sentence", "c")))
+    await asyncio.wait_for(fake.received.wait(), timeout=3)
+    assert [r["voice"] for r in fake.requests] == ["bm_test"]
+    await _apply(svc, "bm_fb")  # lands while the sentence is in flight
+    assert svc._voice == "bm_fb"
+    fake.hold.set()
+    frames = await asyncio.wait_for(task, timeout=5)
+    assert [(r["text"], r["voice"]) for r in fake.requests] == [
+        ("first sentence", "bm_test"), ("first sentence", "bm_fb")]
+    assert any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    assert not [f for f in frames if isinstance(f, ErrorFrame)]
+    await _collect(svc.run_tts("second sentence", "c"))
+    assert (fake.requests[-1]["text"], fake.requests[-1]["voice"]) == ("second sentence", "bm_fb")
+    assert len(fake.requests) == 3
 
 
 def test_settings_update_is_an_ordered_frame_not_a_system_frame():

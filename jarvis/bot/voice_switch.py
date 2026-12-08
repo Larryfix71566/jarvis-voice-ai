@@ -118,10 +118,14 @@ class ServiceVoices:
 
 
 async def fetch_service_voices(
-    base_url: str, timeout_s: float = SERVICE_TIMEOUT_S,
+    base_url: str, timeout_s: float = SERVICE_TIMEOUT_S, *, designed: bool = True,
 ) -> ServiceVoices | None:
     """Ask the local speech service what it offers. None when GET /voices
-    does not give a usable answer within `timeout_s`. Never raises."""
+    does not give a usable answer within `timeout_s`. Never raises.
+
+    `designed` says whether the caller needs the designed-voice load states:
+    only then is GET /health asked as well (another `timeout_s` at most).
+    Without it the answer's `designed` is None and one request is made."""
     import aiohttp
 
     base = base_url.rstrip("/")
@@ -136,17 +140,19 @@ async def fetch_service_voices(
             if not isinstance(listed, list):
                 return None
             voices = tuple(v for v in listed if isinstance(v, str))
-            designed: dict[str, str] | None = None
+            if not designed:
+                return ServiceVoices(voices=voices, designed=None)
+            states: dict[str, str] | None = None
             try:
                 async with session.get(f"{base}/health") as resp:
                     if resp.status == 200:
                         health = await resp.json(content_type=None)
-                        states = health.get("designed") if isinstance(health, dict) else None
-                        designed = ({str(k): str(v) for k, v in states.items()}
-                                    if isinstance(states, dict) else {})
+                        raw = health.get("designed") if isinstance(health, dict) else None
+                        states = ({str(k): str(v) for k, v in raw.items()}
+                                  if isinstance(raw, dict) else {})
             except Exception:  # noqa: BLE001 - reported as "states unknown"
-                designed = None
-            return ServiceVoices(voices=voices, designed=designed)
+                states = None
+            return ServiceVoices(voices=voices, designed=states)
     except Exception as exc:  # noqa: BLE001 - unreachable is an answer, not an error
         _logger.info("voice_switch service_unreachable error_type=%s",
                      type(exc).__name__[:64])
@@ -167,7 +173,8 @@ class VoiceSwitcher:
     `push_frame` receives a TTSUpdateSettingsFrame carrying the new local
     voice; the TTS service applies it between sentences. `active_voice` is
     the local voice the session's TTS service was built with. `fetch` is
-    `fetch_service_voices` unless a test injects another."""
+    `fetch_service_voices` unless a test injects another; it is called as
+    `fetch(base_url, designed=<the target is a designed voice>)`."""
 
     def __init__(
         self,
@@ -176,7 +183,7 @@ class VoiceSwitcher:
         push_frame: Callable[[Any], Awaitable[None]],
         active_voice: str | None,
         base_url: str | None = None,
-        fetch: Callable[[str], Awaitable[ServiceVoices | None]] | None = None,
+        fetch: Callable[..., Awaitable[ServiceVoices | None]] | None = None,
     ) -> None:
         self._catalog = catalog
         self._push_frame = push_frame
@@ -214,12 +221,16 @@ class VoiceSwitcher:
         local_voice = voice.get("local_voice")
         # Looked up at call time so a test can replace the module function.
         fetch = self._fetch or fetch_service_voices
-        offered = await fetch(self._base_url)
+        is_designed = (isinstance(local_voice, str)
+                       and local_voice.startswith(DESIGNED_VOICE_PREFIX))
+        # A Kokoro preset needs GET /voices only; the load states (GET
+        # /health) are asked for a designed voice alone.
+        offered = await fetch(self._base_url, designed=is_designed)
         if offered is None:
             return SwitchResult(False, VOICE_SERVICE_UNREACHABLE_MESSAGE, "unreachable", voice)
         if not isinstance(local_voice, str) or local_voice not in offered.voices:
             return SwitchResult(False, VOICE_NOT_OFFERED_MESSAGE, "not_offered", voice)
-        if local_voice.startswith(DESIGNED_VOICE_PREFIX):
+        if is_designed:
             if offered.designed is None:
                 # The states could not be read, so "usable" is not established.
                 return SwitchResult(

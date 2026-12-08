@@ -48,8 +48,8 @@ def _switcher(answer=OFFERED, *, active="af_rachel", catalog=CATALOG):
     async def push(frame):
         pushed.append(frame)
 
-    async def fetch(base_url):
-        asked.append(base_url)
+    async def fetch(base_url, designed=True):
+        asked.append((base_url, designed))
         return answer
 
     switcher = VoiceSwitcher(catalog, push_frame=push, active_voice=active,
@@ -91,7 +91,8 @@ class TestSwitch:
         result = await switcher.switch("george")
         assert result.ok and result.reason == "switched"
         assert result.message == "Voice switched to George (warm, British male)."
-        assert asked == ["http://127.0.0.1:7863"]
+        # A Kokoro preset: the load states are not asked for (one request).
+        assert asked == [("http://127.0.0.1:7863", False)]
         assert len(pushed) == 1 and isinstance(pushed[0], TTSUpdateSettingsFrame)
         # The typed delta, not the deprecated dict form.
         assert pushed[0].delta.voice == "bm_george"
@@ -144,10 +145,12 @@ class TestSwitch:
         """cold and loading are usable: the TTS client asks the service to
         warm the voice and speaks the fallback voice until it is ready."""
         answer = ServiceVoices(voices=OFFERED.voices, designed={"designed:eric": state})
-        switcher, pushed, _ = _switcher(answer)
+        switcher, pushed, asked = _switcher(answer)
         result = await switcher.switch("eric")
         assert result.ok and pushed[0].delta.voice == "designed:eric"
         assert switcher.current == "eric"
+        # A designed voice: the load states are asked for.
+        assert asked == [("http://127.0.0.1:7863", True)]
 
     async def test_designed_voice_with_unreadable_states_is_refused(self):
         """GET /voices answered but GET /health did not: "usable" is not
@@ -173,7 +176,7 @@ class TestSwitch:
 
         calls = []
 
-        async def fake_fetch(base_url, timeout_s=voice_switch.SERVICE_TIMEOUT_S):
+        async def fake_fetch(base_url, timeout_s=voice_switch.SERVICE_TIMEOUT_S, *, designed=True):
             calls.append(base_url)
             return OFFERED
 
@@ -278,6 +281,25 @@ class TestFetch:
         service["health_status"] = 500
         got = await fetch_service_voices(service["url"])
         assert got is not None and got.designed is None
+
+    async def test_without_designed_only_voices_is_asked(self, service):
+        """Review finding M1: a Kokoro switch is one request, not two."""
+        got = await fetch_service_voices(service["url"], designed=False)
+        assert got == ServiceVoices(
+            voices=("bm_daniel", "bm_george", "designed:jarvis"), designed=None)
+        assert service["paths"] == ["/voices"]
+
+    async def test_a_kokoro_switch_makes_one_request_and_a_designed_one_two(self, service):
+        async def push(frame):
+            return None
+
+        switcher = VoiceSwitcher(load_voice_catalog(), push_frame=push,
+                                 active_voice="designed:jarvis", base_url=service["url"])
+        assert (await switcher.switch("daniel")).ok
+        assert service["paths"] == ["/voices"]
+        service["paths"].clear()
+        assert (await switcher.switch("jarvis")).ok
+        assert service["paths"] == ["/voices", "/health"]
 
     async def test_unreachable_is_none_not_an_exception(self):
         assert await fetch_service_voices("http://127.0.0.1:9", timeout_s=1.0) is None
