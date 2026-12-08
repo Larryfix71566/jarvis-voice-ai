@@ -31,13 +31,17 @@ enum OrbGlassCardStyle {
     static var tint: Color { ink.opacity(tintOpacity) }
 }
 
-/// The follow glow's on/off setting. Off unless turned on: on Larry's Mac
-/// (2026-11-24, next `e655fbe`) the tracking glow measured p50/p95 3.92/12.90 ms
-/// against today's card at 0.90/0.99 ms, failing the 10% frame-time gate in
-/// `CarouselGlassFrameTimeTests`. Turn it on with the environment variable
-/// `JARVIS_CAROUSEL_FOLLOW_GLOW=1`, or `defaults write com.mortimer.host
-/// JARVIS_CAROUSEL_FOLLOW_GLOW -bool true`. The static crystal glass is
-/// unaffected either way, and so is the Reduce Motion even rim.
+/// The follow glow's on/off setting. Off unless turned on. History, all
+/// p50/p95 on Larry's Mac on 2026-11-24: the first follow glow (next
+/// `e655fbe`) measured 3.92/12.899 ms against today's card at 0.899/0.991 ms,
+/// failing the 10% frame-time gate in `CarouselGlassFrameTimeTests`, and was
+/// turned off by default (#418). Redrawn with masked spots (#420), it
+/// measured 0.773/0.837 ms against today's card at 0.898/1.008 ms at
+/// `4ba18e6`. It stays off by default until Larry decides. Turn it on with
+/// the environment variable `JARVIS_CAROUSEL_FOLLOW_GLOW=1`, or `defaults
+/// write com.mortimer.host JARVIS_CAROUSEL_FOLLOW_GLOW -bool true`. The
+/// static crystal glass is unaffected either way, and so is the Reduce
+/// Motion even rim.
 enum OrbGlassCardSettings {
     static let followGlowKey = "JARVIS_CAROUSEL_FOLLOW_GLOW"
 

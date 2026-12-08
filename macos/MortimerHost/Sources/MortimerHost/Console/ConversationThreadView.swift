@@ -670,8 +670,11 @@ final class CurrentRequestArrivals {
     }
 }
 
-/// Approved design A2: a speaker column (YOU / MORTIMER and the time) and
-/// the full text at full width, one hairline between turns.
+/// Approved design A2 as it stands after Phase 3: a speaker column and the
+/// full text at full width, with no rule between turns. The speaker word
+/// (YOU / MORTIMER) shows on the first row of a run only. The time shows
+/// under it on hover, and VoiceOver gets the same string on demand as custom
+/// content ("Time"); the row's label stays "You: …" / "Mortimer: …".
 struct ConversationThreadRowView: View {
     let row: ConversationThread.Row
     /// Phase 3: the speaker word shows on the first row of a run only; it
@@ -679,7 +682,12 @@ struct ConversationThreadRowView: View {
     var showsSpeaker: Bool = true
     @State private var hovering = false
 
-    private var timeText: String { row.time.formatted(date: .omitted, time: .shortened) }
+    /// The one short time string: shown on hover and given to VoiceOver as
+    /// custom content, so the two cannot drift.
+    static func accessibilityTime(_ time: Date) -> String {
+        time.formatted(date: .omitted, time: .shortened)
+    }
+    private var timeText: String { Self.accessibilityTime(row.time) }
     static func timeOpacity(hovering: Bool) -> Double { hovering ? 1 : 0 }
 
     var body: some View {
@@ -710,6 +718,9 @@ struct ConversationThreadRowView: View {
         .onHover { hovering = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(row.isUser ? "You" : "Mortimer"): \(row.text)")
+        // Default importance: not spoken with the row, offered on demand
+        // (VoiceOver's More Content), the same parity as hover.
+        .accessibilityCustomContent(Text("Time"), Text(verbatim: timeText))
     }
 }
 

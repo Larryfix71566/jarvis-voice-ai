@@ -20,6 +20,22 @@ final class OrbMicTests: XCTestCase {
         }
     }
 
+    func testHoldDelayIs350Milliseconds() {
+        XCTAssertEqual(OrbPushToTalkGuard.holdSeconds, 0.350)
+    }
+
+    func testPressReleasedBeforeTheHoldIsAClickNotPushToTalk() {
+        for initial in [false, true] {
+            PushToTalkOwnership.reset()
+            var orb = OrbPushToTalkGuard()
+            XCTAssertTrue(orb.begin(micEnabled: initial))
+            XCTAssertNil(orb.finish(), "released before promotion: nothing to restore, the click toggles the mic")
+            XCTAssertFalse(orb.pttOwned)
+            XCTAssertNil(PushToTalkOwnership.owner, "a finished click leaves the shared owner free")
+            XCTAssertFalse(orb.promote(), "a late hold timer cannot promote a finished press")
+        }
+    }
+
     func testSpaceBlocksOrb() {
         XCTAssertTrue(PushToTalkOwnership.begin(.space))
         XCTAssertTrue(PushToTalkOwnership.spaceOwned)
