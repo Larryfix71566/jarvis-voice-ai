@@ -2,7 +2,7 @@
 date: 2026-12-08
 system: claude
 rows: [WS-44]
-prs: []
+prs: [489]
 ---
 # WS-44: `scripts/tts_ab.py` review fixes (follow-up to #476)
 
