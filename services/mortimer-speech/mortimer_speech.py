@@ -328,6 +328,7 @@ class DesignedVoiceEngine:
             try:
                 import numpy as np  # lazy: only the real engine path needs it
 
+                has_source_audio = False
                 with (effects.stream(stop) if effects is not None else nullcontext()) as effect:
                     gen = model.generate(
                         text=text, ref_audio=ref, ref_text=spec.ref_text,
@@ -348,10 +349,15 @@ class DesignedVoiceEngine:
                         audio = np.array(result.audio, dtype=np.float32).reshape(-1)
                         if effect is None:
                             put("chunk", (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
-                        else:
+                        elif len(audio):
+                            has_source_audio = True
                             for pcm in effect.feed(audio):
                                 put("chunk", pcm)
                     if effect is not None and not stop.is_set():
+                        # An effects tail alone must not turn an empty model
+                        # result into successful audio and suppress fallback.
+                        if not has_source_audio:
+                            raise RuntimeError("designed voice produced no audio")
                         for pcm in effect.finish():
                             put("chunk", pcm)
             except Exception as exc:  # noqa: BLE001 - surfaced to the consumer

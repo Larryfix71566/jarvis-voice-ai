@@ -57,7 +57,9 @@ this revision covers only the brief's own layout and does not depend on them. D1
   per-account status and count rows and its newest headlines (P3m). Bitcoin
   opens with WS-27's plain-English summary (enhancement plan §3.4, amended
   2026-11-30), then keeps WS-27's stance, reason, next condition, progress,
-  4-year average line, labelled last price and cutoff, and carries no chart. Lines never depend on
+  4-year average line, "This morning" price block (which replaced the
+  labelled last price on 2026-12-03 and moves ahead of the summary when the
+  overnight move exceeds 3%) and cutoff, and carries no chart. Lines never depend on
   a wide window: the card is checked at the narrowest supported Mac window and
   at large text, and on iPhone once its result transport is accepted.
 - **Dashboard, not a link.** The charts live on the WS-27 dashboard, which

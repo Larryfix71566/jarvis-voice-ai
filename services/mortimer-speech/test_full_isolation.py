@@ -62,6 +62,7 @@ def test_manifest_rejects_an_escaping_reference(tmp_path):
 class FakeModel:
     def __init__(self):
         self.n = 2
+        self.chunks = None
         self.closed = threading.Event()
         self.pulls = 0
         self.gate = None
@@ -69,12 +70,14 @@ class FakeModel:
 
     def generate(self, **_):
         try:
-            for _ in range(self.n):
+            chunks = (self.chunks if self.chunks is not None else
+                      (np.ones(3) for _ in range(self.n)))
+            for audio in chunks:
                 self.entered.set()
                 if self.gate is not None:
                     self.gate.wait(timeout=2)
                 self.pulls += 1
-                yield type("Result", (), {"sample_rate": 24000, "audio": np.ones(3)})()
+                yield type("Result", (), {"sample_rate": 24000, "audio": audio})()
         finally:
             self.closed.set()
 
@@ -85,6 +88,7 @@ class FakeEffects:
         self.flushes = 0
         self.failure = None
         self.feeds = 0
+        self.buffer_until_flush = False
 
     @contextmanager
     def stream(self, stop):
@@ -95,11 +99,13 @@ class FakeEffects:
             self.close.set()
 
     def feed(self, audio):
-        assert len(audio) == 3
+        if not len(audio):
+            return
         self.feeds += 1
         if self.failure == self.feeds:
             raise ValueError("PRIVATE_DO_NOT_REPORT")
-        yield b"\x03\x00"
+        if not self.buffer_until_flush:
+            yield b"\x03\x00"
 
     def finish(self):
         self.flushes += 1
@@ -170,6 +176,48 @@ async def test_pre_audio_failure_is_generic_and_daniel_works(system):
     assert effect.flushes == 0 and effect.close.is_set()
     async with client.post("/synthesize", json={"voice": "bm_daniel", "text": "Sample."}) as resp:
         assert resp.status == 200 and await resp.read() == b"\x05\x00"
+
+
+@pytest.mark.parametrize("chunks", [[], [np.empty(0)], [np.empty(0), np.empty(0)]],
+                         ids=["no-results", "empty-result", "only-empty-results"])
+async def test_missing_source_audio_refuses_without_effect_tail(system, chunks, caplog):
+    client, eng, model, effect = system
+    model.chunks = chunks
+    async with client.post("/synthesize", json={
+            "voice": VOICE, "text": "PRIVATE_SYNTHETIC_SENTENCE"}) as resp:
+        assert resp.status == 503
+        payload = await resp.json()
+        assert payload["state"] == "local synthesis failed"
+        assert "PRIVATE_SYNTHETIC_SENTENCE" not in json.dumps(payload)
+    await wait_for(lambda: eng._turn.done())
+    assert model.closed.is_set() and effect.close.is_set()
+    assert effect.feeds == 0 and effect.flushes == 0
+    assert "PRIVATE_SYNTHETIC_SENTENCE" not in caplog.text
+    async with client.post("/synthesize", json={"voice": "bm_daniel", "text": "Sample."}) as resp:
+        assert resp.status == 200 and await resp.read() == b"\x05\x00"
+
+
+@pytest.mark.parametrize("chunks", [[np.zeros(3)], [np.empty(0), np.ones(3), np.empty(0)]],
+                         ids=["silent-samples", "empty-chunks-around-audio"])
+async def test_nonempty_source_audio_still_streams_and_flushes(system, chunks):
+    client, _, model, effect = system
+    model.chunks = chunks
+    async with client.post("/synthesize", json={"voice": VOICE, "text": "Synthetic."}) as resp:
+        assert resp.status == 200
+        assert await resp.read() == b"\x03\x00\x04\x00"
+    assert model.closed.is_set() and effect.close.is_set()
+    assert effect.feeds == 1 and effect.flushes == 1
+
+
+async def test_short_source_audio_buffered_until_flush_still_succeeds(system):
+    client, _, model, effect = system
+    model.chunks = [np.ones(1)]
+    effect.buffer_until_flush = True
+    async with client.post("/synthesize", json={"voice": VOICE, "text": "Synthetic."}) as resp:
+        assert resp.status == 200
+        assert await resp.read() == b"\x04\x00"
+    assert model.closed.is_set() and effect.close.is_set()
+    assert effect.feeds == 1 and effect.flushes == 1
 
 
 async def test_disconnect_before_first_audio_aborts_without_flush(system):
