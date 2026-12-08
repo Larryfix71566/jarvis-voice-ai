@@ -1,3 +1,9 @@
+---
+date: 2026-12-01
+system: codex
+rows: [WS-45]
+prs: [452]
+---
 # WS-45 local stdio adapter continuation — 2026-12-01
 
 System: ChatGPT coordinating Codex workstream. PR #452, branch codex/ws45-dev-gateway-phase1-20261201, base parent 215ef3f5c73476e9fa5e37561e3f975d47cc3f36. Scope: existing WS-45 Phase 1 optional stdio adapter, new isolated files and its tests/README, removed unused import from original test for repository F401 lint. No shared identifiers or existing Mortimer runtime changes.
