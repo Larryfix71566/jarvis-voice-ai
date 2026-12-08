@@ -2,7 +2,7 @@
 date: 2026-12-08
 system: claude
 rows: [WS-43]
-prs: []
+prs: [486]
 ---
 # WS-43: tests the review of the mid-stream failure fix asked for
 
