@@ -20,10 +20,10 @@ import logging
 
 import pytest
 from pipecat.frames.frames import (
-    AggregatedTextFrame, ErrorFrame, Frame, InterruptionFrame,
-    LLMAssistantPushAggregationFrame, LLMContextFrame, LLMFullResponseEndFrame,
-    LLMFullResponseStartFrame, LLMTextFrame, StartFrame, TTSAudioRawFrame,
-    TTSSpeakFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame,
+    AggregatedTextFrame, BotStartedSpeakingFrame, BotStoppedSpeakingFrame, ErrorFrame,
+    Frame, InterruptionFrame, LLMAssistantPushAggregationFrame, LLMContextFrame,
+    LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame, StartFrame,
+    TTSAudioRawFrame, TTSSpeakFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -104,6 +104,74 @@ class RecordingTTS(TTSService):
                                num_channels=1, context_id=context_id)
 
 
+class WordTimestampTTS(TTSService):
+    """A FAKE word-timestamp TTS, not ElevenLabs.
+
+    It is built with the constructor flags pipecat's ElevenLabsTTSService
+    passes (pipecat/services/elevenlabs/tts.py: push_text_frames=False,
+    push_stop_frames=False, pause_frame_processing=True), so pipecat emits one
+    spoken-text frame per word and holds its input until the bot stops
+    speaking. Audio and word times are invented here.
+    """
+
+    def __init__(self):
+        super().__init__(push_text_frames=False, push_stop_frames=False,
+                         pause_frame_processing=True)
+        self.spoken: list[str] = []
+        self._word_time = 0.0
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text, context_id):
+        self.spoken.append(text)
+        if not self.audio_context_available(context_id):
+            await self.create_audio_context(context_id)
+            self._word_time = 0.0
+            yield TTSStartedFrame(context_id=context_id)
+        await self.append_to_audio_context(context_id, TTSAudioRawFrame(
+            audio=b"\x00\x00" * 8, sample_rate=self.sample_rate, num_channels=1,
+            context_id=context_id))
+        times = []
+        for word in text.split():
+            times.append((word, self._word_time))
+            self._word_time += 0.001
+        await self.add_word_timestamps(times, context_id)
+        yield None  # audio arrives outside this generator, as on a websocket
+
+    async def on_turn_context_completed(self):
+        # The provider's final message for a context: stop frame, then close it.
+        context_id = self._turn_context_id
+        await super().on_turn_context_completed()
+        if context_id and self.audio_context_available(context_id):
+            await self.append_to_audio_context(
+                context_id, TTSStoppedFrame(context_id=context_id))
+            await self.remove_audio_context(context_id)
+
+
+class SpeakingOutput(FrameProcessor):
+    """Stands in for transport.output() for one duty only: it reports that the
+    bot started and stopped speaking, which a pausing TTS waits for. It has no
+    clock queue and plays nothing."""
+
+    def __init__(self):
+        super().__init__()
+        self._speaking = False
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+        if direction != FrameDirection.DOWNSTREAM:
+            return
+        if isinstance(frame, TTSAudioRawFrame) and not self._speaking:
+            self._speaking = True
+            await self.broadcast_frame(BotStartedSpeakingFrame)
+        elif isinstance(frame, TTSStoppedFrame) and self._speaking:
+            self._speaking = False
+            await asyncio.sleep(0.02)
+            await self.broadcast_frame(BotStoppedSpeakingFrame)
+
+
 class Tap(FrameProcessor):
     def __init__(self, ready: asyncio.Event | None = None):
         super().__init__()
@@ -129,9 +197,10 @@ def sentences(frames):
 
 
 class Rig:
-    """LLM -> ReplyGuard -> TranscriptLogger -> TTS -> tap -> assistant aggregator."""
+    """LLM -> ReplyGuard -> TranscriptLogger -> TTS -> [output] -> tap -> assistant aggregator."""
 
-    def __init__(self, monkeypatch, native, *, streaming=True, tts=None, resolved=None):
+    def __init__(self, monkeypatch, native, *, streaming=True, tts=None, resolved=None,
+                 mode="log", output=None):
         monkeypatch.setattr(voice, "make_route_client", lambda _: native)
         self.native = native
         self.sources = VoiceSources()
@@ -145,7 +214,8 @@ class Rig:
             resolved=resolved or route(streaming=streaming), sources=self.sources)
         self.service.register_function("fixture_clock", AsyncMock())
         # Same constructor arguments as build_pipeline; "log" is its default mode.
-        self.guard = ReplyGuard(VoiceTurnState(), mode="log", on_correct=AsyncMock(),
+        self.on_correct = AsyncMock()
+        self.guard = ReplyGuard(VoiceTurnState(), mode=mode, on_correct=self.on_correct,
                                 session_id="s1", is_sensitive=lambda: False)
         self.tts = tts or RecordingTTS()
         self.pair = LLMContextAggregatorPair(self.context)
@@ -153,7 +223,8 @@ class Rig:
         self.head, self.llm_out, self.out = Tap(self.ready), Tap(), Tap()
         self.worker = PipelineWorker(Pipeline([
             self.head, self.service, self.llm_out, self.guard,
-            TranscriptLogger(session_id="s1"), self.tts, self.out, self.pair.assistant(),
+            TranscriptLogger(session_id="s1"), self.tts, *([output] if output else []),
+            self.out, self.pair.assistant(),
         ]), params=PipelineParams(), cancel_on_idle_timeout=False)
         self._running = None
         self._turns = 0
@@ -204,7 +275,7 @@ class Rig:
 
     def spoken(self):
         """Text handed to the TTS for synthesis, in order."""
-        if isinstance(self.tts, RecordingTTS):
+        if hasattr(self.tts, "spoken"):
             return list(self.tts.spoken)
         return [frame.text for frame in sentences(self.out.down)]
 
@@ -344,6 +415,89 @@ async def test_midstream_failure_pushes_one_response_start_and_one_end(rig):
             LLMFullResponseEndFrame, TTSSpeakFrame, LLMAssistantPushAggregationFrame]
 
 
+async def test_one_streamed_sentence_then_failure_is_heard_before_the_fixed_sentence(rig):
+    """A, audibly. One complete sentence was streamed and nothing after it, so
+    the TTS was still holding that sentence when the turn failed. Pushed inside
+    the response, the fixed sentence's audio left the TTS first."""
+    async with rig(BreaksMidStream(texts=("Only sentence. ",))) as r:
+        await midstream_failure(r)
+        heard = ["audio" if isinstance(frame, TTSAudioRawFrame) else frame.text
+                 for frame in of(r.out.down, TTSAudioRawFrame, TTSTextFrame)]
+        assert heard == ["audio", "Only sentence.", "audio", FAILED]
+        assert r.spoken() == ["Only sentence.", FAILED]
+        assert [message["content"] for message, _ in r.assistant()] == ["Only sentence.", FAILED]
+        assert [policy == UNKNOWN for _, policy in r.assistant()] == [False, True]
+
+
+async def test_whitespace_only_stream_then_failure_sounds_like_the_buffered_failure(rig):
+    """Whitespace deltas count as streamed text, so the service takes the
+    mid-stream path with nothing audible before it. What is spoken, what leaves
+    the TTS and what is committed are the buffered failure's."""
+    def speech(r):
+        return [(type(frame).__name__, getattr(frame, "text", None)) for frame in of(
+            r.out.down, AggregatedTextFrame, TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame)]
+
+    async with rig(Native(fail=True), streaming=False) as buffered:
+        await buffered.turn()
+        reference = buffered.spoken(), speech(buffered), buffered.assistant(), buffered.errors()
+    async with rig(BreaksMidStream(texts=(" ", "\n"), then=("Recovered.",))) as r:
+        await midstream_failure(r)
+        assert [frame.text for frame in of(r.llm_out.down, LLMTextFrame)] == [" ", "\n"]
+        assert (r.spoken(), speech(r), r.assistant(), r.errors()) == reference
+        assert reference[0] == [FAILED] and reference[2] == [(FAILED_MESSAGE, UNKNOWN)]
+        await r.turn("Try again.")
+        assert [message["content"] for message, _ in r.assistant()] == [FAILED, "Recovered."]
+        assert r.assistant()[1][1] != UNKNOWN
+
+
+# -- the reply guard in "correct" mode ----------------------------------------
+
+async def test_midstream_failure_with_the_reply_guard_correcting(rig):
+    """The guard cuts the reply at its violating sentence and asks for one
+    correction at the end frame. The fixed sentence passes the guard untouched,
+    after the text the guard let through, and the messages split as in "log"."""
+    native = BreaksMidStream(texts=("First sentence. ", "I can't do that. ", "More text"))
+    async with rig(native, mode="correct") as r:
+        await midstream_failure(r)
+        await r.settle(lambda: r.on_correct.await_count == 1)
+        assert r.on_correct.await_count == 1
+        assert r.spoken() == ["First sentence.", FAILED] == r.emitted()
+        assert [(message["content"], policy == UNKNOWN) for message, policy in r.assistant()] == [
+            ("First sentence.", False), (FAILED, True)]
+        kinds = (LLMFullResponseStartFrame, TTSSpeakFrame, LLMFullResponseEndFrame,
+                 LLMAssistantPushAggregationFrame)
+        assert [type(frame) for frame in of(r.llm_out.down, *kinds)] == [
+            LLMFullResponseStartFrame, LLMFullResponseEndFrame, TTSSpeakFrame,
+            LLMAssistantPushAggregationFrame]
+        assert r.errors() == ["Subscription voice request unavailable"]
+
+
+# -- a word-timestamp TTS ------------------------------------------------------
+
+async def test_midstream_failure_through_a_word_timestamp_tts(rig):
+    """A FAKE TTS with ElevenLabs' constructor flags, not ElevenLabs, and a fake
+    output that only reports bot speaking; the transport's clock queue is not in
+    this harness. Such a TTS is paused until the reply's audio has ended, then
+    commits the fixed sentence itself, so the handler's commit frame arrives
+    with no open turn and changes nothing."""
+    native = BreaksMidStream(then=("Recovered.",))
+    _, reference, _ = await streamed_success(rig)
+    async with rig(native, tts=WordTimestampTTS(), output=SpeakingOutput()) as r:
+        await r.start_turn()
+        await r.settle(lambda: len(r.assistant()) == 2)
+        assert r.spoken() == SENTENCES + [FAILED]
+        assert r.emitted() == PARTIAL.split() + FAILED.split()
+        assert r.assistant() == [reference[0], (FAILED_MESSAGE, UNKNOWN)]
+        # pipecat's own commit frame for the speak frame, then the handler's.
+        assert len(of(r.out.down, LLMAssistantPushAggregationFrame)) == 2
+        await r.start_turn("Try again.")
+        await r.settle(lambda: len(r.assistant()) == 3)
+        assert [message["content"] for message, _ in r.assistant()] == [
+            PARTIAL, FAILED, "Recovered."]
+        assert r.assistant()[2][1] != UNKNOWN
+        assert r.emitted() == PARTIAL.split() + FAILED.split() + ["Recovered."]
+
+
 # -- barge-in -----------------------------------------------------------------
 
 async def test_barge_in_midstream_speaks_no_failure_sentence(rig):
@@ -360,6 +514,57 @@ async def test_barge_in_midstream_speaks_no_failure_sentence(rig):
         assert len(of(r.llm_out.down, LLMFullResponseStartFrame)) == 1
         assert r.errors() == []
         assert all(FAILED not in message["content"] for message, _ in r.assistant())
+
+
+async def test_interruption_during_failure_handling_speaks_no_failure_sentence(rig):
+    """D: the interruption lands while the failure handler is suspended, after
+    it closed the turn and before it pushed anything."""
+    _, reference, _ = await streamed_success(rig)
+    async with rig(BreaksMidStream()) as r:
+        close_turn, calls = r.service._close_turn, []
+
+        async def close_then_be_interrupted():
+            calls.append(len(calls))
+            await close_turn()
+            if len(calls) == 1:  # the failure handler's call
+                await r.settle(lambda: "First sentence." in r.emitted())
+                await r.worker.queue_frame(InterruptionFrame())
+                await asyncio.sleep(1)  # cancelled here by the interruption
+        r.service._close_turn = close_then_be_interrupted
+        await r.start_turn()
+        await r.settle(lambda: len(of(r.llm_out.down, LLMFullResponseEndFrame)) == 1
+                       and bool(of(r.llm_out.down, InterruptionFrame)))
+        kinds = (LLMFullResponseStartFrame, LLMFullResponseEndFrame, TTSSpeakFrame,
+                 LLMAssistantPushAggregationFrame)
+        assert [type(frame) for frame in of(r.llm_out.down, *kinds)] == [
+            LLMFullResponseStartFrame, LLMFullResponseEndFrame]
+        assert r.errors() == [] and FAILED not in r.spoken() and FAILED not in r.emitted()
+        # Barge-in may cut the reply short; what was committed is a spoken
+        # prefix, classified as the successful turn's text is.
+        assert len(r.assistant()) == 1
+        message, policy = r.assistant()[0]
+        assert message["content"].startswith("First sentence.")
+        assert PARTIAL.startswith(message["content"]) and policy == reference[0][1]
+
+
+async def test_interruption_right_after_the_failure_frames_leaves_the_next_turn_clean(rig):
+    async with rig(BreaksMidStream(then=("Recovered.",))) as r:
+        await r.start_turn()
+        # The handler has pushed its last frame once it lets go of the turn lock.
+        await r.settle(lambda: bool(of(r.llm_out.down, TTSSpeakFrame))
+                       and not r.service._context_lock.locked())
+        await r.worker.queue_frame(InterruptionFrame())
+        await r.settle(lambda: bool(of(r.out.down, InterruptionFrame)))
+        await r.start_turn("Try again.")
+        await r.settle(lambda: r.assistant()[-1][0]["content"] == "Recovered.")
+        assert r.assistant()[-1][1] != UNKNOWN
+        # Nothing of the failed turn was merged: the fixed sentence, if the
+        # interruption left time to commit it, stands alone and is the only
+        # unclassified message.
+        for message, policy in r.assistant()[:-1]:
+            assert (message == FAILED_MESSAGE) == (policy == UNKNOWN)
+            assert message == FAILED_MESSAGE or PARTIAL.startswith(message["content"])
+        assert r.spoken().count(FAILED) <= 1 and r.spoken()[-1] == "Recovered."
 
 
 # -- does an unclassified message make the route refuse the next turn? --------
