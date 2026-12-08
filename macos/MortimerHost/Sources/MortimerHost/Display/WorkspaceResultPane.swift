@@ -29,7 +29,7 @@ struct WorkspaceResultPane: View {
     var body: some View {
         let presentation = workspace.presentation(for: result)
         VStack(alignment: .leading, spacing: 8) {
-            if result.payload.layout == nil { Text(result.payload.title ?? "Result").font(.headline) }
+            if result.payload.composedLayoutForPane == nil { Text(result.payload.title ?? "Result").font(.headline) }
             if result.payload.isProtectedLocal {
                 Label("Protected local result · sharing and export disabled",
                       systemImage: "lock.shield")
@@ -52,11 +52,11 @@ struct WorkspaceResultPane: View {
                 if showsActions {
                     ViewThatFits(in: .horizontal) {
                         HStack {
-                            if !result.payload.isProtectedLocal && result.payload.layout == nil { modePicker(presentation) }
+                            if !result.payload.isProtectedLocal && result.payload.composedLayoutForPane == nil { modePicker(presentation) }
                             copyButton; shareButton; exportButton
                         }
                         VStack(alignment: .leading) {
-                            if !result.payload.isProtectedLocal && result.payload.layout == nil { modePicker(presentation) }
+                            if !result.payload.isProtectedLocal && result.payload.composedLayoutForPane == nil { modePicker(presentation) }
                             HStack { copyButton; shareButton; exportButton }
                         }
                     }
@@ -64,7 +64,7 @@ struct WorkspaceResultPane: View {
                 if workspace.exporter.resultID == result.id, let message = workspace.exporter.message {
                     Text(message).font(.caption).textSelection(.enabled)
                 }
-                if result.payload.isProtectedLocal || result.payload.layout != nil {
+                if result.payload.isProtectedLocal || result.payload.composedLayoutForPane != nil {
                     original
                 } else {
                     switch presentation.mode {
@@ -146,7 +146,7 @@ struct WorkspaceResultPane: View {
     }
 
     @ViewBuilder private var original: some View {
-        if result.payload.roadmap != nil && !result.payload.isProtectedLocal && result.payload.layout == nil {
+        if result.payload.isInteractiveRoadmap {
             RoadmapView(result: result, coordinator: coordinator)
         } else {
         DisplayContentView(payload: result.payload, restoredScrollOffset: workspace.scrollOffsets[result.id],
@@ -193,5 +193,28 @@ struct SharePreviewSheet: View {
         }
         .padding(16)
         .frame(minWidth: 520, minHeight: 360)
+    }
+}
+
+extension DisplayPayload {
+    /// WS-17: a roadmap result is presented by the interactive `RoadmapView`
+    /// (provenance, Refresh, filters) whether or not the composer attached a
+    /// layout to it. Today the real roadmap is too large to compose, so it
+    /// arrives without one; a smaller roadmap arrives with a layout holding
+    /// only the composer's header and the roadmap block, and must not fall
+    /// back to the plain composed list. A layout with any other content block
+    /// is a different answer and keeps the composed renderer. Protected-local
+    /// results are never interactive.
+    var isInteractiveRoadmap: Bool {
+        guard roadmap != nil, !isProtectedLocal else { return false }
+        guard let layout else { return true }
+        return layout.blocks.allSatisfy { $0.type == .header || $0.type == .roadmap }
+    }
+
+    /// The layout the result pane renders as a composed answer: nil for a
+    /// plain result and for an interactive roadmap, which keeps the headline,
+    /// the mode picker and its own view exactly as it has without a layout.
+    var composedLayoutForPane: ComposedAnswerLayout? {
+        isInteractiveRoadmap ? nil : layout
     }
 }
