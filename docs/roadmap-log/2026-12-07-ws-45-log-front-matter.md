@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-45]
-prs: []
+prs: [467]
 ---
 # 2026-12-07: WS-45 log front matter (Claude)
 
