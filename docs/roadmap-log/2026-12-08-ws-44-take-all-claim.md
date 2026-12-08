@@ -2,7 +2,7 @@
 date: 2026-12-08
 system: claude
 rows: [WS-44]
-prs: []
+prs: [474]
 ---
 # WS-44: the comparison tool and the ElevenLabs removal move to Claude
 
