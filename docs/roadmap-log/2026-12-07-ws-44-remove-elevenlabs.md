@@ -94,3 +94,9 @@ Authority: closure plan §10.4 rows 10 and 11. Larry released row 11's gate on 2
 - Local TTS rows have no price row, so the ledger records them unpriced and the cost summary counts them as calls with no price. This was already so under `kokoro` and `designed`; it now applies to every install.
 
 **Next:** larry: the four steps above, then merge at his discretion. claude: remove the `elevenlabs` extra from the two requirements files if Larry wants it; decide with Larry whether local TTS gets a zero price row.
+
+## CI on PR #490 (2026-12-08, coordinating session)
+
+- **`controller-tests` fails on this PR, and it needs a two-line change only Larry can commit.** `sandbox/artifacts.py:29` and `sandbox/tests/test_reviewed_fixtures.py:21` pin the sha256 of `tests/unit/test_status_providers.py` (`3e679ed5…`). This branch edits that test (it no longer expects an `elevenlabs` service; new hash `8691ec875040732cee2a86869102bf0a057e1894bb43f83b50410bac0237894e`), so two cases in `test_reviewed_fixtures.py` fail. `sandbox/**` is outside this row's scope and human-only. Checked in a throwaway checkout: `python -m unittest discover -s sandbox/tests` is 164 tests, 2 failures on this branch, and OK with both pins changed to the new hash. The patch was handed to Larry as a file. The test cannot be left unedited: it asserts the removed service is discovered.
+- **`validate` fails on `next` itself** (`b31dd4ea`), at the ruff step, on four findings in `tests/unit/test_delegation_ack.py` lines 20 and 46 that arrived with #483. Not from this branch, not fixed here (WS-42's file).
+- **Swift:** `macos/JarvisKit`, `ios/MortimerPhoneCore` and `shared/MortimerOrbRendering` passed, which is the first compile of this branch's Swift change. `macos/MortimerHost` was still running when this was written; it fails on `next` itself and on PRs that touch no Swift (#488, #489).
