@@ -1,3 +1,9 @@
+---
+date: 2026-12-01
+system: codex
+rows: [WS-45]
+prs: [452]
+---
 # WS-45 phase 1 diagnostic core — 2026-12-01
 
 Claim #451 merged into main at fa97de1. Implementation branch codex/ws45-dev-gateway-phase1-20261201 targets next. Reconciled main into branch at 4a00dc8; GitHub compare showed only three main-side paths, including the newer WS-27 scope/claim which superseded the older next roadmap entry. No existing application files changed by implementation.
