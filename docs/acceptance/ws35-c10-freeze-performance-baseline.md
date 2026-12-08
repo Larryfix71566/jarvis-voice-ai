@@ -54,7 +54,7 @@ For final box 810, compare like-for-like workload, hardware, configuration, meth
 
 - Selection p95 ≤16.7 ms; navigation acknowledgement p95 ≤200 ms; graph pan/zoom p95 ≤33.3 ms.
 - More than 10% worse than the corresponding baseline is a regression, even if the absolute ceiling passes. Report both gates; use `final / baseline - 1` only when baseline is positive and valid.
-- For C6, arcs-only and arcs+refraction+shadow/cast-light probes use the same 1440×220/300-frame method. Each p50 and p95 must be ≤1.10× the crystal baseline; p95 must also meet the spec's <16.7 ms rule. A layerEffect that cannot render in the harness needs an explicitly recorded on-screen Instruments method and a matching crystal control. No substitute fallback is approved by this document.
+- For C6, arcs-only and arcs+refraction+shadow/cast-light probes use the same 1440×220/300-frame method. Each p50 and p95 must be ≤1.10× the median of five crystal runs measured back to back in the same session as five arcs runs (Larry, 2026-11-12); p95 must also meet the spec's <16.7 ms rule. A layerEffect that cannot render in the harness needs an explicitly recorded on-screen Instruments method and a matching crystal control. No substitute fallback is approved by this document.
 - Memory remains bounded and audio has no regression during the combined load. Record observed defects separately from numerical gates. C9 phone performance needs a phone-specific probe; this Mac baseline is not a phone pass.
 
 ## 5. Receipt checklist (Larry fills after running)

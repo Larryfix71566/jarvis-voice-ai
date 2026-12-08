@@ -114,6 +114,9 @@ jobs:
           - macos/JarvisKit
           - macos/MortimerHost
           - ios/MortimerPhoneCore
+          # C9 moved the orb renderer here; MortimerHost's job builds it but
+          # runs only its own test targets, so SyntheticOrbTests need a job.
+          - shared/MortimerOrbRendering
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
