@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -80,7 +81,6 @@ Guard events (bot log, file order): 5
 
 RECONCILE_BLOCK = """\
 Startup-setting lines (mode announced; not guard events): 3
-  a.log:1 2026-09-20 08:00:00,000 reply_guard=log (dated before --since; not counted; in force when the counted lines begin)
   a.log:3 2026-09-26 09:00:00,100 reply_guard=log voice_workflows=True
   a.log:8 2026-09-27 10:00:00,000 reply_guard=correct voice_workflows=True
   b.log:2 2026-09-28 07:30:00,000 reply_guard=log voice_workflows=False
@@ -102,6 +102,7 @@ Only (a) are guard events: (b) announce the configured mode when a pipeline is b
 
 def _make_db(path: Path, rows: list[tuple[int, str, str, str]]) -> Path:
     conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")      # as jarvis/db.py get_conn does
     conn.execute("CREATE TABLE conversations "
                  "(id INTEGER PRIMARY KEY, role TEXT, content TEXT, created_at TEXT)")
     conn.executemany(
@@ -201,9 +202,11 @@ def test_an_announcement_dated_before_since_still_sets_the_mode(tmp_path, capsys
         "2026-09-26 09:00:00,000 INFO g: reply_guard action=suppressed kind=refusal\n"
     ), "--events")
     assert "  only.log:2 2026-09-26 09:00:00,000 action=suppressed kind=refusal mode=correct\n" in out
-    assert "Startup-setting lines (mode announced; not guard events): 0\n" in out
-    assert ("  only.log:1 2026-09-20 08:00:00,000 reply_guard=correct "
-            "(dated before --since; not counted;") in out
+    assert ("Startup-setting lines (mode announced; not guard events): 0, plus 1 dated "
+            "before --since (not counted; listed because an event takes its mode from them)\n") in out
+    assert ("  only.log:1 2026-09-20 08:00:00,000 reply_guard=correct voice_workflows=True "
+            "(dated before --since; not counted)\n") in out
+    assert "in force when" not in out
     assert "  (b) startup-setting lines: 0\n" in out
     assert "  dated before --since, not counted above: 1\n" in out
 
@@ -287,9 +290,9 @@ def test_event_fields_are_single_words_cut_at_the_first_non_word_character(tmp_p
     data = json.loads(out)
     assert data["events"] == [
         {"file": "only.log", "line": 1, "timestamp": "2026-09-26 08:00:00,000",
-         "action": "logged", "kind": "refusal", "mode": "?"},
+         "action": "logged", "kind": "refusal", "mode": "?", "mode_conflict": False},
         {"file": "only.log", "line": 2, "timestamp": "2026-09-26 08:00:01",
-         "action": "exempt", "kind": "handoff", "mode": "?"},
+         "action": "exempt", "kind": "handoff", "mode": "?", "mode_conflict": False},
     ]
     assert "SECRET" not in out
 
@@ -370,9 +373,12 @@ def test_every_real_action_format_string_is_matched():
         "reply_guard action=allowed_after_retry kind=%s",
         "reply_guard action=suppressed kind=%s",
     }
+    assert {fmt.split("action=", 1)[1].split(" ", 1)[0] for _p, _l, fmt in formats} == set(
+        audit.KNOWN_ACTIONS) == set(audit.LEGAL_MODES)
     for path, line, fmt in formats:
         action = fmt.split("action=", 1)[1].split(" ", 1)[0]
-        for kind in ("refusal", "handoff"):      # sentence_violation's two kinds
+        for kind in audit.REPLY_KINDS:           # sentence_violation's two kinds
+            assert kind in ("refusal", "handoff")
             logged = f"2026-09-26 09:00:00,000 INFO jarvis.bot.voice_guidance: {fmt % kind}"
             match = audit.GUARD_RE.search(logged)
             assert match is not None, f"{path}:{line} is not matched: {fmt!r}"
@@ -389,9 +395,16 @@ def test_every_reply_guard_log_format_in_the_source_is_a_known_kind(tmp_path):
         ("jarvis/bot/pipeline.py", "reply_guard_correction_deferred_inflight delegations=%d"),
     }
     log = tmp_path / "formats.log"
-    log.write_text("".join(
-        f"2026-09-26 09:00:00,000 INFO x: {fmt.replace('%s', 'log').replace('%d', '1')}\n"
-        for _path, _line, fmt in formats))
+
+    def rendered(fmt: str) -> str:
+        if fmt.startswith("reply_guard action="):
+            return fmt % "refusal"
+        if fmt == "voice_workflows enabled=%s reply_guard=%s":
+            return fmt % (True, "log")
+        return fmt.replace("%s", "x").replace("%d", "1")
+
+    log.write_text("".join(f"2026-09-26 09:00:00,000 INFO x: {rendered(fmt)}\n"
+                           for _path, _line, fmt in formats))
     rec = audit.reconciliation(audit.scan_logs([log], SINCE))
     assert rec["other_reply_guard_lines"] == 0, rec["other_locations"]
     assert rec["guard_events"] == 9
@@ -430,12 +443,27 @@ def test_files_are_read_in_the_order_given_with_per_file_and_total_counts(fx):
     assert forward["guard"] == backward["guard"]
 
 
-def test_rotated_log_names_match_the_default_glob_and_sort_live_log_first(tmp_path):
-    for name in ("bot.launchd.log.2", "bot.launchd.log", "bot.launchd.log.1", "bot.log"):
-        (tmp_path / name).write_text("")
-    # The same expression the --logs default uses on REPO / "logs".
-    assert [p.name for p in sorted(tmp_path.glob("bot.launchd.log*"))] == [
+def test_default_paths_resolve_under_the_repo_and_read_the_live_log_first(
+        tmp_path, capsys, monkeypatch):
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "data").mkdir()
+    line = "2026-09-26 09:00:00,000 INFO g: reply_guard action=logged kind=refusal\n"
+    for name in ("bot.launchd.log.2", "bot.launchd.log", "bot.launchd.log.1",
+                 "bot.log", "admin.launchd.log"):
+        (tmp_path / "logs" / name).write_text(line)
+    _make_db(tmp_path / "data" / "jarvis.db", [])
+    (tmp_path / "logs" / "capability_gaps.jsonl").write_text(json.dumps({
+        "ts": "2026-09-27T14:01:00+00:00", "source": "reply_guard", "kind": "refusal",
+        "agent": None, "text": "SYNTHETIC-GAP-TEXT"}) + "\n")
+    monkeypatch.setattr(audit, "REPO", tmp_path)
+    assert audit.main(["--since", SINCE, "--json"]) == 0      # no --db, --logs or --gaps
+    data = json.loads(capsys.readouterr().out)
+    assert [f["file"] for f in data["files"]] == [
         "bot.launchd.log", "bot.launchd.log.1", "bot.launchd.log.2"]
+    assert [e["file"] for e in data["events"]] == [
+        "bot.launchd.log", "bot.launchd.log.1", "bot.launchd.log.2"]
+    assert data["database"]["assistant_turns"] == 0
+    assert data["capability_gaps"]["count"] == 1
 
 
 def test_a_missing_log_is_skipped_by_default_and_named_in_the_reconciliation(fx, capsys):
@@ -473,7 +501,8 @@ def test_json_is_one_object_with_the_same_facts(fx, capsys):
         {"action": "suppressed", "kind": "refusal", "count": 1},
     ]
     assert data["workflow_injections"] == [{"hook": "user", "name": "missing-tool", "count": 1}]
-    assert data["capability_gaps"] == {"count": 1, "kinds": [
+    assert data["workflow_injections_unrecognised"] == 0
+    assert data["capability_gaps"] == {"count": 1, "unrecognised": 0, "kinds": [
         {"source": "reply_guard", "kind": "refusal", "agent": None, "count": 1}]}
     assert data["first_audio"] is None
     rec = data["reconciliation"]
@@ -484,9 +513,10 @@ def test_json_is_one_object_with_the_same_facts(fx, capsys):
     assert rec["other_locations"] == ["a.log:11"]
     assert rec["note"] == audit.ONLY_EVENTS_SENTENCE
     assert [f["file"] for f in data["files"]] == ["a.log", "b.log"]
-    assert data["files"][0]["mode_before_since"] == {
-        "file": "a.log", "line": 1, "timestamp": "2026-09-20 08:00:00,000", "mode": "log"}
-    assert data["files"][1]["mode_before_since"] is None
+    # a.log:1 is dated before --since and no listed event takes its mode from it.
+    assert data["files"][0]["announcements_before_since"] == []
+    assert data["files"][1]["announcements_before_since"] == []
+    assert rec["default_tally_total"] == 5
     assert data["startup_setting_lines"] == [
         {"file": "a.log", "line": 3, "timestamp": "2026-09-26 09:00:00,100",
          "mode": "log", "voice_workflows_enabled": "True"},
@@ -498,10 +528,10 @@ def test_json_is_one_object_with_the_same_facts(fx, capsys):
     assert data["events_by_mode"] == {"?": 1, "correct": 1, "log": 3}
     assert data["events"][0] == {
         "file": "a.log", "line": 4, "timestamp": "2026-09-26 09:01:00,200",
-        "action": "logged", "kind": "refusal", "mode": "log"}
+        "action": "logged", "kind": "refusal", "mode": "log", "mode_conflict": False}
     assert len(data["events"]) == 5
-    assert all(set(e) == {"file", "line", "timestamp", "action", "kind", "mode"}
-               for e in data["events"])
+    assert all(set(e) == {"file", "line", "timestamp", "action", "kind", "mode",
+                          "mode_conflict"} for e in data["events"])
 
 
 def test_json_carries_no_spoken_or_log_text(fx, capsys):
@@ -512,16 +542,391 @@ def test_json_carries_no_spoken_or_log_text(fx, capsys):
             assert secret not in out
 
 
-# -- read-only ----------------------------------------------------------------
+# -- never modifies its inputs ---------------------------------------------------
 
-def test_no_flag_writes_to_a_log_the_database_or_anywhere_beside_them(fx, capsys):
+def test_inputs_are_never_modified_and_only_sqlite_side_files_may_appear(fx, capsys):
+    """The database is in WAL mode, as jarvis/db.py creates it. Opening a WAL
+    database read-only lets SQLite create <db>-shm and <db>-wal beside it;
+    the script itself changes no byte of the database, the logs or the gaps
+    file and creates nothing else."""
+    conn = sqlite3.connect(fx / "t.db")
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    conn.close()
+    inputs = ("a.log", "b.log", "gaps.jsonl", "t.db")
+    assert sorted(p.name for p in fx.iterdir()) == sorted(inputs)   # no side files yet
+
     def snapshot() -> dict[str, tuple[str, int]]:
-        return {p.name: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
-                for p in sorted(fx.iterdir())}
+        return {name: (hashlib.sha256((fx / name).read_bytes()).hexdigest(),
+                       (fx / name).stat().st_mtime_ns) for name in inputs}
 
     before = snapshot()
     for flags in ((), ("--events",), ("--reconcile",), ("--json",),
                   ("--events", "--reconcile", "--json")):
         _run(capsys, fx, *flags)
-    assert snapshot() == before
-    assert sorted(before) == ["a.log", "b.log", "gaps.jsonl", "t.db"]
+        assert snapshot() == before
+        appeared = {p.name for p in fx.iterdir()} - set(inputs)
+        assert appeared <= {"t.db-shm", "t.db-wal"}
+
+
+# -- carriage returns (F1) -------------------------------------------------------
+
+CR_LOG = (
+    b"2026-09-26 09:00:00,000 INFO p: voice_workflows enabled=True reply_guard=log\r\n"
+    b"2026-09-26 09:01:00,000 INFO g: progress 10%\rprogress 20%\rdone\n"
+    b"2026-09-26 09:02:00,000 INFO g: reply_guard action=logged kind=refusal\r\n"
+    b"2026-09-20 09:03:00,000 INFO x: spinner\rreply_guard action=exempt kind=handoff\n"
+    b"2026-09-26 09:04:00,000 INFO g: reply_guard action=logged kind=handoff"
+    b"\rreply_guard action=suppressed kind=refusal\n"
+)
+ODD_LOG = CR_LOG + (
+    b"2026-09-26 09:05:00,000 INFO g: reply_guard action=mystery kind=refusal\n"
+    + "2026-09-26 09:06:00,000 INFO g: reply_guard action=logged kind=refusal\u00e9\n".encode()
+)
+# Printed by the script at 76646189 for ODD_LOG with an empty database and
+# no gaps file. It read a bare carriage return as a line end and tallied
+# every action=/kind= pair, known or not; the default output still does.
+ODD_DEFAULT_OUTPUT = """\
+Assistant turns since 2026-09-25: 0
+  spoken refusal/hand-off: 0 (0.0 per 100; pre-plan baseline 3.7)
+Reply guard (bot log):
+  exempt                 handoff  1
+  logged                 handoff  1
+  logged                 refusal  1
+  logged                 refusal\u00e9 1
+  mystery                refusal  1
+  suppressed             refusal  1
+Workflow injections (bot log):
+Capability gaps logged: 0
+"""
+
+
+def _lines_split_on_newline_only(data: bytes) -> list[bytes]:
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
+
+
+def _located(scan: dict) -> list[int]:
+    """Line numbers the script reports for one file, all buckets."""
+    return sorted([e["line"] for e in scan["events"]]
+                  + [s["line"] for s in scan["startup"]]
+                  + [o["line"] for o in scan["other"]])
+
+
+def _write_bytes_log(tmp_path: Path, name: str, data: bytes) -> Path:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return path
+
+
+def test_a_bare_carriage_return_does_not_split_a_line(tmp_path):
+    log = _write_bytes_log(tmp_path, "cr.log", CR_LOG)
+    lines = _lines_split_on_newline_only(CR_LOG)
+    numbered = [n for n, line in enumerate(lines, 1) if b"reply_guard" in line]
+    assert len(lines) == 5 and numbered == [1, 3, 4, 5]
+
+    scan = audit.scan_logs([log], "2026-09-01")          # no line is dated before this
+    rec = audit.reconciliation(scan)
+    assert rec["all_reply_guard_lines"] == rec["sum"] == len(numbered) == 4
+    assert _located(scan) == numbered
+    assert [(e["line"], e["action"], e["kind"]) for e in scan["events"]] == [
+        (3, "logged", "refusal"), (4, "exempt", "handoff"), (5, "logged", "handoff")]
+    assert [(s["line"], s["mode"]) for s in scan["startup"]] == [(1, "log")]
+
+    # With the usual --since, line 4 is dated before it and leaves the sum,
+    # not the total.
+    rec = audit.reconciliation(audit.scan_logs([log], SINCE))
+    assert (rec["sum"], rec["excluded_before_since"], rec["all_reply_guard_lines"]) == (3, 1, 4)
+
+    grep = shutil.which("grep")
+    if grep:
+        count = subprocess.run([grep, "-c", "reply_guard", str(log)],
+                               capture_output=True, text=True).stdout.strip()
+        assert int(count) == rec["all_reply_guard_lines"]
+        found = subprocess.run([grep, "-n", "reply_guard", str(log)],
+                               capture_output=True).stdout.split(b"\n")
+        assert [int(row.split(b":", 1)[0]) for row in found if row] == numbered
+
+
+def test_crlf_line_endings_keep_one_line_per_line(tmp_path):
+    data = LOG_B.replace("\n", "\r\n").encode()
+    crlf = _write_bytes_log(tmp_path, "crlf.log", data)
+    plain = _write_bytes_log(tmp_path, "plain.log", LOG_B.encode())
+    lines = _lines_split_on_newline_only(data)
+    numbered = [n for n, line in enumerate(lines, 1) if b"reply_guard" in line]
+    with_crlf, without = audit.scan_logs([crlf], SINCE), audit.scan_logs([plain], SINCE)
+    assert _located(with_crlf) == numbered == [1, 2, 3]
+    assert audit.reconciliation(with_crlf)["all_reply_guard_lines"] == len(numbered)
+    strip = lambda rows: [{k: v for k, v in row.items() if k != "file"} for row in rows]  # noqa: E731
+    assert strip(with_crlf["events"]) == strip(without["events"])
+    assert strip(with_crlf["startup"]) == strip(without["startup"])
+    assert with_crlf["guard"] == without["guard"]
+
+
+def test_default_output_on_carriage_returns_and_unknown_words_is_what_the_old_script_printed(
+        tmp_path, capsys):
+    log = _write_bytes_log(tmp_path, "odd.log", ODD_LOG)
+    db = _make_db(tmp_path / "empty.db", [])
+    argv = ["--since", SINCE, "--db", str(db), "--logs", str(log),
+            "--gaps", str(tmp_path / "absent.jsonl")]
+    assert audit.main(argv) == 0
+    assert capsys.readouterr().out == ODD_DEFAULT_OUTPUT
+
+    # The listing, the reconciliation and the JSON read lines as grep does
+    # and keep only known words, so they can differ from those tallies; the
+    # reconciliation says so.
+    assert audit.main(argv + ["--events"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(ODD_DEFAULT_OUTPUT)
+    added = out[len(ODD_DEFAULT_OUTPUT):]
+    assert "  odd.log:3 2026-09-26 09:02:00,000 action=logged kind=refusal mode=log\n" in added
+    assert "  odd.log:5 2026-09-26 09:04:00,000 action=logged kind=handoff mode=log\n" in added
+    assert "Guard events (bot log, file order): 2\n" in added
+    assert "  (d) other lines containing reply_guard: 2 at odd.log:6, odd.log:7\n" in added
+    assert "  dated before --since, not counted above: 1\n" in added
+    assert "  all lines containing reply_guard: 6 " in added
+    assert '  note: the "Reply guard (bot log)" tallies above total 6' in added
+    assert "mystery" not in added and "\u00e9" not in added and "suppressed" not in added
+
+    assert audit.main(argv + ["--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["guard_tallies"] == [
+        {"action": "logged", "kind": "handoff", "count": 1},
+        {"action": "logged", "kind": "refusal", "count": 1}]
+    assert data["reconciliation"]["default_tally_total"] == 6
+    assert data["reconciliation"]["guard_events"] == 2
+    assert "mystery" not in json.dumps(data, ensure_ascii=False)
+    assert "\u00e9" not in json.dumps(data, ensure_ascii=False)
+
+
+# -- before---since announcements (F3, F8) ----------------------------------------
+
+def test_every_before_since_announcement_an_event_uses_is_listed(tmp_path, capsys):
+    text = (
+        "2026-09-20 08:00:00,000 INFO p: voice_workflows enabled=True reply_guard=correct\n"
+        "reply_guard action=suppressed kind=refusal\n"                 # undated: counted
+        "2026-09-21 08:00:00,000 INFO p: voice_workflows enabled=True reply_guard=log\n"
+        "2026-09-22 08:00:00,000 INFO p: voice_workflows enabled=True reply_guard=correct\n"
+        "2026-09-23 08:00:00,000 INFO p: voice_workflows enabled=False reply_guard=log\n"
+        "2026-09-26 09:00:00,000 INFO g: reply_guard action=logged kind=refusal\n"
+    )
+    out = _empty_db_run(capsys, tmp_path, text, "--events")
+    assert "  only.log:2 - action=suppressed kind=refusal mode=correct\n" in out
+    assert "  only.log:6 2026-09-26 09:00:00,000 action=logged kind=refusal mode=log\n" in out
+    assert ("Startup-setting lines (mode announced; not guard events): 0, plus 2 dated "
+            "before --since (not counted; listed because an event takes its mode from them)\n"
+            "  only.log:1 2026-09-20 08:00:00,000 reply_guard=correct voice_workflows=True "
+            "(dated before --since; not counted)\n"
+            "  only.log:5 2026-09-23 08:00:00,000 reply_guard=log voice_workflows=False "
+            "(dated before --since; not counted)\n"
+            "Reconciliation (") in out
+    assert "in force when" not in out
+    assert "only.log:3 " not in out and "only.log:4 " not in out     # no event uses them
+
+    data = json.loads(_empty_db_run(capsys, tmp_path, text, "--json"))
+    assert [(a["line"], a["mode"], a["voice_workflows_enabled"])
+            for a in data["files"][0]["announcements_before_since"]] == [
+        (1, "correct", "True"), (5, "log", "False")]
+    assert data["startup_setting_lines"] == []
+    assert data["reconciliation"]["startup_setting_lines"] == 0
+    assert data["reconciliation"]["excluded_before_since"] == 4
+
+
+def test_startup_header_count_matches_its_rows_and_rows_follow_file_order(tmp_path, capsys):
+    first = tmp_path / "z-first.log"
+    second = tmp_path / "a-second.log"
+    first.write_text(
+        "2026-09-20 08:00:00,000 INFO p: voice_workflows enabled=True reply_guard=correct\n"
+        "reply_guard action=suppressed kind=refusal\n"
+        "2026-09-26 08:00:00,000 INFO p: voice_workflows enabled=True reply_guard=log\n"
+        "2026-09-27 08:00:00,000 INFO p: voice_workflows enabled=True reply_guard=log\n")
+    second.write_text(
+        "2026-09-28 08:00:00,000 INFO p: voice_workflows enabled=True reply_guard=correct\n")
+    db = _make_db(tmp_path / "empty.db", [])
+    assert audit.main(["--since", SINCE, "--db", str(db), "--logs", str(first), str(second),
+                       "--gaps", str(tmp_path / "absent.jsonl"), "--reconcile"]) == 0
+    out = capsys.readouterr().out
+    block = out[out.index("Startup-setting lines"):out.index("Reconciliation (")].splitlines()
+    assert block[0] == ("Startup-setting lines (mode announced; not guard events): 3, plus 1 "
+                        "dated before --since (not counted; listed because an event takes its "
+                        "mode from them)")
+    rows = block[1:]
+    assert [row.split()[0] for row in rows] == [
+        "z-first.log:1", "z-first.log:3", "z-first.log:4", "a-second.log:1"]
+    counted = [row for row in rows if "not counted" not in row]
+    assert len(counted) == 3 and len(rows) - len(counted) == 1
+    assert "  (b) startup-setting lines: 3\n" in out
+
+
+# -- known words only (F5) ---------------------------------------------------------
+
+def test_unknown_long_or_non_ascii_words_go_to_other_and_are_never_echoed(tmp_path, capsys):
+    text = (
+        "2026-09-26 09:00:00,000 INFO g: reply_guard action=logged kind=refusal\u00e9\n"
+        f"2026-09-26 09:00:01,000 INFO g: reply_guard action={'a' * 5000} kind=refusal\n"
+        "2026-09-26 09:00:02,000 INFO p: voice_workflows enabled=Maybe reply_guard=log\n"
+        "2026-09-26 09:00:03,000 INFO p: voice_workflows enabled=True reply_guard=verbose\n"
+        "2026-09-26 09:00:04,000 INFO g: reply_guard action=logged kind=refusal\n"
+    )
+    out = _empty_db_run(capsys, tmp_path, text, "--events")
+    added = out[out.index("Guard events ("):]
+    for word in ("\u00e9", "aaaa", "Maybe", "verbose"):
+        assert word not in added
+    assert max(len(row) for row in added.splitlines()) < 300
+    assert "Guard events (bot log, file order): 1\n" in added
+    # The two malformed announcements set no mode.
+    assert "  only.log:5 2026-09-26 09:00:04,000 action=logged kind=refusal mode=?\n" in added
+    assert ("  (d) other lines containing reply_guard: 4 at "
+            "only.log:1, only.log:2, only.log:3, only.log:4\n") in added
+    assert "  (b) startup-setting lines: 0\n" in added
+
+    raw = _empty_db_run(capsys, tmp_path, text, "--json")
+    assert len(raw) < 5000
+    data = json.loads(raw)
+    flat = json.dumps(data, ensure_ascii=False)
+    for word in ("\u00e9", "aaaa", "Maybe", "verbose"):
+        assert word not in flat
+    assert data["guard_tallies"] == [{"action": "logged", "kind": "refusal", "count": 1}]
+    assert {e["action"] for e in data["events"]} <= set(audit.KNOWN_ACTIONS)
+    assert {e["kind"] for e in data["events"]} <= set(audit.REPLY_KINDS)
+
+
+def test_the_timestamp_is_ascii_digits_only_and_capped(tmp_path, capsys):
+    text = (
+        # full-width digits throughout: no stamp is shown
+        "\uff12\uff10\uff12\uff16-\uff10\uff19-\uff12\uff16 \uff10\uff19:\uff10\uff10:"
+        "\uff10\uff10 INFO g: reply_guard action=logged kind=refusal\n"
+        # ASCII date, full-width time: the date alone
+        "2026-09-26 \uff10\uff19:\uff10\uff10:\uff10\uff10 INFO g: reply_guard action=logged kind=refusal\n"
+        # Arabic-Indic digits in the fraction: cut before it
+        "2026-09-26 09:00:00,\u0661\u0662\u0663 INFO g: reply_guard action=logged kind=refusal\n"
+        # a very long fraction: capped
+        f"2026-09-26 09:00:00,{'1234567890' * 50} INFO g: reply_guard action=logged kind=refusal\n"
+    )
+    data = json.loads(_empty_db_run(capsys, tmp_path, text, "--json"))
+    stamps = [e["timestamp"] for e in data["events"]]
+    assert stamps == ["-", "2026-09-26", "2026-09-26 09:00:00", "2026-09-26 09:00:00,123456"]
+    assert all(stamp.isascii() and len(stamp) <= audit.STAMP_MAX_CHARS for stamp in stamps)
+    out = _empty_db_run(capsys, tmp_path, text, "--events")
+    assert out[out.index("Guard events ("):].isascii()
+
+
+def test_json_keeps_only_plain_words_from_the_gaps_file_and_injection_lines(tmp_path, capsys):
+    log = tmp_path / "only.log"
+    log.write_text(
+        "2026-09-26 09:00:00,000 INFO v: voice_workflow_injected hook=user name=missing-tool\n"
+        "2026-09-26 09:00:01,000 INFO v: voice_workflow_injected hook=user name=caf\u00e9\n"
+        f"2026-09-26 09:00:02,000 INFO v: voice_workflow_injected hook=user name={'n' * 500}\n")
+    gaps = tmp_path / "gaps.jsonl"
+    gaps.write_text(
+        json.dumps({"ts": "2026-09-27T00:00:00+00:00", "source": "reply_guard",
+                    "kind": "refusal", "agent": None, "text": "SYNTHETIC-GAP-TEXT"}) + "\n"
+        + json.dumps({"ts": "2026-09-27T00:00:01+00:00", "source": "free text SECRET-SOURCE",
+                      "kind": "refusal", "agent": "x", "text": "SYNTHETIC-GAP-TEXT"}) + "\n")
+    db = _make_db(tmp_path / "empty.db", [])
+    assert audit.main(["--since", SINCE, "--db", str(db), "--logs", str(log),
+                       "--gaps", str(gaps), "--json"]) == 0
+    raw = capsys.readouterr().out
+    data = json.loads(raw)
+    assert data["workflow_injections"] == [{"hook": "user", "name": "missing-tool", "count": 1}]
+    assert data["workflow_injections_unrecognised"] == 2
+    assert data["capability_gaps"] == {"count": 2, "unrecognised": 1, "kinds": [
+        {"source": "reply_guard", "kind": "refusal", "agent": None, "count": 1}]}
+    assert "SECRET" not in raw and "caf" not in raw and "nnnn" not in raw
+
+
+# -- impossible action and mode pairs (F12) ------------------------------------------
+
+def test_an_action_the_guard_cannot_write_under_the_announced_mode_is_flagged(tmp_path, capsys):
+    stamp = "2026-09-26 09:00:00,000 INFO"
+    text = "".join(f"{stamp} {body}\n" for body in (
+        "g: reply_guard action=logged kind=refusal",                         # 1  mode=?
+        "p: voice_workflows enabled=True reply_guard=off",                   # 2
+        "g: reply_guard action=exempt kind=refusal",                         # 3  !mode
+        "p: voice_workflows enabled=True reply_guard=log",                   # 4
+        "g: reply_guard action=logged kind=refusal",                         # 5
+        "g: reply_guard action=exempt kind=handoff",                         # 6
+        "g: reply_guard action=exempt_explicit_ask kind=handoff",            # 7
+        "g: reply_guard action=suppressed kind=refusal",                     # 8  !mode
+        "g: reply_guard action=allowed_after_retry kind=refusal",            # 9  !mode
+        "g: reply_guard action=suppressed_then_delegated kind=handoff",      # 10 !mode
+        "p: voice_workflows enabled=True reply_guard=correct",               # 11
+        "g: reply_guard action=logged kind=refusal",                         # 12 !mode
+        "g: reply_guard action=suppressed kind=refusal",                     # 13
+        "g: reply_guard action=allowed_after_retry kind=refusal",            # 14
+        "g: reply_guard action=suppressed_then_delegated kind=handoff",      # 15
+        "g: reply_guard action=exempt kind=refusal",                         # 16
+        "g: reply_guard action=exempt_explicit_ask kind=handoff",            # 17
+    ))
+    data = json.loads(_empty_db_run(capsys, tmp_path, text, "--json"))
+    assert [e["line"] for e in data["events"] if e["mode_conflict"]] == [3, 8, 9, 10, 12]
+    assert data["reconciliation"]["mode_conflicts"] == 5
+
+    out = _empty_db_run(capsys, tmp_path, text, "--events")
+    listing = out[out.index("Guard events ("):out.index("Startup-setting lines")].splitlines()
+    flagged = [row.split()[0] for row in listing if row.endswith(" !mode")]
+    assert flagged == [f"only.log:{n}" for n in (3, 8, 9, 10, 12)]
+    assert f"  only.log:3 {stamp[:23]} action=exempt kind=refusal mode=off !mode" in listing
+    assert f"  only.log:1 {stamp[:23]} action=logged kind=refusal mode=?" in listing
+    assert sum(row.startswith("  !mode: 5 of these events") for row in listing) == 1
+
+
+def test_no_marker_or_explanation_when_every_pair_is_possible(fx, capsys):
+    assert "!mode" not in _run(capsys, fx, "--events")
+    assert json.loads(_run(capsys, fx, "--json"))["reconciliation"]["mode_conflicts"] == 0
+
+
+def test_legal_modes_follow_the_branches_in_the_guard_source():
+    """LEGAL_MODES is read off _should_suppress and Orchestrator.chat. If
+    the order of those branches changes, re-derive it."""
+    assert audit.LEGAL_MODES == {
+        "exempt": ("log", "correct"), "exempt_explicit_ask": ("log", "correct"),
+        "logged": ("log",), "suppressed": ("correct",),
+        "allowed_after_retry": ("correct",), "suppressed_then_delegated": ("correct",)}
+    assert set(audit.GUARD_MODES) == {"off", "log", "correct"}
+    guidance = (REPO / "jarvis/bot/voice_guidance.py").read_text(encoding="utf-8")
+    body = guidance[guidance.index("def _should_suppress"):guidance.index("def _request_correction")]
+    order = [body.index(marker) for marker in (
+        '"reply_guard action=exempt kind=%s"',
+        '"reply_guard action=exempt_explicit_ask kind=%s"',
+        'if self._mode == "log":',
+        '"reply_guard action=logged kind=%s"',
+        '"reply_guard action=allowed_after_retry kind=%s"',
+        '"reply_guard action=suppressed kind=%s"')]
+    assert order == sorted(order)
+    assert 'if self._mode == "off" or direction != FrameDirection.DOWNSTREAM:' in guidance
+    supervisor = (REPO / "jarvis/agents/supervisor.py").read_text(encoding="utf-8")
+    order = [supervisor.index(marker) for marker in (
+        'if self._guard_mode != "off" and not is_capability_question(user_text):',
+        'if violations and self._guard_mode == "log":',
+        '"reply_guard action=logged kind=%s"',
+        "elif violations:",
+        '"reply_guard action=suppressed kind=%s"',
+        '"reply_guard action=allowed_after_retry kind=%s"')]
+    assert order == sorted(order)
+
+
+# -- documentation (F4, F10, F2) ------------------------------------------------------
+
+def test_docstring_names_every_echoed_field_and_the_side_file_caveat():
+    doc = " ".join(audit.__doc__.split())
+    for word in ("action", "kind", "mode", "voice_workflows enabled value"):
+        assert word in doc
+    assert "-shm" in doc and "-wal" in doc
+    assert "Never modifies the database, the logs or the gaps file." in doc
+    assert "Read-only." not in audit.__doc__
+
+
+def test_help_carries_the_privacy_reconciliation_and_side_file_notes(capsys):
+    with pytest.raises(SystemExit) as stop:
+        audit.main(["--help"])
+    assert stop.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "grep -c reply_guard" in text
+    assert "Only (a) are guard events" in text
+    assert "no other text from a log line" in text
+    assert "Never modifies the database, the logs or the gaps file." in text
+    assert "-shm" in text and "-wal" in text
+    assert "omits the stored sentences and gap texts" in text
+    assert "always includes the events and the reconciliation" in text

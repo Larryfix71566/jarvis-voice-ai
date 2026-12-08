@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Voice guard audit — MORTIMER_VOICE_WORKFLOWS_PLAN.md §7 T4/T5.
 
-Read-only. Answers three questions for a period:
+Never modifies the database, the logs or the gaps file. SQLite itself may
+create `-shm` and `-wal` files beside a WAL-mode database when it is
+opened read-only. Answers three questions for a period:
   1. How many assistant turns that reached Larry still contain a refusal or
      hand-off sentence (conversations table, same detector as the guard)?
   2. What did the hooks and the guard do (bot log lines)?
@@ -21,19 +23,36 @@ the same single pass over the logs:
     --events     after the tallies, list every guard event (file, line,
                  timestamp, action, kind, announced mode), the
                  startup-setting lines and the reconciliation block
-    --reconcile  the reconciliation block and startup-setting lines only
-    --json       the same facts as one JSON object and nothing else
+    --reconcile  the startup-setting lines and the reconciliation block
+    --json       the same facts as one JSON object and nothing else; it
+                 always includes the events and the reconciliation
 
 A plain `grep reply_guard` on the bot log also matches lines that are
-not guard events. The reconciliation block counts each kind so its sum
-can be checked against that grep. The listings print only the file name,
-the line number, the timestamp at the start of the line and the fields
-the guard itself wrote (action, kind, mode); no other text from a log
-line is echoed. --json also leaves out the sentences and gap texts that
-the default text output prints from the database and the gaps file.
+not guard events. The reconciliation block counts each kind of line so
+its total can be checked against `grep -c reply_guard`.
+
+What the listing, the reconciliation and the JSON echo from a log line:
+the file name, the line number, the timestamp at the start of the line
+(ASCII digits and separators, at most 26 characters), and four words the
+bot itself wrote, each only when it is one of the known values: action,
+kind, mode and the voice_workflows enabled value (True or False). No
+other text from a log line is echoed. A `reply_guard` line with any other
+word in one of those places is counted under (d) and located by file and
+line only. --json also omits the stored sentences and gap texts that the
+default text output prints, and keeps a word from the gaps file or a
+workflow-injection line only when it is a plain ASCII identifier.
+
+The default tallies ("Reply guard (bot log)") are not held to the
+known-values rule: they print every action= kind= pair as they always
+have, and they read a bare carriage return as a line end, as Python's
+text mode does. The listing, the reconciliation and the JSON end a line
+only at a newline, as grep does, so their line numbers are grep's. When
+the two disagree the reconciliation says so.
 
 --logs takes file paths (default: logs/bot.launchd.log*, sorted by name).
 Files are read in the order given; the announced mode is tracked per file.
+An event is marked `!mode` when the guard cannot write its action under
+the mode announced before it in the same file.
 """
 
 from __future__ import annotations
@@ -51,17 +70,19 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from jarvis.voice_workflows import reply_violations  # noqa: E402
+from jarvis.voice_workflows import GUARD_MODES, REPLY_KINDS, reply_violations  # noqa: E402
 
 # Pre-plan corpus, 2026-08-12 .. 2026-09-24 (plan §1): 75 of 2,013
 # assistant turns contained a refusal or hand-off sentence.
 BASELINE_PER_100 = 75 / 2013 * 100
 BASELINE_FIRST_AUDIO_P50_MS = 969
 
-# Every logging format string in the source (next at 76646189) that puts
-# the substring "reply_guard" into a log line. tests/unit/
-# test_voice_guard_audit.py re-reads the source and fails if one appears
-# that none of the three patterns below matches.
+# The logging calls with a literal format string, in jarvis/ and
+# mcp_servers/ (next at 76646189), that put the substring "reply_guard"
+# into a log line. tests/unit/test_voice_guard_audit.py re-reads those
+# calls and fails if one appears that would land in bucket (d). It sees
+# only `logger.<level>("literal", ...)`; any other way of writing such a
+# line is not checked and is counted under (d).
 #
 # (a) guard events, one per sentence the guard judged -> GUARD_RE
 #   jarvis/bot/voice_guidance.py:226  "reply_guard action=suppressed_then_delegated kind=%s"
@@ -79,20 +100,76 @@ BASELINE_FIRST_AUDIO_P50_MS = 969
 #   jarvis/bot/pipeline.py:2238       "reply_guard_correction_deferred_inflight delegations=%d"
 GUARD_RE = re.compile(r"reply_guard action=(\w+) kind=(\w+)")
 STARTUP_RE = re.compile(r"voice_workflows enabled=(\w+) reply_guard=(\w+)")
-DEFERRED_RE = re.compile(r"reply_guard_correction_deferred_inflight delegations=\d+")
+DEFERRED_RE = re.compile(r"reply_guard_correction_deferred_inflight delegations=[0-9]+")
 GUARD_SUBSTRING = "reply_guard"
 HOOK_RE = re.compile(r"voice_workflow_injected hook=(\w+) name=([\w-]+)")
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T]")
-# The stamp shown in the listings: logging's asctime ("2026-09-26
-# 09:01:00,200") or the same with "T" or ".". Digits and separators only.
-STAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[,.]\d{1,6})?")
 TURN_RE = re.compile(r"TURN user_end->first_audio = (\d+)ms")
+
+# The only words the listing, the reconciliation and the JSON echo from a
+# log line. The actions are the six names in the nine (a) format strings
+# above; kinds and modes come from jarvis/voice_workflows.py (REPLY_KINDS,
+# GUARD_MODES); the enabled value is str(bool).
+KNOWN_ACTIONS = ("allowed_after_retry", "exempt", "exempt_explicit_ask", "logged",
+                 "suppressed", "suppressed_then_delegated")
+KNOWN_ENABLED = ("True", "False")
+KNOWN_HOOKS = ("user", "result")
+# The stamp shown in the listings: logging's asctime ("2026-09-26
+# 09:01:00,200") or the same with "T" or ".". ASCII digits and separators
+# only, and never longer than STAMP_MAX_CHARS.
+STAMP_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[,.][0-9]{1,6})?")
+DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?=[ T])")
+STAMP_MAX_CHARS = 26
+MINUTE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}")
+SAFE_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 UNKNOWN_MODE = "?"
+
+# The modes under which the guard can write each action:
+#   jarvis/bot/voice_guidance.py:191      mode "off" passes every frame through; no event
+#   jarvis/bot/voice_guidance.py:258-263  exempt and exempt_explicit_ask return before the
+#                                         mode is read: log or correct
+#   jarvis/bot/voice_guidance.py:264-266  logged, then return, only when the mode is "log"
+#   jarvis/bot/voice_guidance.py:267-276  allowed_after_retry and suppressed are past that
+#                                         return: correct only
+#   jarvis/bot/voice_guidance.py:222-226  suppressed_then_delegated needs the suppression
+#                                         set at line 275: correct only
+#   jarvis/agents/supervisor.py:232       the guard is skipped when the mode is "off"
+#   jarvis/agents/supervisor.py:242-243   logged only when the mode is "log"
+#   jarvis/agents/supervisor.py:244-255   suppressed and allowed_after_retry otherwise
+LEGAL_MODES = {
+    "exempt": ("log", "correct"),
+    "exempt_explicit_ask": ("log", "correct"),
+    "logged": ("log",),
+    "suppressed": ("correct",),
+    "allowed_after_retry": ("correct",),
+    "suppressed_then_delegated": ("correct",),
+}
+MODE_CONFLICT_MARK = "!mode"
 ONLY_EVENTS_SENTENCE = (
     "Only (a) are guard events: (b) announce the configured mode when a "
     "pipeline is built, (c) record a correction note held back during a "
     "delegation, and (d) are formats this script does not recognise."
 )
+HELP_NOTES = """\
+Never modifies the database, the logs or the gaps file. SQLite itself may
+create -shm and -wal files beside a WAL-mode database when it is opened
+read-only.
+
+Reconciliation (--events, --reconcile, --json): a plain grep for
+reply_guard also matches lines that are not guard events. The block counts
+(a) guard event lines, (b) startup-setting lines, (c) deferred-correction
+lines and (d) other lines containing reply_guard, their sum, the lines
+dated before --since, and the grand total, which is what
+grep -c reply_guard counts over the files read. """ + ONLY_EVENTS_SENTENCE + """
+
+Privacy: the listing, the reconciliation and the JSON echo the file name,
+the line number, the timestamp at the start of the line, and the action,
+kind, mode and voice_workflows enabled value when each is a known value;
+no other text from a log line. --json also omits the stored sentences and
+gap texts. The default text output still prints the stored sentences, the
+gap texts and every action/kind pair, as it always has.
+"""
 
 
 def spoken_violations(db: Path, since: str) -> tuple[int, list[tuple[int, str, str, str]]]:
@@ -112,11 +189,8 @@ def spoken_violations(db: Path, since: str) -> tuple[int, list[tuple[int, str, s
 
 def _stamp(line: str) -> str:
     """The timestamp exactly as it starts the line, a bare date, or "-"."""
-    m = STAMP_RE.match(line)
-    if m:
-        return m.group(0)
-    m = TS_RE.match(line)
-    return m.group(1) if m else "-"
+    m = STAMP_RE.match(line) or DATE_RE.match(line)
+    return m.group(0) if m else "-"
 
 
 def _labels(paths: list[Path]) -> list[str]:
@@ -125,72 +199,133 @@ def _labels(paths: list[Path]) -> list[str]:
     return [p.name if names[p.name] == 1 else str(p) for p in paths]
 
 
-def scan_logs(log_paths: list[Path], since: str) -> dict:
-    """One read-only pass over the logs, in the order given.
+def _safe_word(value: object) -> str | None:
+    """`value` when it is a short plain ASCII identifier, else None."""
+    return value if isinstance(value, str) and SAFE_WORD_RE.fullmatch(value) else None
 
-    The date filter is the one the tallies have always used: a line that
+
+def _default_pieces(line: str) -> list[str]:
+    """`line` as the default tallies have always read it.
+
+    They read the logs in Python's text mode, which also ends a line at a
+    bare carriage return. The files are now read with newline="\\n", so
+    that reading is rebuilt here for the tallies alone.
+    """
+    if "\r" not in line:
+        return [line]
+    body = line[:-1] if line.endswith("\n") else line
+    if body.endswith("\r"):
+        body = body[:-1]
+    return body.split("\r")
+
+
+def _tally_default(piece: str, since: str, guard: Counter, hooks: Counter) -> None:
+    """The default tallies, exactly as before: any action/kind pair counts."""
+    ts = TS_RE.match(piece)
+    if ts and ts.group(1) < since:
+        return
+    m = GUARD_RE.search(piece)
+    if m:
+        guard[(m.group(1), m.group(2))] += 1
+        return
+    m = HOOK_RE.search(piece)
+    if m:
+        hooks[(m.group(1), m.group(2))] += 1
+
+
+def _classify(line: str) -> tuple:
+    """Which of the four buckets a line containing "reply_guard" is in.
+
+    ("event", action, kind), ("startup", enabled, mode), ("deferred",) or
+    ("other",). A word outside the known values makes the line "other".
+    """
+    m = GUARD_RE.search(line)
+    if m:
+        if m.group(1) in KNOWN_ACTIONS and m.group(2) in REPLY_KINDS:
+            return ("event", m.group(1), m.group(2))
+        return ("other",)
+    m = STARTUP_RE.search(line)
+    if m:
+        if m.group(1) in KNOWN_ENABLED and m.group(2) in GUARD_MODES:
+            return ("startup", m.group(1), m.group(2))
+        return ("other",)
+    if DEFERRED_RE.search(line):
+        return ("deferred",)
+    return ("other",)
+
+
+def scan_logs(log_paths: list[Path], since: str) -> dict:
+    """One pass over the logs, in the order given; nothing is written.
+
+    A line ends at "\\n" only, so line numbers and counts are grep's. The
+    date filter is the one the tallies have always used: a line that
     starts YYYY-MM-DD and is dated before `since` is skipped; a line with
     no date at its start is always counted. A skipped startup-setting
-    line still sets the mode in force for the events after it.
+    line still sets the mode for the events after it, and is kept when an
+    event takes its mode from it.
     """
     guard, hooks = Counter(), Counter()
     events: list[dict] = []
     startup: list[dict] = []
     other: list[dict] = []
     files: list[dict] = []
+    startup_rows: list[list[dict]] = []     # per file: counted and kept rows, by line
     for path, label in zip(log_paths, _labels(log_paths)):
         if not path.exists():
             files.append({"file": label, "missing": True})
+            startup_rows.append([])
             continue
         counts = {"guard_events": 0, "startup_setting_lines": 0,
                   "deferred_correction_lines": 0, "other_reply_guard_lines": 0,
                   "excluded_before_since": 0}
         mode = UNKNOWN_MODE
-        carried = None      # last startup-setting line dated before `since`
-        with path.open(errors="replace") as fh:
+        source = None       # the before-`since` announcement `mode` came from, if any
+        kept: list[dict] = []
+        rows: list[dict] = []
+        with path.open(errors="replace", newline="\n") as fh:
             for number, line in enumerate(fh, 1):
-                ts = TS_RE.match(line)
-                if ts and ts.group(1) < since:
-                    if GUARD_SUBSTRING in line:
-                        counts["excluded_before_since"] += 1
-                        m = None if GUARD_RE.search(line) else STARTUP_RE.search(line)
-                        if m:
-                            mode = m.group(2)
-                            carried = {"file": label, "line": number,
-                                       "timestamp": _stamp(line), "mode": mode}
-                    continue
-                m = GUARD_RE.search(line)
-                if m:
-                    guard[(m.group(1), m.group(2))] += 1
-                    counts["guard_events"] += 1
-                    events.append({"file": label, "line": number,
-                                   "timestamp": _stamp(line),
-                                   "action": m.group(1), "kind": m.group(2),
-                                   "mode": mode})
-                    continue
-                m = HOOK_RE.search(line)
-                if m:
-                    hooks[(m.group(1), m.group(2))] += 1
+                for piece in _default_pieces(line):
+                    _tally_default(piece, since, guard, hooks)
                 if GUARD_SUBSTRING not in line:
                     continue
-                m = STARTUP_RE.search(line)
-                if m:
-                    mode = m.group(2)
+                found = _classify(line)
+                ts = TS_RE.match(line)
+                if ts and ts.group(1) < since:
+                    counts["excluded_before_since"] += 1
+                    if found[0] == "startup":
+                        mode = found[2]
+                        source = {"file": label, "line": number, "timestamp": _stamp(line),
+                                  "mode": mode, "voice_workflows_enabled": found[1]}
+                    continue
+                if found[0] == "event":
+                    counts["guard_events"] += 1
+                    events.append({
+                        "file": label, "line": number, "timestamp": _stamp(line),
+                        "action": found[1], "kind": found[2], "mode": mode,
+                        "mode_conflict": (mode != UNKNOWN_MODE
+                                          and mode not in LEGAL_MODES[found[1]])})
+                    if source is not None and all(source is not k for k in kept):
+                        kept.append(source)
+                        rows.append(dict(source, counted=False))
+                elif found[0] == "startup":
+                    mode, source = found[2], None
                     counts["startup_setting_lines"] += 1
-                    startup.append({"file": label, "line": number,
-                                    "timestamp": _stamp(line), "mode": mode,
-                                    "voice_workflows_enabled": m.group(1)})
-                elif DEFERRED_RE.search(line):
+                    row = {"file": label, "line": number, "timestamp": _stamp(line),
+                           "mode": mode, "voice_workflows_enabled": found[1]}
+                    startup.append(row)
+                    rows.append(dict(row, counted=True))
+                elif found[0] == "deferred":
                     counts["deferred_correction_lines"] += 1
                 else:
                     counts["other_reply_guard_lines"] += 1
                     other.append({"file": label, "line": number})
         entry = {"file": label, "missing": False}
         entry.update(counts)
-        entry["mode_before_since"] = carried
+        entry["announcements_before_since"] = kept
         files.append(entry)
-    return {"guard": guard, "hooks": hooks, "events": events,
-            "startup": startup, "other": other, "files": files}
+        startup_rows.append(sorted(rows, key=lambda r: r["line"]))
+    return {"guard": guard, "hooks": hooks, "events": events, "startup": startup,
+            "other": other, "files": files, "startup_rows": startup_rows}
 
 
 def log_counts(log_paths: list[Path], since: str) -> tuple[Counter, Counter]:
@@ -202,6 +337,10 @@ RECONCILE_KEYS = ("guard_events", "startup_setting_lines",
                   "deferred_correction_lines", "other_reply_guard_lines")
 
 
+def event_tallies(scan: dict) -> Counter:
+    return Counter((e["action"], e["kind"]) for e in scan["events"])
+
+
 def reconciliation(scan: dict) -> dict:
     present = [f for f in scan["files"] if not f["missing"]]
     out = {key: sum(f[key] for f in present) for key in RECONCILE_KEYS}
@@ -209,6 +348,9 @@ def reconciliation(scan: dict) -> dict:
     out["excluded_before_since"] = sum(f["excluded_before_since"] for f in present)
     out["all_reply_guard_lines"] = out["sum"] + out["excluded_before_since"]
     out["other_locations"] = [f"{o['file']}:{o['line']}" for o in scan["other"]]
+    out["mode_conflicts"] = sum(e["mode_conflict"] for e in scan["events"])
+    out["default_tally_total"] = sum(scan["guard"].values())
+    out["default_tallies_match_events"] = scan["guard"] == event_tallies(scan)
     out["note"] = ONLY_EVENTS_SENTENCE
     return out
 
@@ -220,28 +362,34 @@ def events_by_mode(scan: dict) -> dict:
 def render_events(scan: dict) -> list[str]:
     lines = [f"Guard events (bot log, file order): {len(scan['events'])}"]
     for e in scan["events"]:
+        mark = f" {MODE_CONFLICT_MARK}" if e["mode_conflict"] else ""
         lines.append(f"  {e['file']}:{e['line']} {e['timestamp']} "
-                     f"action={e['action']} kind={e['kind']} mode={e['mode']}")
+                     f"action={e['action']} kind={e['kind']} mode={e['mode']}{mark}")
     by_mode = events_by_mode(scan)
     if by_mode:
         lines.append("  by announced mode: "
                      + ", ".join(f"mode={m} {n}" for m, n in by_mode.items()))
+    conflicts = sum(e["mode_conflict"] for e in scan["events"])
+    if conflicts:
+        lines.append(f"  {MODE_CONFLICT_MARK}: {conflicts} of these events carry an action "
+                     f"the guard does not write under the mode announced before them in "
+                     f"the same file (LEGAL_MODES in this script).")
     return lines
 
 
 def render_reconciliation(scan: dict, since: str) -> list[str]:
     rec = reconciliation(scan)
+    kept = sum(not row["counted"] for rows in scan["startup_rows"] for row in rows)
+    extra = (f", plus {kept} dated before --since (not counted; listed because an "
+             f"event takes its mode from them)") if kept else ""
     lines = [f"Startup-setting lines (mode announced; not guard events): "
-             f"{len(scan['startup'])}"]
-    for f in scan["files"]:
-        carried = None if f["missing"] else f["mode_before_since"]
-        if carried:
-            lines.append(f"  {carried['file']}:{carried['line']} {carried['timestamp']} "
-                         f"reply_guard={carried['mode']} (dated before --since; "
-                         f"not counted; in force when the counted lines begin)")
-    for s in scan["startup"]:
-        lines.append(f"  {s['file']}:{s['line']} {s['timestamp']} "
-                     f"reply_guard={s['mode']} voice_workflows={s['voice_workflows_enabled']}")
+             f"{len(scan['startup'])}{extra}"]
+    for rows in scan["startup_rows"]:       # per file, in the order the files were given
+        for row in rows:
+            tail = "" if row["counted"] else " (dated before --since; not counted)"
+            lines.append(f"  {row['file']}:{row['line']} {row['timestamp']} "
+                         f"reply_guard={row['mode']} "
+                         f"voice_workflows={row['voice_workflows_enabled']}{tail}")
     lines.append(f'Reconciliation (lines containing "reply_guard", since {since}):')
     width = max([len("total")] + [len(f["file"]) for f in scan["files"]])
     lines.append(f"  {'file':<{width}}  events  startup  deferred  other  sum  before-since")
@@ -268,6 +416,11 @@ def render_reconciliation(scan: dict, since: str) -> list[str]:
     lines.append(f"  dated before --since, not counted above: {rec['excluded_before_since']}")
     lines.append(f"  all lines containing reply_guard: {rec['all_reply_guard_lines']} "
                  f"(what grep -c reply_guard counts over the files read)")
+    if not rec["default_tallies_match_events"]:
+        lines.append(f'  note: the "Reply guard (bot log)" tallies above total '
+                     f"{rec['default_tally_total']} and differ from (a): they count every "
+                     f"action/kind pair, known or not, and read a bare carriage return as "
+                     f"a line end, as they always have.")
     lines.append(ONLY_EVENTS_SENTENCE)
     return lines
 
@@ -306,7 +459,8 @@ def first_audio_p50(log: Path, after: int) -> tuple[int, float | None]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=HELP_NOTES,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", required=True, help="YYYY-MM-DD (UTC for the database)")
     ap.add_argument("--db", type=Path, default=REPO / "data" / "jarvis.db")
     ap.add_argument("--logs", type=Path, nargs="*",
@@ -320,7 +474,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="also print the startup-setting lines and the "
                          "reconciliation block")
     ap.add_argument("--json", action="store_true",
-                    help="print the same facts as one JSON object and nothing else")
+                    help="print one JSON object and nothing else; it always includes "
+                         "the events and the reconciliation and omits the stored "
+                         "sentences and gap texts")
     args = ap.parse_args(argv)
 
     def print(*values: object) -> None:      # --json prints one object, at the end
@@ -368,8 +524,20 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
 
     if args.json:
-        # No sentence, gap text or log text: ids, times, counts and the
-        # guard's own fields only.
+        # No sentence, gap text or log text: ids, times, counts and known
+        # or plainly-shaped words only.
+        injections, injections_odd = [], 0
+        for (hook, name), n in sorted(hooks.items()):
+            if hook in KNOWN_HOOKS and _safe_word(name):
+                injections.append({"hook": hook, "name": name, "count": n})
+            else:
+                injections_odd += n
+        gap_kinds, gaps_odd = [], 0
+        for (source, kind, agent), n in kinds.most_common():
+            if _safe_word(source) and _safe_word(kind) and (agent is None or _safe_word(agent)):
+                gap_kinds.append({"source": source, "kind": kind, "agent": agent, "count": n})
+            else:
+                gaps_odd += n
         builtins.print(json.dumps({
             "since": args.since,
             "database": {
@@ -377,18 +545,16 @@ def main(argv: list[str] | None = None) -> int:
                 "spoken_violations": len(hits),
                 "per_100": round(rate, 1),
                 "baseline_per_100": round(BASELINE_PER_100, 1),
-                "rows": [{"id": row_id, "created": created, "kind": kind}
+                "rows": [{"id": row_id if isinstance(row_id, int) else None,
+                          "created": created if MINUTE_RE.fullmatch(str(created)) else None,
+                          "kind": kind if kind in REPLY_KINDS else None}
                          for row_id, created, kind, _sentence in hits],
             },
             "guard_tallies": [{"action": action, "kind": kind, "count": n}
-                              for (action, kind), n in sorted(guard.items())],
-            "workflow_injections": [{"hook": hook, "name": name, "count": n}
-                                    for (hook, name), n in sorted(hooks.items())],
-            "capability_gaps": {
-                "count": n_gaps,
-                "kinds": [{"source": source, "kind": kind, "agent": agent, "count": n}
-                          for (source, kind, agent), n in kinds.most_common()],
-            },
+                              for (action, kind), n in sorted(event_tallies(scan).items())],
+            "workflow_injections": injections,
+            "workflow_injections_unrecognised": injections_odd,
+            "capability_gaps": {"count": n_gaps, "unrecognised": gaps_odd, "kinds": gap_kinds},
             "first_audio": first_audio,
             "files": scan["files"],
             "reconciliation": reconciliation(scan),

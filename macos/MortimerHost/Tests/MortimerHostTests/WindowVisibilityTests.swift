@@ -185,11 +185,16 @@ final class WindowVisibilityTests: XCTestCase {
             failure += " flagsNow=\(fixtureFlags(window)) onSpace=\(window.isOnActiveSpace) "
             failure += windowCensus(fixture: window)
             print(failure)
-            var history = "VISIBILITY_WAIT_TRACE phase=\(phase)"
-            history += " flags=H(app hidden)V(isVisible)O(unoccluded)M(miniaturized)A(app active): "
-            history += trace.joined(separator: " | ")
-            print(history)
         }
+        // Printed on every run, pass or fail: three passing hosted runs put
+        // the initial show at 2.3 to 3.0 s of its 3 s bound, with the observer
+        // reporting visible, then not visible, then visible again ~2 s later.
+        // The sample flags (A in particular) say whether that gap is the app's
+        // activation or the window itself.
+        var history = "VISIBILITY_WAIT_TRACE phase=\(phase) settled=\(settled)"
+        history += " flags=H(app hidden)V(isVisible)O(unoccluded)M(miniaturized)A(app active): "
+        history += trace.joined(separator: " | ")
+        print(history)
         XCTAssertTrue(settled, "The owned fixture must settle visibly within the original three-second bound [\(outcome)]")
     }
 
