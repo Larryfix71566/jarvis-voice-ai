@@ -283,8 +283,11 @@ extension DisplayContentView {
             if let card = block.brief { BriefCardView(card: card) }
         case .roadmap:
             if let snapshot = block.roadmap {
-                // Read-only typed snapshot. Interactive filtering still belongs
-                // to the legacy RoadmapView / console-action contract.
+                // Read-only typed snapshot, for surfaces with no workspace
+                // result (Output tab, a bare display panel) and for a roadmap
+                // block inside a larger composed answer. A roadmap result in
+                // the result pane goes to the interactive RoadmapView instead
+                // (`DisplayPayload.isInteractiveRoadmap`).
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(snapshot.issues, id: \.self) { Text($0).font(.caption) }
                     ForEach(snapshot.cards) { card in
