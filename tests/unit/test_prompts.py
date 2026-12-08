@@ -972,8 +972,8 @@ def test_no_stray_placeholders_in_either_personality(personality):
 FORMAL_TEMPLATE_SHA256 = "95c2de0eb9d1abbbdf54e071aa1863d688b724d5d44a736bb6b6f63c8d15b5b4"
 FORMAL_TEMPLATE_CHARS = 12730
 
-# TONE_PLAYFUL was 1,399 characters after the 2026-12-08 scope edit (1,345 after 2026-12-07, 1,133 before);
-# the ceiling is that plus 10%. The paragraph rides on every voice turn, so
+# TONE_PLAYFUL is 1,399 characters after the 2026-12-08 scope edit (1,345
+# after 2026-12-07, 1,133 before); the ceiling is 1,345 plus 10%, unchanged. The paragraph rides on every voice turn, so
 # raising this number needs a deliberate decision, not a bigger number in the
 # same commit that adds the words.
 MAX_TONE_PLAYFUL_CHARS = 1479
