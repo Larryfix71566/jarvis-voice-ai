@@ -348,7 +348,13 @@ class DesignedVoiceEngine:
                             raise RuntimeError(f"qwen3-tts returned {rate} Hz, expected {SAMPLE_RATE}")
                         audio = np.array(result.audio, dtype=np.float32).reshape(-1)
                         if effect is None:
-                            put("chunk", (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+                            # A zero-length result must not become a chunk: the
+                            # HTTP layer sends 200 on the first chunk whatever
+                            # its length, and a 200 with no audio is silence the
+                            # bot cannot tell from success. With no chunk at
+                            # all it answers 500 and the bot falls back.
+                            if len(audio):
+                                put("chunk", (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
                         elif len(audio):
                             has_source_audio = True
                             for pcm in effect.feed(audio):

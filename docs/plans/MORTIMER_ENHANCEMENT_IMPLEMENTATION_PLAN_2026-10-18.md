@@ -165,6 +165,67 @@ cancellation, long-running work, context transfer, idle session billing and
 private-mode boundaries. Cloud frontend audio is ineligible for private finance
 or mail by default even when the backend is local.
 
+### 3.2.1 Model Watch candidate intake and sandbox comparisons
+
+**Requested roadmap addition (Larry, 2026-12-07).** A meaningful, verified
+finding from WS-41 or Mortimer Model Watch can nominate a candidate for the
+existing P1/P2/P5 sequence. This is planned testing, not an executed benchmark
+or a new harness. Deduplicate model/runtime/quantization and evidence revision
+against previous evaluations; reuse a receipt only when its exact configuration,
+conditions and applicable criterion match. An alert proposes a test and does
+not initiate downloads, model calls, installation, benchmarks or pipeline edits.
+
+**Current-policy precedence.** Follow ROADMAP §5.1 over historical defaults in
+this plan and its October appendices. Qualify the actual chosen Mac without
+assuming current chip/RAM or requiring a Mac mini purchase. Preserve the
+accepted local Jarvis-style voice and hands-free behavior. Financial, email
+and personal content remains local, including derived content and every
+processing/output/fallback path; the historical private cloud exception in
+§5.2 is not available for this testing. Use synthetic inputs and stub mutating
+tools. Public comparison cases may use only already-authorized provider routes
+and budgets, with no direct Anthropic/OpenAI API billing or paid fallback.
+
+| Planned comparison | Required measurements / negative cases | Existing phase and responsibility |
+|---|---|---|
+| Baseline and reproducibility | Exact source/build, requested and resolved model, runtime/quantization/assets, hardware/RAM, prompt/schema/corpus hashes, warm/cold/cache/context/concurrency and isolation evidence. Unknown deployed identity remains unknown. | WS-27 P1/P2/P5; evaluation protocol §3–4. |
+| Voice latency and interaction | Paired p50/p95 speech-end to first useful audible response, with acknowledgments separate; ASR, route, first-audio and playback timing; cold starts, noisy/accented speech, pauses/corrections, barge-in, cancellation and late results. | WS-27 comparison; WS-43/44 retain voice instrumentation and implementation. |
+| Routing accuracy and task scores | Same held-out synthetic intents, tool/argument oracles, ambiguity, multi-intent requests, schema validity, clarification/abstention, task identity, wrong/unauthorized calls and fallback. Include deterministic shortcuts as a baseline and score each bounded Qwen decision family separately. | WS-27 P2/P5; WS-42 decision contract and WS-05 host policy remain authoritative. |
+| Local feasibility and reliability | Combined router + ASR + TTS + app/context/cache peak memory, swap/thermal behavior, bounded concurrency, sustained operation, offline viability and unavailable/overloaded runtime. Preserve the applicable three-day observation gate from ROADMAP §5.1. | WS-27 P5; local runbook §6. No hardware purchase or production relocation implied. |
+| Privacy and failure isolation | Synthetic canaries and observed network/sink behavior through capture, dispatch, retries, errors, results, history/memory, logs/caches and notifications; no private egress/cloud fallback, duplicate writes or post-cancel effects. No real private records. | WS-27 proof; WS-01/05/40 preserve the governing boundaries. |
+| Voice quality and candidate decision | Keep the accepted local TTS fixed during routing/LLM comparisons. For TTS changes reuse WS-44's existing blind A/B work; broader stack/listening trials follow the existing paired protocol. Retain the incumbent or report inconclusive when evidence does not justify a gain. | WS-44 owns TTS quality work; WS-27 owns matched candidate evaluation. No duplicate A/B tool. |
+| Daily Brief evidence handoff | Candidate/version and evidence date; comparable baseline/candidate figures, sample counts/uncertainty, quality/resource tradeoffs and suggested next test. Distinguish published measurements, executed Mortimer results, estimates and unknowns. | WS-41 source; WS-13 plan §R.0g.1 owns report import/section/delivery. Generation is not a native-delivery receipt. |
+
+**Trial design and scorecard.** Reuse the evaluation protocol's
+[reproducibility record](MORTIMER_VOICE_EVALUATION_PROTOCOL_2026-10-18.md#3-reproducibility-record),
+[corpus/oracles](MORTIMER_VOICE_EVALUATION_PROTOCOL_2026-10-18.md#5-corpus-and-executable-oracles-to-implement),
+[staged run counts and analysis](MORTIMER_VOICE_EVALUATION_PROTOCOL_2026-10-18.md#6-staged-run-counts-and-analysis)
+and [hard gates/decision](MORTIMER_VOICE_EVALUATION_PROTOCOL_2026-10-18.md#7-hard-gates-proposed-targets-and-decision),
+plus the [local qualification matrix](MORTIMER_PRIVATE_LOCAL_MODEL_RUNBOOK_2026-10-18.md#6-test-matrix-and-release-gates).
+Use separate development, screening and held-out cases, paired/interleaved
+trials and case-level uncertainty. Fix sample sizes, resource/run caps and any
+proposed non-inferiority/material-gain targets before held-out evaluation.
+Existing approved backend limits retain their original measurement definition;
+the appendix's additional proposed targets and trial counts remain proposals,
+not automatic watch/adoption thresholds. Keep failed/timeout cases in outcome
+denominators and retain raw samples, artifacts and exclusion reasons.
+
+For each task family, report sample counts, correct outcomes, invalid arguments,
+critical misroutes, clarification/abstention, failures/timeouts, p50/p95 and
+resource load for both incumbent and candidate. Identify which tasks qualify
+for local use, which retain their current route, and which remain inconclusive.
+An aggregate score cannot hide a failed privacy, authority or quality gate.
+No result in this amendment is measured.
+
+**Sequence and handoff.** Verify source evidence and current baseline; reuse
+existing isolation/oracle tests; screen eligible candidates; run the paired
+held-out, concurrent-load and required sustained checks; then record a bounded
+recommendation. Preserve current WS-44 voice work, WS-42's single decision
+interface, WS-05's provider policy and WS-13's single brief. New implementation
+or execution still needs the matching scope and existing authorization; any
+adoption requires an exact-build review and Larry's explicit pipeline decision.
+A recommendation or source benchmark does not change the live voice/controller,
+close Mac acceptance, or establish native briefing delivery.
+
 ### 3.3 Jev — ON HOLD
 
 Do not integrate, acquire credentials or benchmark Jev until voice optimization
