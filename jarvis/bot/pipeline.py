@@ -165,6 +165,8 @@ from jarvis.bot.typed_request import (
 from jarvis.bot.ui_control import build_ui_control_tool
 from jarvis.bot.ui_control import ui_control_enabled as ui_control_flag_enabled
 from jarvis.bot.usage_watcher import UsageMetricsObserver
+from jarvis.bot.delegation_ack import ACK_RESPONSE, LocalAcknowledgement, local_ack_enabled
+from jarvis.prompts import LOCAL_ACK_GUIDANCE
 from jarvis.bot.providers import build_tts, tts_usage_labels, tts_voice_changeable
 from jarvis.bot.route_status import voice_routes_message
 from jarvis.bot.voice_switch import (
@@ -258,6 +260,7 @@ class ForegroundRequests:
         self.input_chars = 0
         self.input_overflow = False
         self.input_identity: tuple[str, str] | None = None
+        self.local_ack: LocalAcknowledgement | None = None
         self.sequence = 0
         self.current: ForegroundRequest | None = None
         self.previous_weather_intent: WeatherIntent | None = None
@@ -438,6 +441,8 @@ class ForegroundRequests:
                 # repeated injected text cannot mint a second foreground token.
                 self.input_identity = None
                 self.parts = []; self.input_chars = 0
+                if self.local_ack is not None:
+                    await self.local_ack.accept(request, boundary["content"])
                 await self.announce(request, "started")
         # Even a later continuation of an old context keeps its old token.
         frame.metadata[_FOREGROUND_FRAME_KEY] = request
@@ -594,6 +599,13 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
 def request_bound_service(service_class, requests: ForegroundRequests):
     """Keep provider/model construction unchanged; scope its real frame call."""
     class RequestBoundService(service_class):
+        async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+            if requests.local_ack is not None and isinstance(frame, LLMFullResponseStartFrame):
+                request = _foreground_request.get()
+                if request is not None and request.sequence == requests.local_ack.acknowledged_sequence:
+                    frame.metadata[ACK_RESPONSE] = True
+            return await super().push_frame(frame, direction)
+
         async def run_function_calls(self, calls):
             # Pipecat's event handlers run in detached tasks. Binding there
             # races its function runner; do this synchronously before the
@@ -1993,6 +2005,10 @@ def build_pipeline(
         fast_path=fast_path_on,
     )
 
+    if local_ack_enabled(settings):
+        runtime.foreground_requests.local_ack = LocalAcknowledgement()
+        system_prompt += "\n\n" + LOCAL_ACK_GUIDANCE
+
     # Phase 4 Rev 3.4 Stage A2 — see memory_stats above. Logged with the
     # assembled prompt's own size so the memory half can be read against
     # the whole cached prefix in one line.
@@ -2329,6 +2345,7 @@ def build_pipeline(
         llm,
         reply_guard,
         transcript,
+        *([runtime.foreground_requests.local_ack] if runtime.foreground_requests.local_ack else []),
         tts,
         transport.output(),
         aggregators.assistant(),
