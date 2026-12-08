@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-44, WS-45]
-prs: []
+prs: [464]
 ---
 # WS-44: the plain designed voice no longer answers 200 with no audio; CI runs the Full Isolation tests
 
