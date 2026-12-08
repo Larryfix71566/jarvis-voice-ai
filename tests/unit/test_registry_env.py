@@ -77,7 +77,6 @@ class TestBridge:
             _env_file=None,
             openai_api_key="test-placeholder",
             deepgram_api_key="test-placeholder",
-            elevenlabs_api_key="test-placeholder",
             jarvis_timezone="Pacific/Auckland",
         )
         monkeypatch.setattr(cfg, "load_settings", lambda: settings)

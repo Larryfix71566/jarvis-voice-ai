@@ -5,8 +5,8 @@ variable from §6.1, plus the `${VAR}` expansion helper used by
 `SkillRegistry` when loading config/mcp_servers.yaml (§6.3).
 
 Validation rules (locked by the plan):
-- Missing DEEPGRAM_API_KEY or ELEVENLABS_API_KEY -> startup error listing
-  exactly which are missing. (OPENAI_API_KEY is retired, 2026-11-23.)
+- Missing DEEPGRAM_API_KEY -> startup error naming it. (OPENAI_API_KEY is
+  retired, 2026-11-23. Text-to-speech is local and needs no key, 2026-12.)
 - Missing TAVILY_API_KEY -> warning only (mcp-web degraded mode).
 - JARVIS_TIMEZONE must be a valid IANA name.
 """
@@ -20,6 +20,7 @@ import warnings
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from jarvis.bot.providers import DEFAULT_LOCAL_TTS_VOICE, DEFAULT_TTS_PROVIDER
 from jarvis.urls import DEFAULT_BOT_URL
 
 logger = logging.getLogger(__name__)
@@ -27,21 +28,14 @@ logger = logging.getLogger(__name__)
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-REQUIRED_ENV_VARS = ("DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")  # ELEVENLABS key: see _required_env_vars()
+REQUIRED_ENV_VARS = ("DEEPGRAM_API_KEY",)
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 
 
 def _required_env_vars() -> tuple[str, ...]:
-    """REQUIRED_ENV_VARS minus the ElevenLabs key when TTS is local (WS-44)."""
-    from jarvis.bot.providers import TTSConfigError, tts_provider
-
-    try:
-        provider = tts_provider()
-    except TTSConfigError:
-        return REQUIRED_ENV_VARS
-    return tuple(n for n in REQUIRED_ENV_VARS
-                 if n != "ELEVENLABS_API_KEY" or provider == "elevenlabs")
+    """The keys startup needs. Text-to-speech is local (WS-44): it has none."""
+    return REQUIRED_ENV_VARS
 
 
 def expand_env_vars(value: str) -> str:
@@ -77,11 +71,12 @@ class Settings(BaseSettings):
 
     # Speech
     deepgram_api_key: str
-    # WS-44: required only while JARVIS_TTS_PROVIDER is elevenlabs (the
-    # default); jarvis/bot/providers.py decides, these are raw values.
-    elevenlabs_api_key: str | None = None
-    jarvis_tts_provider: str = "elevenlabs"
-    jarvis_local_tts_voice: str | None = None
+    # WS-44: text-to-speech is the local speech service; there is no TTS
+    # credential. jarvis/bot/providers.py decides, these are raw values
+    # (provider: kokoro or designed). An old .env line for the removed cloud
+    # TTS key is ignored (extra="ignore" above).
+    jarvis_tts_provider: str = DEFAULT_TTS_PROVIDER
+    jarvis_local_tts_voice: str | None = DEFAULT_LOCAL_TTS_VOICE
     jarvis_local_tts_url: str | None = None
 
     @model_validator(mode="after")
@@ -434,7 +429,7 @@ def bridge_settings_to_env(settings=None) -> None:
         logger.warning("settings_env_bridge_degraded error_type=%s",
                        type(exc).__name__[:64])
 
-    # Settings validation FAILS without OPENAI/DEEPGRAM/ELEVENLABS keys —
+    # Settings validation FAILS without its required keys (DEEPGRAM today) —
     # none of which this function needs. Left there, a fresh checkout or a
     # CI run gets no bridge at all and children see the literal ${VAR}
     # again: the original bug, surviving in a different form. Read the three

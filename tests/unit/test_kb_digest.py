@@ -43,7 +43,7 @@ class _FakeAsyncClient:
 
 def _settings(**overrides):
     base = dict(
-        openai_api_key="k", deepgram_api_key="k", elevenlabs_api_key="k",
+        openai_api_key="k", deepgram_api_key="k",
     )
     base.update(overrides)
     return Settings(_env_file=None, **base)

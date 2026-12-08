@@ -410,7 +410,7 @@ class TestParallelDelegation:
         from jarvis.config import Settings
 
         default_settings = Settings(
-            openai_api_key="x", deepgram_api_key="x", elevenlabs_api_key="x"
+            openai_api_key="x", deepgram_api_key="x"
         )
         assert (
             DEFAULT_MAX_PARALLEL_DELEGATIONS

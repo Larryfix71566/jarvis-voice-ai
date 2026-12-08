@@ -22,10 +22,6 @@ class DeepgramFluxSTTService:
     pass
 
 
-class ElevenLabsTTSService:
-    pass
-
-
 class LocalSpeechTTSService:
     def __init__(self, base_url="http://127.0.0.1:7863", voice="bm_daniel"):
         self._base_url = base_url
@@ -62,7 +58,7 @@ class TestPlaceForUrl:
 
     @pytest.mark.parametrize("url", [
         "https://api.deepgram.com", "https://api.saygm.com/v1", "https://8.8.8.8",
-        "wss://api.elevenlabs.io/v1",
+        "wss://api.deepgram.com/v1/listen",
     ])
     def test_public_address_is_cloud(self, url):
         assert place_for_url(url) == (CLOUD, False)
@@ -80,9 +76,9 @@ class TestSpeechPart:
         assert speech_part(DeepgramFluxSTTService()) == {
             "where": CLOUD, "on_this_mac": False, "provider": "Deepgram", "detail": None}
 
-    def test_elevenlabs_is_cloud(self):
-        part = speech_part(ElevenLabsTTSService())
-        assert (part["where"], part["provider"]) == (CLOUD, "ElevenLabs")
+    def test_deepgram_is_the_only_cloud_speech_service_known(self):
+        """Speech out is local only (WS-44): no cloud TTS class is in the table."""
+        assert route_status._CLOUD_SERVICES == {"DeepgramFluxSTTService": "Deepgram"}
 
     def test_local_speech_on_loopback_is_this_mac_and_names_the_voice(self):
         assert speech_part(LocalSpeechTTSService()) == {
@@ -180,8 +176,11 @@ class TestMessage:
             "Voice: Kokoro (bm_daniel), on this Mac")
 
     def test_all_cloud(self):
+        """The speech client pointed at a public address is reported as
+        cloud: where it runs is read from its URL, never assumed local."""
         message = voice_routes_message(
-            stt=DeepgramFluxSTTService(), voice_route=SUBSCRIPTION, tts=ElevenLabsTTSService())
+            stt=DeepgramFluxSTTService(), voice_route=SUBSCRIPTION,
+            tts=LocalSpeechTTSService(base_url="https://speech.example.com"))
         assert message["summary"] == "Hearing, thinking and voice in the cloud"
 
     def test_unknown_parts_are_said_not_hidden(self):
@@ -215,7 +214,7 @@ class TestMessage:
 
         monkeypatch.setattr(route_status, "thinking_part", boom)
         message = voice_routes_message(
-            stt=DeepgramFluxSTTService(), voice_route=SUBSCRIPTION, tts=ElevenLabsTTSService())
+            stt=DeepgramFluxSTTService(), voice_route=SUBSCRIPTION, tts=LocalSpeechTTSService())
         assert message["thinking"]["where"] == UNKNOWN
         assert message["hearing"]["where"] == CLOUD
 

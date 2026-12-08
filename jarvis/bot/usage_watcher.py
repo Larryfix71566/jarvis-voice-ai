@@ -68,6 +68,7 @@ from pipecat.metrics.metrics import LLMUsageMetricsData, TTSUsageMetricsData
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection
 
+from jarvis.bot.providers import KOKORO_MODEL_LABEL
 from jarvis.usage_ledger import record_call
 
 logger = logging.getLogger(__name__)
@@ -100,8 +101,8 @@ class UsageMetricsObserver(BaseObserver):
         provider: str,
         session_id: str,
         default_model: str = "unknown",
-        tts_provider: str = "elevenlabs",
-        tts_default_model: str = "eleven_flash_v2_5",
+        tts_provider: str = "local",
+        tts_default_model: str = KOKORO_MODEL_LABEL,
     ) -> None:
         super().__init__()
         self._rung = rung
@@ -138,8 +139,8 @@ class UsageMetricsObserver(BaseObserver):
             if isinstance(item, TTSUsageMetricsData):
                 # MORTIMER_SESSION_MISSES_PLAN.md S2 — one ledger row per TTS
                 # submission; value is len(text) of exactly what was sent
-                # (pipecat frame_processor_metrics.py:187-188), which is
-                # what ElevenLabs bills. Dedup by frame id above applies.
+                # (pipecat frame_processor_metrics.py:187-188), the unit a
+                # per-character TTS price uses. Dedup by frame id above applies.
                 try:
                     record_call(
                         rung="tts",

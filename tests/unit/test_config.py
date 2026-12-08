@@ -7,7 +7,7 @@ import pytest
 
 from jarvis.config import expand_env_vars, load_settings
 
-REQUIRED = ("DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")
+REQUIRED = ("DEEPGRAM_API_KEY",)
 
 
 @pytest.fixture
@@ -32,7 +32,6 @@ def _set_required(monkeypatch):
 
 
 def test_missing_required_key_raises_and_lists_it(clean_env):
-    clean_env.setenv("ELEVENLABS_API_KEY", "x")
     with pytest.raises(RuntimeError, match="DEEPGRAM_API_KEY"):
         load_settings(env_file=None)
 
@@ -47,11 +46,41 @@ def test_openai_api_key_is_not_required(clean_env):
     assert not hasattr(settings, "openai_base_url")
 
 
-def test_missing_multiple_required_keys_all_listed(clean_env):
+def test_only_the_speech_to_text_key_is_required(clean_env):
+    """Text-to-speech is local (WS-44): the missing-keys hint names the
+    Deepgram key and no TTS key."""
+    from jarvis.config import REQUIRED_ENV_VARS
+
+    assert REQUIRED_ENV_VARS == ("DEEPGRAM_API_KEY",)
     with pytest.raises(RuntimeError) as excinfo:
         load_settings(env_file=None)
-    assert "DEEPGRAM_API_KEY" in str(excinfo.value)
-    assert "ELEVENLABS_API_KEY" in str(excinfo.value)
+    assert "Missing required environment variables: DEEPGRAM_API_KEY." in str(excinfo.value)
+
+
+def test_tts_defaults_to_local_kokoro_with_no_tts_settings(clean_env):
+    _set_required(clean_env)
+    clean_env.setenv("TAVILY_API_KEY", "tvly-test")
+    settings = load_settings(env_file=None)
+    assert settings.jarvis_tts_provider == "kokoro"
+    assert settings.jarvis_local_tts_voice == "bm_daniel"
+
+
+def test_removed_tts_provider_value_is_a_configuration_error(clean_env):
+    _set_required(clean_env)
+    clean_env.setenv("JARVIS_TTS_PROVIDER", "elevenlabs")
+    with pytest.raises(RuntimeError, match="ElevenLabs was removed.*kokoro or designed"):
+        load_settings(env_file=None)
+
+
+def test_old_tts_key_in_the_environment_is_ignored(clean_env):
+    """A vault or shell that still supplies the removed key must not stop
+    startup, and nothing reads it."""
+    _set_required(clean_env)
+    clean_env.setenv("TAVILY_API_KEY", "tvly-test")
+    clean_env.setenv("ELEVENLABS_API_KEY", "left-over")
+    settings = load_settings(env_file=None)
+    assert not hasattr(settings, "elevenlabs_api_key")
+    assert settings.jarvis_tts_provider == "kokoro"
 
 
 def test_bad_timezone_raises(clean_env):

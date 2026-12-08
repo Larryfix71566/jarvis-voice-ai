@@ -403,7 +403,7 @@ async def actual_developer_sdk_unit(tmp_path, monkeypatch):
     client = AsyncOpenAI(api_key='unit', base_url='https://unit.example/v1',
                         http_client=httpx.AsyncClient(transport=httpx.MockTransport(sdk_transport)))
     settings = Settings(_env_file=None, openai_api_key='unit', deepgram_api_key='unit',
-        elevenlabs_api_key='unit', openai_model=model, jarvis_procedures_enabled=False,
+        openai_model=model, jarvis_procedures_enabled=False,
         jarvis_model_routing_enabled=False, jarvis_runlog_enabled=True)
     async with storage_scope(db_path=tmp_path / 'actual-private.db', costs_db_path=tmp_path / 'actual-costs.db'):
         connection = get_conn()
