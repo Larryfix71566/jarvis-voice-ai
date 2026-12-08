@@ -325,6 +325,86 @@ async def test_http_503_warm_and_health(tmp_path):
         comb.shutdown()
 
 
+# An empty model result on the plain designed voice (no output effect) used to
+# reach the HTTP layer as a zero-length chunk: 200 with no audio, which the bot
+# cannot tell from success, so nothing was spoken and no fallback ran.
+
+EMPTY_RESULTS = [[Res([])], [Res([]), Res([])]]
+EMPTY_IDS = ["one-empty-result", "only-empty-results"]
+
+
+@pytest.mark.parametrize("chunks", EMPTY_RESULTS, ids=EMPTY_IDS)
+async def test_empty_results_yield_no_chunk(tmp_path, chunks):
+    eng, model, _ = make_engine(tmp_path, model=FakeModel(chunks=chunks))
+    try:
+        eng.warm("designed:jarvis")
+        await wait_state(eng, "designed:jarvis", "ready")
+        assert await collect(eng.stream("x", "designed:jarvis", 1.0)) == []
+        assert model.pulled == len(chunks)
+    finally:
+        eng.shutdown()
+
+
+@pytest.mark.parametrize("chunks", EMPTY_RESULTS, ids=EMPTY_IDS)
+async def test_http_empty_results_refuse_instead_of_silent_200(tmp_path, chunks):
+    eng, _, _ = make_engine(tmp_path, model=FakeModel(chunks=chunks))
+    comb = ms.CombinedEngine(FakeKokoro(), eng)
+    c = await _client(comb)
+    try:
+        eng.warm("designed:jarvis")
+        await wait_state(eng, "designed:jarvis", "ready")
+        r = await c.post("/synthesize", json={"text": "hi", "voice": "designed:jarvis"})
+        assert r.status == 500
+        assert "no audio" in (await r.json())["error"]
+        # the fallback voice the bot asks for next still answers
+        r = await c.post("/synthesize", json={"text": "hi", "voice": "bm_a"})
+        assert r.status == 200 and await r.read() == b"\x01\x00" * 4
+    finally:
+        await c.close()
+        comb.shutdown()
+
+
+async def test_http_empty_results_around_audio_send_only_the_audio(tmp_path):
+    model = FakeModel(chunks=[Res([]), Res([0.0, 0.5, -0.5]), Res([])])
+    eng, _, _ = make_engine(tmp_path, model=model)
+    c = await _client(ms.CombinedEngine(FakeKokoro(), eng))
+    try:
+        eng.warm("designed:jarvis")
+        await wait_state(eng, "designed:jarvis", "ready")
+        r = await c.post("/synthesize", json={"text": "hi", "voice": "designed:jarvis"})
+        assert r.status == 200
+        assert np.frombuffer(await r.read(), dtype=np.int16).tolist() == [0, 16383, -16383]
+    finally:
+        await c.close()
+        eng.shutdown()
+
+
+async def test_bot_client_falls_back_when_the_designed_voice_is_empty(tmp_path):
+    """Across the real boundary: the bot's own client against this service."""
+    pytest.importorskip("pipecat")
+    from pipecat.frames.frames import ErrorFrame, TTSAudioRawFrame
+
+    from jarvis.bot.local_tts import LocalSpeechTTSService
+
+    eng, _, _ = make_engine(tmp_path, model=FakeModel(chunks=[Res([])]))
+    kokoro = FakeKokoro()
+    c = await _client(ms.CombinedEngine(kokoro, eng))
+    try:
+        eng.warm("designed:jarvis")
+        await wait_state(eng, "designed:jarvis", "ready")
+        svc = LocalSpeechTTSService(base_url=str(c.make_url("")), voice="designed:jarvis",
+                                    fallback_voice="bm_a", engine_label="Designed")
+        svc._sample_rate = 24000  # normally set by the StartFrame
+        frames = [f async for f in svc.run_tts("Hello.", "ctx")]
+        audio = b"".join(f.audio for f in frames if isinstance(f, TTSAudioRawFrame))
+        assert audio == b"\x01\x00" * 4            # the Kokoro fallback spoke
+        assert [call[1] for call in kokoro.calls] == ["bm_a"]
+        assert not [f for f in frames if isinstance(f, ErrorFrame)]
+    finally:
+        await c.close()
+        eng.shutdown()
+
+
 @pytest.mark.parametrize("body", [{"voice": "nope"}, {}, {"voice": ""}, ["x"]])
 async def test_warm_bad_requests_400(body):
     c = await _client(FakeKokoro())
