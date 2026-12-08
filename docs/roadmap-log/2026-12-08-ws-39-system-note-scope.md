@@ -2,7 +2,7 @@
 date: 2026-12-08
 system: claude
 rows: [WS-39]
-prs: []
+prs: [485]
 ---
 # WS-39: the "[system] note" tone line is narrowed to what §5.1 covers
 
