@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-17, WS-35, WS-37, WS-45]
-prs: []
+prs: [466]
 ---
 # 2026-12-07: claim for the Interface and visualization leftovers (Claude)
 
