@@ -2,7 +2,7 @@
 date: 2026-12-06
 system: codex
 rows: [WS-20]
-prs: []
+prs: [460]
 ---
 
 # Approved programme consolidation
