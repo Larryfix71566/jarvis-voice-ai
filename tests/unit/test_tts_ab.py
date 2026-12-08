@@ -13,8 +13,10 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -157,6 +159,9 @@ class FakeSpeech:
         self.stall_s = 0.0
         self.trickle: tuple | None = None      # (bytes per piece, seconds between, pieces)
         self.on_synth = None                   # called with the 1-based call number
+        self.health: dict = {"ok": True, "engine": "fake", "sample_rate": 24000}
+        self.health_calls = 0
+        self.raw_reply: bytes | None = None    # sent as the whole answer to /synthesize
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -181,6 +186,10 @@ class FakeSpeech:
                 self.reply(status, json.dumps(body).encode(), "application/json")
 
             def do_GET(self):
+                if self.path == "/health":
+                    fake.health_calls += 1
+                    self.reply_json(200, fake.health)
+                    return
                 fake.other.append("GET " + self.path)
                 self.reply(200, b"\x01\x00" * 30, "application/octet-stream")
 
@@ -208,6 +217,10 @@ class FakeSpeech:
                     fake.on_synth(call)
                 if fake.stall_s:
                     fake.stall.wait(fake.stall_s)
+                if fake.raw_reply is not None:
+                    self.wfile.write(fake.raw_reply)
+                    self.close_connection = True
+                    return
                 if fake.redirect_to:
                     self.reply(302, b"", None, {"Location": fake.redirect_to + "/synthesize"})
                     return
@@ -738,12 +751,13 @@ def test_staging_folder_is_private_removed_and_never_printed(tmp_path, monkeypat
     monkeypatch.setattr(ab.tempfile, "mkdtemp", spy)
     out = tmp_path / "run"
     assert folder_run(tmp_path, out, 1) == 0
-    assert len(made) == 1
-    assert made[0].parent == tmp_path and made[0].name.startswith(".tts_ab-")
-    assert not made[0].exists()            # it became --out
+    assert len(made) == 2                  # the up-front probe, then the run's staging folder
+    for folder in made:
+        assert folder.parent == tmp_path and folder.name.startswith(".tts_ab-")
+        assert not folder.exists()         # the probe was removed; the staging folder became --out
     assert no_staging_left(tmp_path)
     text = "".join(capsys.readouterr())
-    assert made[0].name not in text and ".tts_ab" not in text
+    assert all(folder.name not in text for folder in made) and ".tts_ab" not in text
     # The published folder has ordinary permissions, not the staging folder's 0700.
     umask = os.umask(0)
     os.umask(umask)
@@ -752,7 +766,7 @@ def test_staging_folder_is_private_removed_and_never_printed(tmp_path, monkeypat
     made.clear()
     monkeypatch.setattr(ab, "readme_text", lambda *a, **k: (_ for _ in ()).throw(OSError("no")))
     assert folder_run(tmp_path, tmp_path / "run2", 1) == 1
-    assert len(made) == 1 and not made[0].exists()
+    assert len(made) == 2 and not any(folder.exists() for folder in made)
 
 
 def test_rename_that_fails_because_out_reappeared_refuses(tmp_path, monkeypatch, capsys):
@@ -962,8 +976,9 @@ def test_reveal_checks_folder_clips_against_the_recorded_audio_hashes(tmp_path, 
     raw[-1] ^= 0xFF
     victim.write_bytes(bytes(raw))
     (out / "a5.wav").rename(out / "elsewhere.wav")
-    assert ab.main(["--reveal", str(out)]) == 0
+    assert ab.main(["--reveal", str(out)]) == 1  # the results are printed, then the exit says so
     printed = capsys.readouterr().out
+    assert "Mean score by source" in printed
     assert "4 of 6 clips still hold the audio recorded in key.json" in printed
     assert "a2.wav: the audio differs" in printed and "a5.wav: not in the folder" in printed
 
@@ -1023,6 +1038,9 @@ def test_non_loopback_url_refused_without_the_flag(tmp_path, capsys, url):
     ("http://user:secret@localhost:7863", "user name"),
     ("ftp://127.0.0.1", "not a usable"),
     ("127.0.0.1:7863", "not a usable"),
+    ("http://127.0.0.1:7863/?token=secret", "query"),
+    ("http://127.0.0.1:7863/base#secret", "query"),
+    ("http://127.0.0.1:7863?", "query"),
 ])
 def test_malformed_service_url_is_refused_in_one_line(tmp_path, capsys, url, word):
     out = tmp_path / "run"
@@ -1557,6 +1575,229 @@ def test_help_says_what_the_fixes_promise(capsys):
         ab.main(["--help"])
     assert stopped.value.code == 0
     text = " ".join(capsys.readouterr().out.split())
-    for phrase in ("symbolic link", "never removes a folder it did not create", "filename",
-                   "--max-seconds", "--warm-seconds", "CSV UTF-8", "16- or 24-bit PCM"):
+    for phrase in ("symbolic link", "is replaced by the finished run", "filename",
+                   "--max-seconds", "--warm-seconds", "CSV UTF-8", "16- or 24-bit PCM",
+                   "not standing in", "exits 1"):
         assert phrase in text
+    assert "never removes a folder it did not create" not in text  # not true of an empty --out
+
+
+# ---------------------------------------------------------------- re-review (PR #489)
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "tts_ab.py"
+
+
+@pytest.mark.parametrize("flag", ["--timeout", "--max-seconds", "--warm-seconds"])
+@pytest.mark.parametrize("value", ["inf", "1e400", "-inf", "nan", "1e12"])
+def test_l1_limits_that_are_not_sensible_numbers_are_refused(tmp_path, fake, capsys, flag, value):
+    out = tmp_path / "run"
+    assert service_run(tmp_path, out, fake.url, extra=[f"{flag}={value}"]) == 2
+    err = capsys.readouterr().err
+    assert flag in err and "Traceback" not in err and len(err.strip().splitlines()) == 1
+    assert fake.synth == [] and fake.warm == [] and not out.exists()
+
+
+DRIVER = """
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("tts_ab", sys.argv[1])
+ab = importlib.util.module_from_spec(spec); sys.modules["tts_ab"] = ab; spec.loader.exec_module(ab)
+def stuck(*args, **kwargs):          # the clips and the sheet are in the staging folder by now
+    print("WRITING", flush=True)
+    time.sleep(60)
+ab.readme_text = stuck
+raise SystemExit(ab.main(sys.argv[2:]))
+"""
+
+
+@pytest.mark.parametrize("signum, code", [(signal.SIGTERM, 143), (signal.SIGHUP, 129),
+                                          (signal.SIGINT, 130)])
+def test_l2_a_real_signal_while_writing_removes_the_staging_folder(tmp_path, signum, code):
+    make_folder(tmp_path, "alpha", 10)
+    make_folder(tmp_path, "bravo", 50)
+    work = tmp_path / "work"
+    work.mkdir()
+    out = work / "run"
+    process = subprocess.Popen(
+        [sys.executable, "-c", DRIVER, str(SCRIPT), "--out", str(out),
+         "--sentences", str(sentences_file(tmp_path)),
+         "--source", f"alpha=folder:{tmp_path / 'alpha'}",
+         "--source", f"bravo=folder:{tmp_path / 'bravo'}"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        while True:
+            line = process.stdout.readline()
+            assert line, process.stderr.read()
+            if line.strip() == "WRITING":
+                break
+        staged = [p for p in work.iterdir() if p.name.startswith(".tts_ab-")]
+        assert len(staged) == 1 and any(staged[0].glob("a*.wav"))  # really mid-write
+        process.send_signal(signum)
+        _, err = process.communicate(timeout=20)
+    finally:
+        process.kill()
+    assert process.returncode == code
+    assert list(work.iterdir()) == []  # no staging folder, no --out
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_l2_signal_handlers_are_put_back_after_main(tmp_path):
+    def mine(signum, frame):
+        pass
+
+    before = (signal.signal(signal.SIGTERM, mine), signal.signal(signal.SIGHUP, mine))
+    try:
+        assert folder_run(tmp_path, tmp_path / "run", 1) == 0
+        assert signal.getsignal(signal.SIGTERM) is mine and signal.getsignal(signal.SIGHUP) is mine
+    finally:
+        signal.signal(signal.SIGTERM, before[0])
+        signal.signal(signal.SIGHUP, before[1])
+
+
+def test_l3_a_parent_that_cannot_hold_the_run_is_refused_before_any_request(
+        tmp_path, fake, capsys, monkeypatch):
+    def denied(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(ab.tempfile, "mkdtemp", denied)
+    out = tmp_path / "run"
+    assert service_run(tmp_path, out, fake.url) == 2
+    err = capsys.readouterr().err
+    assert "Permission denied" in err and len(err.strip().splitlines()) == 1
+    assert fake.synth == [] and fake.warm == []  # found out before the service was asked
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to a read-only folder")
+def test_l3_a_read_only_parent_is_refused_before_any_request(tmp_path, fake, capsys):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        assert service_run(tmp_path, locked / "run", fake.url) == 2
+        assert fake.synth == [] and fake.warm == []
+    finally:
+        locked.chmod(0o755)
+
+
+def test_l4_out_that_is_the_current_folder_or_above_it_is_refused(tmp_path, capsys, monkeypatch):
+    here = tmp_path / "here"
+    inner = here / "inner"
+    inner.mkdir(parents=True)
+    make_folder(tmp_path, "alpha", 10)
+    make_folder(tmp_path, "bravo", 50)
+    monkeypatch.chdir(here)
+    (inner).rmdir()
+    for spelling in (".", str(here), "../here"):
+        assert folder_run(tmp_path, Path(spelling), 1) == 2
+        err = capsys.readouterr().err
+        assert "not standing in" in err and len(err.strip().splitlines()) == 1
+        assert here.is_dir() and not any(here.iterdir())
+        assert os.stat(".").st_ino == here.stat().st_ino  # the shell's folder is still the real one
+    inner.mkdir()
+    monkeypatch.chdir(inner)
+    for spelling in ("..", str(here)):       # an ancestor of where we stand (non-empty: refused anyway)
+        assert folder_run(tmp_path, Path(spelling), 1) == 2
+    capsys.readouterr()
+    assert folder_run(tmp_path, Path("run"), 1) == 0  # a folder below is fine
+    assert (inner / "run" / "key.json").is_file()
+
+
+def test_l5_bytes_after_the_standard_fmt_fields_do_not_reach_the_clip(tmp_path):
+    originals = [
+        riff([(b"fmt ", fmt_pcm() + SECRET + b"!"), (b"data", SAMPLES)]),            # 16 + extra
+        riff([(b"fmt ", fmt_pcm() + b"\x00\x00"), (b"data", SAMPLES)]),              # 18, cbSize 0
+        riff([(b"fmt ", struct.pack("<HHIIHH", 1, 1, 16000, 0x41424344, 2, 16)),     # odd byte rate
+              (b"data", SAMPLES)]),
+    ]
+    out = tmp_path / "run"
+    assert run_with(tmp_path, originals, out) == 0
+    for file, record in read_key(out)["files"].items():
+        if record["source"] != "alpha":
+            continue
+        written = (out / file).read_bytes()
+        assert written == riff([(b"fmt ", fmt_pcm()), (b"data", SAMPLES)])
+        assert SECRET not in written and b"DCBA" not in written
+        assert record["audio_sha256"] == sha(SAMPLES)
+        assert record["original_sha256"] == sha(originals[record["sentence"] - 1])
+
+
+def test_l5_extensible_fmt_is_written_as_the_canonical_40_bytes(tmp_path):
+    audio = bytes(range(60)) * 2
+    base = fmt_extensible()
+    padded = base[:16] + struct.pack("<H", 22 + len(SECRET)) + base[18:] + SECRET  # cbSize 39
+    out = tmp_path / "run"
+    assert run_with(tmp_path, [riff([(b"fmt ", padded), (b"data", audio)])] * 3, out) == 0
+    for file, record in read_key(out)["files"].items():
+        if record["source"] == "alpha":
+            written = (out / file).read_bytes()
+            assert written == riff([(b"fmt ", base), (b"data", audio)])
+            assert record["audio_sha256"] == sha(audio)
+    with pytest.raises(ab.WavProblem, match="fmt chunk"):
+        ab.parse_wav(riff([(b"fmt ", base[:38]), (b"data", audio)]))
+
+
+def test_l6_reveal_survives_a_terminal_that_cannot_show_the_text(tmp_path):
+    make_folder(tmp_path, "alpha", 10)
+    make_folder(tmp_path, "bravo", 50)
+    (tmp_path / "alpha" / "metrics.json").write_bytes('{"unit": "µs ☃"}'.encode("utf-8"))
+    out = tmp_path / "run"
+    assert folder_run(tmp_path, out, 13) == 0
+    (out / "scores.csv").write_text(
+        "file,score\n" + "".join(f"{f},3\n" for f in read_key(out)["files"]), encoding="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="ascii:strict")
+    done = subprocess.run([sys.executable, str(SCRIPT), "--reveal", str(out)],
+                          env=env, capture_output=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert b'{"unit": "\\xb5s \\u2603"}' in done.stdout
+    assert b"Traceback" not in done.stderr
+
+
+def test_n2_a_voice_that_failed_to_load_is_named_as_failed(tmp_path, fake, capsys):
+    fake.loading_always = True
+    fake.health = {"ok": True, "designed": {"bm_test": "failed: model file\n  missing"}}
+    out = tmp_path / "run"
+    assert service_run(tmp_path, out, fake.url, extra=["--warm-seconds", "0.1"]) == 1
+    err = capsys.readouterr().err
+    assert fake.health_calls == 1
+    assert "failed: model file missing" in err and "--warm-seconds" in err
+    assert len([ln for ln in err.splitlines() if ln.startswith("tts_ab:")]) == 1
+
+
+def test_n2_health_trouble_does_not_change_the_error(tmp_path, fake, capsys):
+    fake.loading_always = True
+    fake.health = {"ok": True, "designed": {"bm_test": "loading"}}
+    assert service_run(tmp_path, tmp_path / "run", fake.url, extra=["--warm-seconds", "0.1"]) == 1
+    err = capsys.readouterr().err
+    assert "HTTP 503" in err and "failed" not in err.replace("failed on sentence", "")
+
+
+def test_n3_a_chunk_id_with_unprintable_bytes_is_shown_escaped(tmp_path, capsys):
+    bad = GOOD + b"\x00\x1bab" + struct.pack("<I", 5000) + b"xx"
+    bad = bad[:4] + struct.pack("<I", len(bad) - 8) + bad[8:]
+    tagged_folder(tmp_path, "alpha", [GOOD, bad, GOOD])
+    assert folder_run(tmp_path, tmp_path / "run", 1) == 2
+    err = capsys.readouterr().err
+    assert "\x00" not in err and "\x1b" not in err
+    assert "\\x00\\x1bab" in err and "truncated" in err
+
+
+def test_n7_a_csv_the_reader_rejects_gets_its_own_message(tmp_path, capsys):
+    hand_made_run(tmp_path)
+    (tmp_path / "scores.csv").write_text("file,score\na1.wav," + "9" * 200000 + "\n", encoding="utf-8")
+    assert ab.main(["--reveal", str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "could not be read as a CSV file" in captured.err and "UTF-8" not in captured.err
+    assert len(captured.err.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize("raw", [
+    b"garbage line one\r\nline two\r\n\r\n",
+    b"HTTP/1.1 500 very\tbad\r\nContent-Type: application/json\r\nContent-Length: 34\r\n"
+    b"Connection: close\r\n\r\n" + b'{"error": "line one\\nline two\\r\\n3"}',
+], ids=["bad-status-line", "newlines-in-error"])
+def test_n8_text_from_the_server_stays_on_one_line(tmp_path, fake, capsys, raw):
+    fake.raw_reply = raw
+    assert service_run(tmp_path, tmp_path / "run", fake.url) == 1
+    err = capsys.readouterr().err
+    lines = [ln for ln in err.splitlines() if not ln.startswith("Speech service:")]
+    assert len(lines) == 1 and lines[0].startswith("tts_ab: source 'alpha' failed on sentence 1")

@@ -19,8 +19,9 @@ Reveal a run, after scoring it:
     python3 scripts/tts_ab.py --reveal ~/tts_ab/run1
 
 A run is built in a private folder beside --out and moved into place only when
-it is complete. A failed or interrupted run leaves nothing behind and never
-removes a folder it did not create.
+it is complete. An existing empty --out is replaced by the finished run. A
+failed or interrupted run leaves nothing behind and leaves an existing empty
+--out as it is.
 
 This script plays no audio, loads no model, and talks to nothing but the local
 speech service. It uses only the standard library, so any Python 3.9 or later
@@ -43,6 +44,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import sys
@@ -70,6 +72,7 @@ SERVICE_CONTENT_TYPE = "application/octet-stream"
 # ready. These states pass on their own; anything else is a real failure.
 LOADING_STATES = ("loading", "cold", "busy")
 STAGING_PREFIX = ".tts_ab-"
+MAX_LIMIT_S = 86400.0         # no time limit may be longer than a day
 KEY_VERSION = 1
 MIN_SCORE, MAX_SCORE = 1, 5
 
@@ -118,11 +121,15 @@ sources (give --source at least twice; NAME is your label, letters, digits, . _ 
 
 the output folder:
   --out must not exist, or must be an empty real folder; a symbolic link is
-  refused, and the folder above it must already exist. The run is built in a
-  private folder beside --out and moved into place only when it is complete.
-  If --out stops being empty in the meantime, the run is discarded and --out is
-  left as it is. A failed or interrupted run leaves nothing behind and never
-  removes a folder it did not create.
+  refused, the folder above it must already exist and be writable, and --out
+  may not be the folder you are in or one above it (name a folder you are not
+  standing in). The run is built in a private folder beside --out and moved
+  into place only when it is complete. An existing empty --out is replaced by
+  the finished run: the empty folder is removed and the run takes its name and
+  permissions. If --out stops being empty in the meantime, the run is discarded
+  and --out is left as it is. A failed or interrupted run (Ctrl-C, a closed
+  terminal window, a kill) removes only its own private folder and leaves an
+  existing empty --out as it is.
 
 time limits, for each request to the speech service:
   --timeout       the longest silence allowed: while connecting, while waiting
@@ -152,6 +159,9 @@ scoring:
   two or more sources share that highest score, the sentence is a tie between
   them and nobody wins it. In a head-to-head pair, equal scores on a sentence
   count as a tie for that pair. Ties are never broken.
+  It then checks each clip that came from a folder against the audio hash in
+  key.json. If a clip is missing or its audio has changed, the results are
+  still printed and --reveal exits 1.
 """
 
 
@@ -167,8 +177,16 @@ class ServiceFailure(Exception):
     """One request to the speech service did not return usable audio."""
 
     def __init__(self, message: str, loading: bool = False):
-        super().__init__(message)
+        super().__init__(" ".join(message.split()))  # server text never breaks the line
         self.loading = loading  # a 503 that says the voice is still loading
+
+
+class Signalled(BaseException):
+    """SIGTERM or SIGHUP arrived. Raised so that clean-up runs as it does for Ctrl-C."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
 
 
 class WavProblem(Exception):
@@ -184,7 +202,7 @@ class Source:
 
 @dataclass(frozen=True)
 class WavAudio:
-    fmt: bytes   # the fmt chunk, verbatim
+    fmt: bytes   # a canonical fmt chunk: 16 bytes for PCM, 40 for extensible PCM
     data: bytes  # the data chunk, verbatim
     channels: int
     rate: int
@@ -238,14 +256,14 @@ def _split_service_url(url: str):
         userinfo = parts.username is not None or parts.password is not None or "@" in parts.netloc
     except ValueError:
         return None
-    return parts.scheme, host, userinfo
+    return parts.scheme, host, userinfo, ("?" in url or "#" in url)
 
 
 def is_loopback_url(url: str) -> bool:
     split = _split_service_url(url)
     if split is None:
         return False
-    scheme, host, _ = split
+    scheme, host = split[0], split[1]
     if scheme not in ("http", "https") or not host:
         return False
     if host.lower() == "localhost":
@@ -263,6 +281,8 @@ def check_service_url(url: str, allow_remote: bool) -> None:
                       f"{DEFAULT_SERVICE_URL}")
     if split[2]:
         raise Refusal("--service-url must not carry a user name or password")
+    if split[3]:
+        raise Refusal("--service-url must not carry a query (?) or a fragment (#)")
     if not allow_remote and not is_loopback_url(url):
         raise Refusal(
             f"--service-url host {split[1]!r} is not this machine (127.0.0.1, ::1 or "
@@ -325,7 +345,7 @@ def parse_wav(raw: bytes) -> WavAudio:
         size = struct.unpack("<I", raw[pos + 4:pos + 8])[0]
         start = pos + 8
         if start + size > len(raw):
-            label = tag.decode("ascii", "replace").strip()
+            label = ascii(tag.decode("latin-1"))  # unprintable bytes are shown escaped
             raise WavProblem(f"is truncated: its {label} chunk says {size} bytes but only "
                              f"{len(raw) - start} are in the file. Export it again.")
         if tag == b"fmt ":
@@ -350,6 +370,9 @@ def parse_wav(raw: bytes) -> WavAudio:
         if fmt[26:40] != _PCM_GUID_TAIL:
             raise WavProblem(f"holds compressed or unknown audio (an unrecognised sub-format). {_CONVERT}")
         code = struct.unpack("<H", fmt[24:26])[0]
+        extensible = fmt[18:24]  # valid bits and channel mask
+    else:
+        extensible = None
     if code == 3:
         raise WavProblem(f"holds floating-point samples. {_CONVERT}")
     if code != 1:
@@ -359,7 +382,14 @@ def parse_wav(raw: bytes) -> WavAudio:
     frames = len(data) // align
     if frames < 1:
         raise WavProblem("holds no audio")
-    return WavAudio(fmt=fmt, data=data, channels=channels, rate=rate, bits=bits, frames=frames)
+    # The fmt chunk is written afresh from the fields read, so that no byte
+    # beyond the standard ones (and nothing odd inside them) reaches a clip.
+    if extensible is None:
+        clean = struct.pack("<HHIIHH", 1, channels, rate, rate * align, align, bits)
+    else:
+        clean = (struct.pack("<HHIIHH", 0xFFFE, channels, rate, rate * align, align, bits)
+                 + struct.pack("<H", 22) + extensible + struct.pack("<H", 1) + _PCM_GUID_TAIL)
+    return WavAudio(fmt=clean, data=data, channels=channels, rate=rate, bits=bits, frames=frames)
 
 
 def _chunk(tag: bytes, body: bytes) -> bytes:
@@ -467,6 +497,20 @@ def warm_voice(opener, base_url: str, voice: str, timeout: float) -> None:
         pass
 
 
+def failed_state(opener, base_url: str, voice: str, timeout: float) -> str | None:
+    """One GET /health: the voice's state if the service says it failed to load.
+    Best effort; any trouble means no extra detail."""
+    try:
+        request = urllib.request.Request(base_url.rstrip("/") + "/health", method="GET")
+        with opener.open(request, timeout=min(timeout, WARM_REQUEST_TIMEOUT_S)) as response:
+            state = json.loads(response.read(200000).decode("utf-8"))["designed"][voice]
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(state, str) and state.startswith("failed"):
+        return " ".join(state.split())[:200]
+    return None
+
+
 def _is_timeout(exc: BaseException) -> bool:
     return isinstance(exc, socket.timeout) or isinstance(getattr(exc, "reason", None), socket.timeout)
 
@@ -555,8 +599,10 @@ def synthesize_when_ready(opener, base_url: str, voice: str, text: str, timeout:
                     on_wait()
             left = warm_seconds - (now - waiting_since)
             if left <= 0:
+                state = failed_state(opener, base_url, voice, timeout)
+                why = f"; the service reports the voice as {state!r}" if state else ""
                 raise ServiceFailure(
-                    f"{exc}; still not ready after {warm_seconds:g} s (--warm-seconds)") from None
+                    f"{exc}; still not ready after {warm_seconds:g} s (--warm-seconds){why}") from None
             time.sleep(min(WARM_POLL_S, left))
 
 
@@ -651,6 +697,23 @@ def check_out(arg: str) -> Path:
                           "exist. Create it first.")
     except OSError as exc:
         raise Refusal(f"cannot use --out {str(out)!r}: {exc}") from None
+    # An existing empty --out is removed and replaced by the run. Doing that to
+    # the folder the shell is in (or one above it) would leave the shell in a
+    # folder that no longer exists.
+    try:
+        here, real = os.path.realpath(os.getcwd()), os.path.realpath(out)
+    except OSError:
+        here = real = None
+    if here is not None and (here == real or here.startswith(real.rstrip(os.sep) + os.sep)):
+        raise Refusal(f"--out {str(out)!r} is the folder you are in, or one above it. "
+                      "Name a folder you are not standing in.")
+    # The run is built beside --out. Find out now, before any request is made,
+    # whether a folder can be created there.
+    try:
+        os.rmdir(tempfile.mkdtemp(dir=str(out.parent), prefix=STAGING_PREFIX))
+    except OSError as exc:
+        raise Refusal(f"cannot create a folder in {str(out.parent)!r}, where the run is built "
+                      f"({exc.strerror or exc}). Choose an --out in a folder you can write to.") from None
     return out
 
 
@@ -689,12 +752,13 @@ def generate(args) -> int:
         raise Refusal("--out DIR is required (or --reveal DIR to score a finished run)")
     sources = parse_sources(args.source or [])
     check_service_url(args.service_url, args.allow_remote)
-    if not args.timeout > 0:
-        raise Refusal("--timeout must be more than 0 seconds")
-    if not args.max_seconds > 0:
-        raise Refusal("--max-seconds must be more than 0 seconds")
-    if not args.warm_seconds >= 0:
-        raise Refusal("--warm-seconds must be 0 or more")
+    for flag, value, least in (("--timeout", args.timeout, "more than 0"),
+                               ("--max-seconds", args.max_seconds, "more than 0"),
+                               ("--warm-seconds", args.warm_seconds, "0 or more")):
+        low_ok = value >= 0 if flag == "--warm-seconds" else value > 0
+        if not (low_ok and value <= MAX_LIMIT_S):  # also false for nan and inf
+            raise Refusal(f"{flag} must be a number of seconds, {least} and at most "
+                          f"{MAX_LIMIT_S:g}")
     out = check_out(args.out)
     sentences, skipped = load_sentences(args.sentences)
     seed = args.seed if args.seed is not None else secrets.randbits(63)
@@ -918,8 +982,9 @@ def read_scores(folder: Path, key_files) -> dict[str, float]:
         raise not_utf8
     try:
         rows = list(csv.reader(io.StringIO(text, newline="")))
-    except csv.Error:
-        raise not_utf8 from None
+    except csv.Error as exc:
+        raise Refusal(f"scores.csv could not be read as a CSV file ({exc}). "
+                      "Nothing is revealed.") from None
     header = [cell.strip().lower() for cell in rows[0]] if rows else []
     name_column = "file" if "file" in header else "filename"
     if name_column not in header or "score" not in header:
@@ -1011,13 +1076,14 @@ def summarize(key: dict, scores: dict[str, float]) -> dict:
     }
 
 
-def audio_check(folder: Path, key: dict) -> list[str]:
+def audio_check(folder: Path, key: dict) -> tuple[list[str], int]:
     """Compare each folder clip's samples with the hash recorded when the run
-    was generated. Returns lines to print; none for a key without hashes."""
+    was generated. Returns (lines to print, number of clips that are missing
+    or differ); no lines for a key without hashes."""
     recorded = {file: record["audio_sha256"] for file, record in key["files"].items()
                 if isinstance(record.get("audio_sha256"), str)}
     if not recorded:
-        return []
+        return [], 0
     problems = []
     for file in sorted(recorded, key=natural_key):
         try:
@@ -1034,7 +1100,7 @@ def audio_check(folder: Path, key: dict) -> list[str]:
     held = len(recorded) - len(problems)
     return ["", "Audio of the clips that came from folders",
             f"  {held} of {len(recorded)} clips still hold the audio recorded in key.json "
-            "(audio_sha256, taken from the files supplied)."] + problems
+            "(audio_sha256, taken from the files supplied)."] + problems, len(problems)
 
 
 def _plural(count: int, word: str) -> str:
@@ -1093,9 +1159,10 @@ def reveal(args) -> int:
     key = load_key(folder)
     scores = read_scores(folder, key["files"].keys())
     print(format_results(key, summarize(key, scores)))
-    for line in audio_check(folder, key):
+    lines, wrong = audio_check(folder, key)
+    for line in lines:
         print(line)
-    return 0
+    return 1 if wrong else 0
 
 
 # ---------------------------------------------------------------- command line
@@ -1137,8 +1204,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _on_signal(signum, frame):
+    raise Signalled(signum)
+
+
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:  # text a terminal cannot show is printed escaped, never a crash
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
     args = build_parser().parse_args(argv)
+    # A kill, or a closed terminal window (SIGHUP), cleans up exactly as Ctrl-C does.
+    previous = {}
+    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if signum is not None:
+            try:
+                previous[signum] = signal.signal(signum, _on_signal)
+            except (ValueError, OSError):
+                pass  # not the main thread: nothing to install
     try:
         if args.reveal is not None:
             return reveal(args)
@@ -1149,6 +1233,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("tts_ab: interrupted. Nothing was written.", file=sys.stderr)
         return 130
+    except Signalled as stop:
+        print("tts_ab: stopped by a signal. Nothing was written.", file=sys.stderr)
+        return 128 + stop.signum
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":
