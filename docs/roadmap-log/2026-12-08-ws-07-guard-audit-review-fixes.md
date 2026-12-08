@@ -2,7 +2,7 @@
 date: 2026-12-08
 system: claude
 rows: [WS-07]
-prs: []
+prs: [481]
 ---
 # WS-07: the guard audit's review fixes, which #471 merged without
 
