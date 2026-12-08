@@ -20,8 +20,8 @@ from collections.abc import Callable
 from types import SimpleNamespace
 
 from pipecat.frames.frames import (
-    Frame, InterruptionFrame, LLMContextFrame, LLMFullResponseEndFrame,
-    LLMFullResponseStartFrame, LLMTextFrame, TTSSpeakFrame,
+    Frame, InterruptionFrame, LLMAssistantPushAggregationFrame, LLMContextFrame,
+    LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame, TTSSpeakFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
@@ -315,7 +315,10 @@ class SubscriptionVoiceLLMService(LLMService):
         # 2026-11-23 (WS-43): register the text already spoken so Pipecat's
         # partial assistant message is classified (VoiceSources.added matches
         # by prefix); otherwise an interrupted streamed reply re-enters the
-        # next turn's context as UNKNOWN and the subscription route refuses it.
+        # next turn's context as UNKNOWN, which raises the session's source
+        # floor to confidential. The Claude subscription has carried every
+        # level since 2026-11-24, so the next turn is still sent; a route
+        # without that carry refuses it.
         streamed, meta = self._streamed, self._streamed_meta
         self._streamed, self._streamed_meta = [], None
         if streamed and meta is not None and self.sources is not None:
@@ -489,21 +492,43 @@ class SubscriptionVoiceLLMService(LLMService):
         async with self._context_lock:
             await self.push_frame(LLMFullResponseStartFrame())
             await self.start_processing_metrics()
+            ended = False
             try:
                 await self._process_context(frame.context)
             except asyncio.CancelledError:
                 await self._close_turn()
                 raise
             except Exception as exc:
+                # 2026-12-07 (WS-43): was text already streamed to TTS this
+                # turn? Read it before _close_turn registers and clears it.
+                spoke = bool(self._streamed)
                 await self._close_turn()
                 _log_voice_failure(exc)
                 # Provider exception strings can contain private input.
                 await self.push_error(error_msg="Subscription voice request unavailable")
+                if spoke:
+                    # End the partial reply before the fixed sentence. The reply
+                    # guard and the TTS each hold the reply's last text until the
+                    # end frame, and a TTSSpeakFrame passes both at once: pushed
+                    # inside the reply it is synthesized ahead of that text and
+                    # committed in the same assistant message, which matches no
+                    # registered source. Ended here, the held text is spoken
+                    # first and the partial reply is its own message, matched
+                    # by the prefix _close_turn registered.
+                    await self.push_frame(LLMFullResponseEndFrame())
+                    ended = True
                 # Fixed sentence, no model: Larry hears that it failed.
                 await self.push_frame(TTSSpeakFrame(VOICE_REQUEST_FAILED_SPOKEN))
+                if spoke:
+                    # A buffered failure commits the fixed sentence at its end
+                    # frame, as a message of its own. After the end frame
+                    # nothing would commit it, and it would open the next
+                    # reply's message; this frame commits it the same way.
+                    await self.push_frame(LLMAssistantPushAggregationFrame())
             finally:
                 await self.stop_processing_metrics()
-                await self.push_frame(LLMFullResponseEndFrame())
+                if not ended:
+                    await self.push_frame(LLMFullResponseEndFrame())
 
     async def _close_all(self):
         try:
