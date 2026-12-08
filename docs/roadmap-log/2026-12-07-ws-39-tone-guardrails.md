@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-39]
-prs: []
+prs: [478]
 ---
 # WS-39: the playful tone stays out of approvals, status, privacy and relayed system notes
 
@@ -24,6 +24,7 @@ System: Claude (a sub-agent of Larry's Claude session that began 2026-12-07 wrot
   - Every test file that names `SUPERVISOR_PROMPT`, `build_supervisor_prompt`, `TONE_PLAYFUL` or `PERSONA_PLAYFUL` (`test_brief_tool`, `test_model_catalog`, `test_orchestration_fast_path`, `test_orchestration_prompt`, `test_orchestrator`, `test_prompts`): 225 passed.
   - `len(TONE_PLAYFUL)` = 1345; `len(SUPERVISOR_PROMPT)` = 14104, sha256 `946be44f8ace29fefedf313ac6d5951d111a14b65192460c645540afc5cd3c51`, computed from the edited source.
   - `ruff check --isolated --select F` on the three changed files: all checks passed.
+  - After rebasing onto `next` `30ba5f81`: those six files plus `tests/unit/test_config.py`: 248 passed; `python3 scripts/check_roadmap.py`: 0 errors, 0 warnings.
 - **Not tested.** How the model actually behaves under the new wording: nothing was spoken and no model was called. The Mac. Full `pytest tests/unit` on this branch (CI on the PR is the first full run). Any open branch that also pins or edits the Supervisor prompt will need the new hash.
 - **Rollback.** `JARVIS_PERSONALITY=formal` restores the pre-WS-39 prompt without a code change; or revert this PR.
 - **Next.** larry: redeploy the bot (no app rebuild), then try a few questions, including one that triggers a status or approval line, and confirm it comes out plain.
