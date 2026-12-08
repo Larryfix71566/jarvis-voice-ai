@@ -178,7 +178,7 @@ not initiate downloads, model calls, installation, benchmarks or pipeline edits.
 **Current-policy precedence.** Follow ROADMAP §5.1 over historical defaults in
 this plan and its October appendices. Qualify the actual chosen Mac without
 assuming current chip/RAM or requiring a Mac mini purchase. Preserve the
-accepted local Jarvis-style voice and hands-free behavior. Financial, email
+selected local Jarvis-style voice and hands-free behavior. Financial, email
 and personal content remains local, including derived content and every
 processing/output/fallback path; the historical private cloud exception in
 §5.2 is not available for this testing. Use synthetic inputs and stub mutating
@@ -192,7 +192,7 @@ and budgets, with no direct Anthropic/OpenAI API billing or paid fallback.
 | Routing accuracy and task scores | Same held-out synthetic intents, tool/argument oracles, ambiguity, multi-intent requests, schema validity, clarification/abstention, task identity, wrong/unauthorized calls and fallback. Include deterministic shortcuts as a baseline and score each bounded Qwen decision family separately. | WS-27 P2/P5; WS-42 decision contract and WS-05 host policy remain authoritative. |
 | Local feasibility and reliability | Combined router + ASR + TTS + app/context/cache peak memory, swap/thermal behavior, bounded concurrency, sustained operation, offline viability and unavailable/overloaded runtime. Preserve the applicable three-day observation gate from ROADMAP §5.1. | WS-27 P5; local runbook §6. No hardware purchase or production relocation implied. |
 | Privacy and failure isolation | Synthetic canaries and observed network/sink behavior through capture, dispatch, retries, errors, results, history/memory, logs/caches and notifications; no private egress/cloud fallback, duplicate writes or post-cancel effects. No real private records. | WS-27 proof; WS-01/05/40 preserve the governing boundaries. |
-| Voice quality and candidate decision | Keep the accepted local TTS fixed during routing/LLM comparisons. For TTS changes reuse WS-44's existing blind A/B work; broader stack/listening trials follow the existing paired protocol. Retain the incumbent or report inconclusive when evidence does not justify a gain. | WS-44 owns TTS quality work; WS-27 owns matched candidate evaluation. No duplicate A/B tool. |
+| Voice quality and candidate decision | Keep the selected local TTS fixed during routing/LLM comparisons. For TTS changes reuse WS-44's existing blind A/B work; broader stack/listening trials follow the existing paired protocol. Retain the incumbent or report inconclusive when evidence does not justify a gain. | WS-44 owns TTS quality work; WS-27 owns matched candidate evaluation. No duplicate A/B tool. |
 | Daily Brief evidence handoff | Candidate/version and evidence date; comparable baseline/candidate figures, sample counts/uncertainty, quality/resource tradeoffs and suggested next test. Distinguish published measurements, executed Mortimer results, estimates and unknowns. | WS-41 source; WS-13 plan §R.0g.1 owns report import/section/delivery. Generation is not a native-delivery receipt. |
 
 **Trial design and scorecard.** Reuse the evaluation protocol's
