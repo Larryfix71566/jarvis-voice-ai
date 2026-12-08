@@ -75,11 +75,14 @@ Branch `claude/ws43-midstream-failure-20261207`, cut from `next` at `76646189`. 
     146 passed. Neither existing test file was edited.
   - `python -m ruff check --isolated --select F jarvis/bot/subscription_llm.py tests/unit/test_subscription_voice_failure_order.py`
     (ruff 0.16.1): all checks passed.
-  - `python3 scripts/check_roadmap.py`: 2 errors, 0 warnings, the same two
-    before and after this change. Both are the inherited missing front matter
-    in `2026-12-01-ws-45-phase1-diagnostics.md` and
-    `2026-12-01-ws-45-stdio-adapter.md`, which this branch does not touch.
-  - Full `pytest tests/unit`: FULL_UNIT_RESULT
+  - `python3 scripts/check_roadmap.py`: 2 errors, 0 warnings on the original base `76646189` (the two
+    inherited WS-45 log headers); after rebasing onto `next` `30ba5f81`, where #464 fixed them:
+    `roadmap check: 0 errors, 0 warnings`.
+  - After the rebase the coordinating session re-ran the new file with the five existing files and
+    `tests/unit/test_interruption.py`: 177 passed. It also ran the new file against the unchanged
+    handler: 6 failed, 13 passed, the same six.
+  - Full `pytest tests/unit`: not run on this branch (the author's run was cut off by the account's
+    usage limit). CI on the PR is the first full run.
 - **Streaming with the local TTS provider** (test only):
   `test_streamed_reply_through_the_local_speech_client` runs a successful
   streamed turn through the real `LocalSpeechTTSService` against the fake
