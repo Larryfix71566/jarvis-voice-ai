@@ -2,13 +2,13 @@
 date: 2026-12-07
 system: claude
 rows: [WS-43]
-prs: []
+prs: [477]
 ---
 # WS-43: what is said, and committed, when a streamed voice turn fails mid-reply
 
 System: Claude (sub-agent of Larry's Claude session, 2026-12-07). Session: https://claude.ai/code/session_01EHREEWP49cWouJTX4gp9RZ
 
-Branch `claude/ws43-midstream-failure-20261207`, cut from `next` at `76646189`. No PR yet.
+Branch `claude/ws43-midstream-failure-20261207`, cut from `next` at `76646189` and rebased onto `30ba5f81`. PR #477.
 
 - **Defect, reproduced before any source change.** With streaming on, a turn
   that fails after text was pushed sent `TTSSpeakFrame` (the fixed failure
