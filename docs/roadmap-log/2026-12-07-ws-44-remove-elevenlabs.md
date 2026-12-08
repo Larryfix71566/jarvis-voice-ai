@@ -2,7 +2,7 @@
 date: 2026-12-07
 system: claude
 rows: [WS-44]
-prs: []
+prs: [490]
 ---
 # WS-44: ElevenLabs is removed; speech is local only, and set_voice switches local voices
 
