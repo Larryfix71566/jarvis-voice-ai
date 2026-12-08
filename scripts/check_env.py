@@ -3,7 +3,8 @@
 
 Stdlib only, so it works before any dependencies are installed.
 Prints one PASS / FAIL / WARN line per check; exit code 0 only if every
-required check passes. TAVILY is WARN-degradable per plan §6.2.
+required check passes. TAVILY is WARN-degradable per plan §6.2; so is a
+local speech service that is not running yet (WS-44).
 """
 
 from __future__ import annotations
@@ -18,23 +19,16 @@ from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT = 10
+# How long a local service on this machine gets to answer.
+LOCAL_SERVICE_TIMEOUT = 2
 
-REQUIRED_VARS = ["DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY"]
+REQUIRED_VARS = ["DEEPGRAM_API_KEY"]
 
 
 def required_vars(env: dict[str, str]) -> list[str]:
-    """REQUIRED_VARS, minus the ElevenLabs key when TTS is local (WS-44).
-    jarvis/bot/providers.py is the one reader of JARVIS_TTS_PROVIDER."""
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    from jarvis.bot.providers import TTSConfigError, tts_provider
-
-    try:
-        provider = tts_provider(env)
-    except TTSConfigError:
-        return list(REQUIRED_VARS)  # bad value: keep the strict list
-    return [n for n in REQUIRED_VARS
-            if n != "ELEVENLABS_API_KEY" or provider == "elevenlabs"]
+    """The keys the bot cannot start without. Text-to-speech is the local
+    speech service (WS-44) and needs no key; see check_local_speech."""
+    return list(REQUIRED_VARS)
 
 # Larry 2026-11-23: these pay-per-token API keys are retired. Claude and
 # ChatGPT/Codex models run only on the subscriptions.
@@ -88,7 +82,8 @@ def require_model_api_access(env: dict[str, str] | None = None) -> None:
 
 def http_status(url: str, headers: dict[str, str] | None = None,
                 method: str = "GET", payload: dict | None = None,
-                read_limit: int = 4096) -> tuple[int | None, str]:
+                read_limit: int = 4096,
+                timeout: float = TIMEOUT) -> tuple[int | None, str]:
     """Return (status_code, body_snippet). (None, error) on network failure."""
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -97,12 +92,72 @@ def http_status(url: str, headers: dict[str, str] | None = None,
     if payload is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read(read_limit).decode(errors="replace")
     except urllib.error.HTTPError as e:
         return e.code, ""
     except Exception as e:
         return None, str(e)
+
+
+def check_local_speech(env: dict[str, str]) -> None:
+    """Text-to-speech (WS-44): local only, no key.
+
+    Two lines. The provider setting is a required check: a value the bot
+    refuses at startup is a FAIL here, with the bot's own message
+    (jarvis/bot/providers.py is the one reader of JARVIS_TTS_PROVIDER). The
+    speech service itself is PASS when GET /health answers within
+    LOCAL_SERVICE_TIMEOUT seconds and WARN otherwise, never FAIL: this
+    script is run before anything is started, the bot starts without the
+    service, and a service that is simply not running yet must not turn the
+    whole result red. The WARN names the command that starts it.
+    """
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from types import SimpleNamespace
+
+    from jarvis.bot.providers import (
+        TTSConfigError,
+        check_tts_settings,
+        initial_tts_voice,
+        local_tts_url,
+    )
+
+    # Only the names that are set become attributes: an absent name means
+    # the default, a name that is set but empty is refused (as at startup).
+    names = {"JARVIS_TTS_PROVIDER": "jarvis_tts_provider",
+             "JARVIS_LOCAL_TTS_VOICE": "jarvis_local_tts_voice",
+             "JARVIS_LOCAL_TTS_URL": "jarvis_local_tts_url"}
+    settings = SimpleNamespace(**{attr: env[name] for name, attr in names.items()
+                                  if name in env})
+    try:
+        provider = check_tts_settings(settings)
+    except TTSConfigError as exc:
+        report(False, "Text-to-speech provider", str(exc))
+        return
+    report(True, "Text-to-speech provider",
+           f"{provider}, voice {initial_tts_voice(settings)} (local; no key needed)")
+
+    url = local_tts_url(settings).rstrip("/")
+    code, body = http_status(f"{url}/health", timeout=LOCAL_SERVICE_TIMEOUT)
+    if code == 200:
+        detail = f"answering at {url}"
+        try:
+            health = json.loads(body)
+            if isinstance(health, dict) and health.get("engine"):
+                detail += f" (engine {health['engine']})"
+            designed = health.get("designed") if isinstance(health, dict) else None
+            if isinstance(designed, dict) and designed:
+                detail += "; designed voices: " + ", ".join(
+                    f"{name} {str(state).split(':')[0]}" for name, state in sorted(designed.items()))
+        except Exception:
+            pass
+        report(True, "Local speech service", detail)
+        return
+    why = f"HTTP {code}" if code else "no answer"
+    report(None, "Local speech service",
+           f"{why} at {url} within {LOCAL_SERVICE_TIMEOUT}s — the bot cannot speak "
+           "until it runs; start it with services/mortimer-speech/run.sh")
 
 
 def github_probe(token: str) -> tuple[str, str, str]:
@@ -666,22 +721,8 @@ def main() -> int:
     else:
         report(False, "Deepgram reachable", "skipped (no DEEPGRAM_API_KEY)")
 
-    # 5. ElevenLabs reachable (+ voice count)
-    if env.get("ELEVENLABS_API_KEY"):
-        code, body = http_status("https://api.elevenlabs.io/v1/voices",
-                                 {"xi-api-key": env["ELEVENLABS_API_KEY"]},
-                                 read_limit=4_000_000)
-        detail = f"HTTP {code}" if code else "connection error"
-        if code == 200:
-            try:
-                detail = f"{len(json.loads(body).get('voices', []))} voices on account"
-            except Exception:
-                pass
-        report(code == 200, "ElevenLabs reachable", detail)
-    elif "ELEVENLABS_API_KEY" not in required_vars(env):
-        report(True, "ElevenLabs reachable", "skipped (local speech selected)")
-    else:
-        report(False, "ElevenLabs reachable", "skipped (no ELEVENLABS_API_KEY)")
+    # 5. Text-to-speech: the provider setting and the local speech service.
+    check_local_speech(env)
 
     # 6. Tavily reachable (WARN-degradable per §6.2). D-011: probe the
     # hosted MCP endpoint (the transport web_search uses first); the classic

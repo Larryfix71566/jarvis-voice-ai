@@ -283,7 +283,6 @@ class TestLoadSettingsCallSite:
         looks at the environment."""
         vault.set_secret("DEEPGRAM_API_KEY", "dg-from-vault")
         monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
-        monkeypatch.setenv("ELEVENLABS_API_KEY", "el-x")
         monkeypatch.setenv("TAVILY_API_KEY", "tv-x")
 
         from jarvis.config import load_settings
@@ -294,10 +293,76 @@ class TestLoadSettingsCallSite:
     def test_load_settings_env_still_wins_over_vault(self, monkeypatch):
         vault.set_secret("DEEPGRAM_API_KEY", "dg-from-vault")
         monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-from-env")
-        monkeypatch.setenv("ELEVENLABS_API_KEY", "el-x")
         monkeypatch.setenv("TAVILY_API_KEY", "tv-x")
 
         from jarvis.config import load_settings
 
         settings = load_settings(env_file=None)
         assert settings.deepgram_api_key == "dg-from-env"
+
+
+# ------------------------------------------- WS-44: a name that is no longer known
+
+
+class TestVaultThatStillStoresTheRemovedTtsKey:
+    """Text-to-speech went local (closure plan 10.4 row 11) and its key left
+    MIGRATE_NAMES. A vault written before that still holds the name. It must
+    keep opening, listing and injecting: nothing in the vault checks a stored
+    name against a list."""
+
+    OLD = "ELEVENLABS_API_KEY"
+
+    def test_the_name_is_no_longer_listed_but_still_counts_as_a_secret(self):
+        assert self.OLD not in vault.MIGRATE_NAMES
+        assert vault.MIGRATE_NAMES == frozenset({
+            "DEEPGRAM_API_KEY", "TAVILY_API_KEY", "GITHUB_TOKEN",
+            "JARVIS_GITHUB_TOKEN", "SAYGM_API_KEY"})
+        # The suffix rule still moves it out of an old .env rather than
+        # leaving a credential behind in plain text.
+        assert vault._is_secret_name(self.OLD)
+
+    def test_old_vault_opens_lists_and_reports_status(self, capsys):
+        vault.set_secret("DEEPGRAM_API_KEY", "dg")
+        vault.set_secret(self.OLD, "old-tts-key")
+        assert vault.load_secrets() == {"DEEPGRAM_API_KEY": "dg", self.OLD: "old-tts-key"}
+        assert vault.get_secret(self.OLD) == "old-tts-key"
+        assert vault.main(["list"]) == 0
+        listed = capsys.readouterr().out.split()
+        assert listed == ["DEEPGRAM_API_KEY", self.OLD]
+        assert vault.main(["status"]) == 0
+        out = capsys.readouterr().out
+        assert "decryptable: yes (2 secret(s))" in out
+        assert "old-tts-key" not in out
+
+    def test_old_vault_injects_and_settings_still_load(self, monkeypatch):
+        vault.set_secret("DEEPGRAM_API_KEY", "dg-from-vault")
+        vault.set_secret(self.OLD, "old-tts-key")
+        for name in ("DEEPGRAM_API_KEY", self.OLD, "JARVIS_TTS_PROVIDER",
+                     "JARVIS_LOCAL_TTS_VOICE"):
+            # set-then-delete so monkeypatch restores the name at teardown
+            # even though inject_env writes os.environ directly.
+            monkeypatch.setenv(name, "placeholder")
+            monkeypatch.delenv(name)
+        monkeypatch.setenv("TAVILY_API_KEY", "tv-x")
+        assert vault.inject_env() == 2
+        assert os.environ[self.OLD] == "old-tts-key"
+
+        from jarvis.config import load_settings
+
+        settings = load_settings(env_file=None)
+        assert settings.deepgram_api_key == "dg-from-vault"
+        assert settings.jarvis_tts_provider == "kokoro"
+        assert not hasattr(settings, self.OLD.lower())
+
+    def test_the_name_can_be_removed_from_an_old_vault(self):
+        vault.set_secret(self.OLD, "old-tts-key")
+        vault.delete_secret(self.OLD)
+        assert self.OLD not in vault.load_secrets()
+
+    def test_an_old_env_file_line_still_migrates(self, _vault_env):
+        env_file = _vault_env / ".env"
+        env_file.write_text(f"{self.OLD}=old-tts-key\nJARVIS_TIMEZONE=America/New_York\n")
+        result = vault.migrate_env_file(env_file)
+        assert result["migrated"] == [self.OLD]
+        assert vault.get_secret(self.OLD) == "old-tts-key"
+        assert "old-tts-key" not in env_file.read_text()

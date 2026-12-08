@@ -29,7 +29,7 @@ class ProviderRef:
     id: str              # stable: "openrouter", "saygm",
                          # "claude-subscription", "codex-subscription",
                          # "kimi-subscription", "local",
-                         # "deepgram", "elevenlabs", "tavily", "github", "github-selfedit"
+                         # "deepgram", "tavily", "github", "github-selfedit"
     kind: str            # "llm" | "service"
     adapter: str         # one of ADAPTERS keys below, or "UNMAPPED"
     base_url: str | None
@@ -67,7 +67,6 @@ _ROUTE_ADAPTERS = {
 # Not model providers, so this is the only hand-listed part.
 SERVICE_CREDENTIALS = {
     "deepgram": "DEEPGRAM_API_KEY",
-    "elevenlabs": "ELEVENLABS_API_KEY",
     "tavily": "TAVILY_API_KEY",
     "github": "GITHUB_TOKEN",
     "github-selfedit": "JARVIS_GITHUB_TOKEN",

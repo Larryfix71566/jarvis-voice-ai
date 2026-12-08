@@ -23,9 +23,12 @@ def test_real_config_has_no_coverage_gaps():
     for expected in ("openrouter",
                      "claude-subscription", "codex-subscription",
                      "kimi-subscription", "saygm",
-                     "local", "deepgram", "elevenlabs", "tavily", "github",
+                     "local", "deepgram", "tavily", "github",
                      "github-selfedit"):
         assert expected in ids, expected
+    # WS-44: text-to-speech is local and has no credential, so no cloud
+    # speech-out service is discovered.
+    assert set(P.SERVICE_CREDENTIALS) == {"deepgram", "tavily", "github", "github-selfedit"}
     for r in refs:
         assert r.adapter in ADAPTERS
 

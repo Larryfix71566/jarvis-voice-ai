@@ -125,3 +125,44 @@ def test_text_rendering_prints_the_voice_section(ledger, monkeypatch, capsys):
     assert "tts: 1 rows, 2,000 chars, $0.2000" in out
     assert "stt: 1 rows, 2.6 min, $0.0200" in out
     assert "llm $0.0500 vs voice $0.2200  (voice share 81%)" in out
+
+
+def test_past_tts_usage_keeps_its_cost_after_its_price_row_is_removed(tmp_path, monkeypatch):
+    """WS-44 (closure plan 10.4 row 11): the cloud TTS price row left
+    config/model_prices.yaml with the provider. A row's cost is computed once,
+    when the row is written, and stored; the report and the costs API read
+    the stored value. So usage recorded while the row existed still totals
+    the same with the row gone."""
+    import yaml
+
+    from jarvis import costs_api
+
+    db = tmp_path / "costs.db"
+    monkeypatch.setattr(usage_ledger, "DB_PATH", db)
+    monkeypatch.setattr(costs_api, "DB_PATH", db)
+    monkeypatch.setattr(costs_api, "BUDGET", 0.0)
+    old_map = {"models": {"elevenlabs/eleven_flash_v2_5": {
+        "unit": "chars", "usd_per_1k_chars": 0.10, "history": []}}}
+    monkeypatch.setattr(usage_ledger, "_price_map_cache", old_map)
+    usage_ledger.record_call(
+        rung="tts", provider="elevenlabs", model="eleven_flash_v2_5",
+        quantity=3000, unit="chars")
+
+    # The shipped map no longer has the row, and neither does the loaded one.
+    shipped = yaml.safe_load(usage_ledger.PRICE_MAP_PATH.read_text(encoding="utf-8"))
+    assert not [key for key in shipped["models"] if key.startswith("elevenlabs/")]
+    monkeypatch.setattr(usage_ledger, "_price_map_cache", {"models": dict(shipped["models"])})
+    assert usage_ledger.compute_cost(
+        "elevenlabs", "eleven_flash_v2_5", 0, 0, quantity=3000, unit="chars") is None
+
+    conn = sqlite3.connect(db)
+    try:
+        report = cost_report.build_report(conn, _month())
+    finally:
+        conn.close()
+    assert report["voice"]["tts_usd"] == pytest.approx(0.30)
+    assert report["total_cost_usd"] == pytest.approx(0.30)
+    assert report["unpriced_calls"]["count"] == 0
+    summary = costs_api._summary(costs_api._month_now())
+    assert summary["total_usd"] == pytest.approx(0.30)
+    assert summary["unpriced_calls"] == 0

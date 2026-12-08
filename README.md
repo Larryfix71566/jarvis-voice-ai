@@ -31,7 +31,7 @@ The client is the native macOS app **MortimerHost** (`macos/MortimerHost`, built
 │                          │   ▲                                      │
 │             tool calls ──┘   └──── tool results                     │
 │                          │                                          │
-│                    ElevenLabsTTSService ──► transport out           │
+│                    LocalSpeechTTSService ──► transport out          │
 │                                                                     │
 │  Tool layer (inside LLM function calling):                          │
 │    • direct tools (set_voice, ui_control, view_screen, …)           │
@@ -55,12 +55,12 @@ The client is the native macOS app **MortimerHost** (`macos/MortimerHost`, built
   toolchain per `swift-tools-version: 6.2` in `macos/*/Package.swift`), 8 GB
   RAM, a working microphone. The backend alone runs on macOS or Linux.
 - Python 3.11 or 3.12.
-- Five cloud accounts (free tiers or low pay-as-you-go spend are enough for development) and one keyless API:
+- Four cloud accounts (free tiers or low pay-as-you-go spend are enough for development), one keyless API, and the local speech service for text-to-speech:
 
 | Service | Get key at | Env var | Free tier (dev-sufficient) | Required? |
 |---------|-----------|---------|----------------------------|-----------|
 | Deepgram | https://console.deepgram.com | `DEEPGRAM_API_KEY` | $200 signup credit | **Yes** |
-| ElevenLabs | https://elevenlabs.io → Developers → API Keys | `ELEVENLABS_API_KEY` | 10k credits/month | **Yes** |
+| Local speech service (text-to-speech) | no key — `bash services/mortimer-speech/setup.sh`, then `services/mortimer-speech/run.sh` | `JARVIS_TTS_PROVIDER` (`kokoro` or `designed`), `JARVIS_LOCAL_TTS_VOICE` | free, runs on this Mac (127.0.0.1:7863) | **Yes** — speech out is local only; the bot cannot speak until it runs |
 | OpenAI (or compatible) | https://platform.openai.com/api-keys | `OPENAI_API_KEY` | pay-as-you-go (low cost for dev) | **Yes** |
 | Tavily | https://app.tavily.com | `TAVILY_API_KEY` | 1,000 credits/month | **Yes** |
 | Open-Meteo | no key | — | free, rate-limited | built-in |
@@ -101,6 +101,12 @@ python -m jarvis.vault migrate
 
 # 3. Sanity-check keys and connectivity
 python scripts/check_env.py
+
+# 3b. Text-to-speech is a local service on 127.0.0.1:7863 with its own
+#     environment (see services/mortimer-speech/README.md). Set it up once,
+#     then keep it running; check_env.py warns while it is not answering.
+bash services/mortimer-speech/setup.sh
+services/mortimer-speech/run.sh
 
 # 4. Initialize the database
 python scripts/init_db.py
@@ -226,9 +232,11 @@ and test commands.
      `JARVIS_WAKEWORD_THRESHOLD`. Set `JARVIS_WAKEWORD_MODEL` in `.env` if
      you used a non-default `--out` path.
   3. `./scripts/run_wakeword.sh` — sidecar listens on `127.0.0.1:7862`.
-- **Switch voices** by saying "Switch your voice to George", or pick from the
-  **voice picker** in the app's mic controls (catalog from `config/voices.yaml`;
-  add your own ElevenLabs voice IDs there, including clones).
+- **Switch voices** by saying "Switch your voice to Daniel", or pick from the
+  **voice picker** in the app's mic controls. The catalog is
+  `config/voices.yaml`: each entry names a voice of the local speech service
+  as `local_voice`. A switch lasts for the session, and one the speech service
+  does not offer is refused.
 - **Agent activity:** the drawer's **Agents** tab shows every delegated run
   with the model actually running it and a live tool-call ticker; the
   legacy orb layout (`Debug ▸ Use previous layout`) still shows the agents
@@ -312,10 +320,10 @@ ls tests/acceptance/
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| No audio | ElevenLabs key invalid, out of credits, or free tier blocked (`detected_unusual_activity`) | Check the bot log for TTS errors; verify the key at elevenlabs.io; upgrade or regenerate it; text transcript keeps working meanwhile |
+| No audio | The local speech service (127.0.0.1:7863) is not running, or its voice failed to load | Start it with `services/mortimer-speech/run.sh`; `python scripts/check_env.py` says whether it answers; check the bot log for TTS errors; text transcript keeps working meanwhile |
 | Mic denied / no transcription | Microphone permission not granted to the app | Native: allow MortimerHost under System Settings → Privacy & Security → Microphone, then reconnect (the prompt is attributed to the bundled app, so launch it via `bundle.sh`). |
 | 401 from the LLM | Wrong or regenerated `OPENAI_API_KEY` / wrong `OPENAI_BASE_URL` for the provider | Re-check key + base URL pair; run `python scripts/check_env.py` |
-| 401 from Deepgram / ElevenLabs | Bad or expired speech keys | Regenerate keys, update `.env`, restart the bot |
+| 401 from Deepgram | Bad or expired speech-to-text key | Regenerate the key, update `.env`, restart the bot |
 | Slow responses | Large LLM model, slow provider, or cold MCP servers | Use a faster `OPENAI_MODEL`; check `TURN` lines / `latency_probe.py`; keep the bot running between turns |
 | MCP server won't start | Missing deps after a partial install, or a stale venv | Re-run `pip install -r requirements-lock.txt`; start one manually: `python mcp_servers/mcp_time/server.py` |
 | App tools report unavailable | `GITHUB_TOKEN` missing or lacks repo permissions | Create a PAT at github.com/settings/tokens with repo creation + contents read/write, set `GITHUB_TOKEN` and `GITHUB_OWNER` in `.env`, restart the bot |
@@ -323,7 +331,7 @@ ls tests/acceptance/
 | Voice edit asks for a key | The chosen planner profile's provider key is missing | Set `MOONSHOT_API_KEY` / `ANTHROPIC_API_KEY` in `.env` and restart the sidecar |
 | Edit run "crashed" or never finishes | Planner endpoint unreachable, key invalid for that provider, or loop bounds hit | Check `logs/admin.log` for the run traceback; verify the key works against the profile's `base_url`; runs cap at the iteration/time bounds in `config/upgrade_agent.yaml` |
 | Submit says validation hasn't passed | Edits changed after the last green validation, or a check is red | Validate again and read the failing check's output; every check in the `mortimer` profile (`sandbox/profiles.py`) must pass in the verification VM |
-| Voices not switching | Voice id not in `config/voices.yaml`, or TTS update failed | List valid ids: `python scripts/list_voices.py`; check the bot log for TTS errors |
+| Voices not switching | Voice id not in `config/voices.yaml`, or the local speech service is not answering or does not offer that voice | `python scripts/list_voices.py` lists the catalog and what the service offers; check the bot log for `voice_switch` lines |
 | Reminders not firing | Client not connected (watcher only delivers while connected), or `due_at` in the future | Reconnect and wait ≤ 30 s; inspect rows: `sqlite3 data/jarvis.db 'select * from reminders'` |
 | Wake-word toggle errors | Sidecar not running, `openwakeword` not installed, or model file missing | `pip install openwakeword websockets`; train the "Mortimer" model (see §4 wake-word setup) and set `JARVIS_WAKEWORD_MODEL`; run `./scripts/run_wakeword.sh` |
 | Wake word hears nothing / fires constantly | Threshold wrong for your mic/model | Adjust `JARVIS_WAKEWORD_THRESHOLD` (raise to reduce false wakes, lower to increase sensitivity) and restart the sidecar |
@@ -341,7 +349,8 @@ ls tests/acceptance/
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Any OpenAI-compatible Chat Completions endpoint |
 | `OPENAI_MODEL` | `gpt-4.1-mini` | Voice Supervisor/orchestrator model only |
 | `DEEPGRAM_API_KEY` | — | Speech-to-text key (required) |
-| `ELEVENLABS_API_KEY` | — | Text-to-speech key (required) |
+| `JARVIS_TTS_PROVIDER` | `kokoro` | Text-to-speech provider: `kokoro` or `designed`, both the local speech service (no key) |
+| `JARVIS_LOCAL_TTS_VOICE` | `bm_daniel` | Kokoro voice id: the voice under `kokoro`, the fallback voice under `designed` |
 | `TAVILY_API_KEY` | — | Web search key (required for Analyst research) |
 | `GITHUB_TOKEN` | — | GitHub PAT for app development (optional; enables mcp-apps) |
 | `GITHUB_OWNER` | — | GitHub user/org owning app repos (optional; defaults to the token's user) |
@@ -382,7 +391,7 @@ ls tests/acceptance/
 |---|---|
 | `config/mcp_servers.yaml` | The MCP skill servers: command, args, env |
 | `config/agents.yaml` | Sub-agent roster: name, display name, routing description, owned MCP servers |
-| `config/voices.yaml` | Voice catalog (`id`, `label`, `elevenlabs_voice_id`) + default voice |
+| `config/voices.yaml` | Voice catalog for switching voices (`id`, `label`, `local_voice`); hand-maintained |
 | `config/model_endpoints.yaml` | Model endpoints: provider, base_url, key variable name per endpoint, plus the pinned planner (`supervisor:`). Human-only (self-edit deny): the agent cannot re-point its own brain or send a key elsewhere |
 | `config/model_profiles.yaml` | Model profile pool: named profiles + default, each naming an endpoint id. Routine — self-edit may add a model on an existing endpoint; a profile carrying a host or key is a load error |
 | `config/upgrade_agent.yaml` | Upgrade agent loop bounds (max iterations/minutes) + legacy single-slot model fallback |
