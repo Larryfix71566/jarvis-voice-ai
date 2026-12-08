@@ -176,9 +176,10 @@ public enum JarvisTuning {
     /// above cannot express, because on that path `/api/offer` answers only
     /// after the server has built the session, whereas here the WebSocket
     /// handshake completes first and `run_session` then loads Smart Turn and
-    /// Silero, prunes run logs, sweeps memory and connects Deepgram and
-    /// ElevenLabs with the event loop blocked — measured at 5.4 s on this
-    /// Mac, and longer on a cold model cache. So:
+    /// Silero, prunes run logs, sweeps memory and connects its speech
+    /// services with the event loop blocked — measured at 5.4 s on this
+    /// Mac (2026-09-13, when text-to-speech was still a cloud service), and
+    /// longer on a cold model cache. So:
     ///
     /// - the stall watchdog is not armed until the server shows a sign of
     ///   life (a pong or any inbound frame); `nativeReadyDeadline` bounds
