@@ -521,9 +521,15 @@ class SubscriptionVoiceLLMService(LLMService):
                 await self.push_frame(TTSSpeakFrame(VOICE_REQUEST_FAILED_SPOKEN))
                 if spoke:
                     # A buffered failure commits the fixed sentence at its end
-                    # frame, as a message of its own. After the end frame
-                    # nothing would commit it, and it would open the next
-                    # reply's message; this frame commits it the same way.
+                    # frame, as a message of its own. Here the end frame has
+                    # already gone. With a TTS that pushes the spoken text
+                    # itself nothing else would commit the sentence, and it
+                    # would open the next reply's message; this frame commits
+                    # it the same way. With a word-timestamp TTS (ElevenLabs),
+                    # when the partial reply produced audio, pipecat commits
+                    # the sentence itself when its audio context ends; this
+                    # frame then finds no open turn and does nothing. When it
+                    # produced none, this frame is what commits the sentence.
                     await self.push_frame(LLMAssistantPushAggregationFrame())
             finally:
                 await self.stop_processing_metrics()
