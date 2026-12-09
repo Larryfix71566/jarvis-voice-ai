@@ -173,7 +173,9 @@ gap texts and every action/kind pair, as it always has.
 
 
 def spoken_violations(db: Path, since: str) -> tuple[int, list[tuple[int, str, str, str]]]:
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    # as_uri() percent-escapes the path. Unescaped, a "#" or "?" in it cut
+    # off or replaced "?mode=ro", and the open became read-write-create.
+    conn = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
     rows = conn.execute(
         "SELECT id, created_at, content FROM conversations "
         "WHERE role = 'assistant' AND created_at >= ? ORDER BY id", (since,)

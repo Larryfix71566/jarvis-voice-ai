@@ -930,3 +930,55 @@ def test_help_carries_the_privacy_reconciliation_and_side_file_notes(capsys):
     assert "-shm" in text and "-wal" in text
     assert "omits the stored sentences and gap texts" in text
     assert "always includes the events and the reconciliation" in text
+
+
+def _conversations_db(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE conversations (id INTEGER PRIMARY KEY, role TEXT, "
+                 "content TEXT, created_at TEXT)")
+    conn.execute("INSERT INTO conversations (role, content, created_at) "
+                 "VALUES ('assistant', 'Hello there.', '2026-12-01 10:00:00')")
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("name", ["a#b.db", "a?mode=rwc&x.db", "a%23b.db", "a b.db"])
+def test_a_database_path_with_uri_characters_is_opened_as_that_file(tmp_path, name):
+    db = tmp_path / name
+    _conversations_db(db)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    total, hits = audit.spoken_violations(db, "2026-01-01")
+    assert (total, hits) == (1, [])
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+@pytest.mark.parametrize("name", ["new#x.db", "new.db?mode=rwc&x"])
+def test_a_missing_database_is_an_error_and_creates_nothing(tmp_path, name):
+    with pytest.raises(sqlite3.OperationalError):
+        audit.spoken_violations(tmp_path / name, "2026-01-01")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_audit_connection_itself_refuses_a_write(tmp_path, monkeypatch):
+    db = tmp_path / "j#k.db"
+    _conversations_db(db)
+    real = sqlite3.connect
+    refused = []
+
+    class Spy:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, *args):
+            return self._conn.execute(*args)
+
+        def close(self):
+            try:
+                self._conn.execute("DELETE FROM conversations")
+            except sqlite3.OperationalError as exc:
+                refused.append(str(exc))
+            self._conn.close()
+
+    monkeypatch.setattr(audit.sqlite3, "connect", lambda *a, **k: Spy(real(*a, **k)))
+    audit.spoken_violations(db, "2026-01-01")
+    assert len(refused) == 1 and "readonly" in refused[0]
