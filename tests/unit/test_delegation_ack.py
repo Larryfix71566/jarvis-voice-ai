@@ -14,6 +14,7 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.workers.runner import WorkerRunner
 
 from jarvis.bot.delegation_ack import ACK_RESPONSE, LocalAcknowledgement, local_ack_enabled
+from jarvis.bot.providers import TTSConfigError
 from jarvis.bot.pipeline import request_bound_service
 from jarvis.prompts import LOCAL_ACK_SENTENCE
 from tests.integration.test_bot_wiring import FakeTransport, fakes, runtime, _system_prompt_of
@@ -35,12 +36,18 @@ def test_switch_requires_local_synthesis(monkeypatch):
     settings.jarvis_local_tts_url = "https://speech.example.org"
     assert not local_ack_enabled(settings)
     settings.jarvis_local_tts_url = None
+    # The removed cloud provider's value is refused by the provider factory
+    # (as at startup), so there is no non-local provider left to switch off for.
     settings.jarvis_tts_provider = "elevenlabs"
-    assert not local_ack_enabled(settings)
+    with pytest.raises(TTSConfigError, match="was removed"):
+        local_ack_enabled(settings)
 
 
 def test_enabled_app_build_wires_the_same_ack_to_turns_and_local_tts(runtime, fakes, monkeypatch):
     monkeypatch.setenv("JARVIS_LOCAL_ACK_ENABLED", "1")
+    # The shared `fakes` fixture stands a fake in for the speech client; this
+    # test is about the real one.
+    monkeypatch.setattr("jarvis.bot.local_tts.LocalSpeechTTSService", LocalSpeechTTSService)
     runtime.settings.jarvis_tts_provider = "kokoro"
     runtime.settings.jarvis_local_tts_voice = "fixture"
     pipeline, _, aggregators, _ = build_pipeline(FakeTransport(), runtime)

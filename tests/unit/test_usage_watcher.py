@@ -165,7 +165,7 @@ class TestDedupStillHolds:
 from pipecat.metrics.metrics import TTSUsageMetricsData  # noqa: E402
 
 
-def _tts_pushed(chars: int, model: str | None = "eleven_flash_v2_5") -> FramePushed:
+def _tts_pushed(chars: int, model: str | None = "kokoro-82m") -> FramePushed:
     frame = MetricsFrame(data=[TTSUsageMetricsData(processor="tts", model=model, value=chars)])
     return FramePushed(source=None, destination=None, frame=frame,
                        direction=FrameDirection.DOWNSTREAM, timestamp=0)
@@ -179,8 +179,8 @@ class TestTTSUsageRows:
         assert len(calls) == 1
         row = calls[0]
         assert row["rung"] == "tts"
-        assert row["provider"] == "elevenlabs"
-        assert row["model"] == "eleven_flash_v2_5"
+        assert row["provider"] == "local"  # the observer's default: speech is local
+        assert row["model"] == "kokoro-82m"
         assert row["session_id"] == "s1"
         assert row["quantity"] == 125.0 and row["unit"] == "chars"
         # No token fields on a voice row — the ledger defaults them to 0.
@@ -196,10 +196,18 @@ class TestTTSUsageRows:
     @pytest.mark.asyncio
     async def test_tts_row_uses_default_model_when_frame_has_none(self, calls):
         obs = UsageMetricsObserver(rung="supervisor", provider="anthropic", session_id="s1",
-                                   tts_default_model="eleven_turbo_v2_5")
+                                   tts_default_model="qwen3-tts-0.6b-base")
         pushed = _tts_pushed(10, model=None)
         await obs.on_push_frame(pushed)
-        assert calls[0]["model"] == "eleven_turbo_v2_5"
+        assert calls[0]["model"] == "qwen3-tts-0.6b-base"
+
+    @pytest.mark.asyncio
+    async def test_tts_defaults_are_the_local_kokoro_labels(self, calls):
+        """With nothing passed and no model on the frame (the local client
+        reports none), the row is local/kokoro-82m."""
+        obs = UsageMetricsObserver(rung="supervisor", provider="anthropic", session_id="s1")
+        await obs.on_push_frame(_tts_pushed(10, model=None))
+        assert (calls[0]["provider"], calls[0]["model"]) == ("local", "kokoro-82m")
 
     @pytest.mark.asyncio
     async def test_tts_provider_is_a_constructor_kwarg(self, calls):
@@ -215,7 +223,7 @@ class TestTTSUsageRows:
                                cache_creation_input_tokens=8500, cache_read_input_tokens=0)
         frame = MetricsFrame(data=[
             LLMUsageMetricsData(processor="llm", model="claude-haiku-4-5", value=usage),
-            TTSUsageMetricsData(processor="tts", model="eleven_flash_v2_5", value=13),
+            TTSUsageMetricsData(processor="tts", model="kokoro-82m", value=13),
         ])
         pushed = FramePushed(source=None, destination=None, frame=frame,
                              direction=FrameDirection.DOWNSTREAM, timestamp=0)

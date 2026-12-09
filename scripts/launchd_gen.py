@@ -57,10 +57,11 @@ CALENDAR_JOBS = {
 }
 ALL_SERVICES = (*SERVICES, *CALENDAR_JOBS)
 
-# WS-44: local speech (127.0.0.1:7863) is a daemon like SERVICES but optional:
-# it joins the default set only when the TTS provider is kokoro or --speech is
-# passed, so nothing changes for an ElevenLabs install. Kept out of SERVICES
-# on purpose (mortimer.sh's drift guard compares that roster).
+# WS-44: local speech (127.0.0.1:7863) is a daemon like SERVICES. It joins the
+# default set whenever JARVIS_TTS_PROVIDER is a value the provider factory
+# accepts (kokoro or designed; unset means kokoro), or when --speech is
+# passed. Speech is local only, so that is every valid configuration. Kept
+# out of SERVICES on purpose (mortimer.sh's drift guard compares that roster).
 OPTIONAL_SERVICES = {
     "speech": "exec ./services/mortimer-speech/run.sh",
 }

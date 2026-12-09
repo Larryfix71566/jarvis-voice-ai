@@ -5,16 +5,21 @@ This module is the ONLY place `JARVIS_TTS_PROVIDER` is interpreted.
 `jarvis/config.py` carries the raw strings as `Settings` fields (so `.env`
 loads) and defers every decision to the helpers here.
 
-  elevenlabs (default)  the existing cloud voice; needs ELEVENLABS_API_KEY.
-  kokoro                the local speech service on 127.0.0.1:7863
-                        (services/mortimer-speech). Needs JARVIS_LOCAL_TTS_VOICE,
-                        which has no default: the voice is chosen by
-                        measurement, so an unset value refuses at startup.
-  designed              the same local speech service, speaking a voice that was
-                        designed locally from a written description (no
-                        ElevenLabs audio). Kokoro's JARVIS_LOCAL_TTS_VOICE is
-                        still required: it is the fallback while the designed
-                        voice's model loads, or if it fails.
+Speech is local, with no cloud fallback (ROADMAP 5.1, 2026-12-06). Both
+providers speak through the local speech service on 127.0.0.1:7863
+(services/mortimer-speech) and need no credential.
+
+  kokoro (default)      a Kokoro preset voice, named by JARVIS_LOCAL_TTS_VOICE
+                        (default bm_daniel). Unset or empty
+                        JARVIS_TTS_PROVIDER means this.
+  designed              a voice that was designed locally from a written
+                        description. JARVIS_LOCAL_TTS_VOICE is its fallback:
+                        spoken while the designed voice's model loads, or if
+                        it fails.
+
+The cloud provider that used to be the default was removed in 2026-12
+(closure plan 10.4 row 11). Its old value is refused at startup with a
+message that names the two values above.
 
 Top-level imports are stdlib only: config.py and check_env.py import this,
 and neither may drag in pipecat.
@@ -24,26 +29,42 @@ from __future__ import annotations
 import os
 from typing import Any, Mapping
 
-TTS_ELEVENLABS = "elevenlabs"
 TTS_KOKORO = "kokoro"
 TTS_DESIGNED = "designed"
-TTS_PROVIDERS = (TTS_ELEVENLABS, TTS_KOKORO, TTS_DESIGNED)
-TTS_LOCAL_PROVIDERS = (TTS_KOKORO, TTS_DESIGNED)
+TTS_PROVIDERS = (TTS_KOKORO, TTS_DESIGNED)
+TTS_LOCAL_PROVIDERS = TTS_PROVIDERS
+DEFAULT_TTS_PROVIDER = TTS_KOKORO
+# Old values kept only so an old .env gets a clear refusal: value -> its name.
+TTS_REMOVED_PROVIDERS = {"elevenlabs": "ElevenLabs"}
 
 DEFAULT_LOCAL_TTS_URL = "http://127.0.0.1:7863"
-ELEVENLABS_MODEL = "eleven_flash_v2_5"
+# The Kokoro preset recorded as the owner's pick on 2026-11-30
+# (KOKORO_RECORDED in services/mortimer-speech/design_voice.py).
+DEFAULT_LOCAL_TTS_VOICE = "bm_daniel"
 KOKORO_MODEL_LABEL = "kokoro-82m"
+DESIGNED_VOICE_PREFIX = "designed:"
 DESIGNED_VOICE_ID = "designed:jarvis"
 DESIGNED_MODEL_LABEL = "qwen3-tts-0.6b-base"
+
+_UNSET = object()
 
 
 class TTSConfigError(ValueError):
     """The TTS provider selection is unusable; the message says how to fix it."""
 
 
+def _valid_values() -> str:
+    return " or ".join(TTS_PROVIDERS)
+
+
 def normalize_tts_provider(raw: str | None) -> str:
     """Empty/unset means the default. Anything else must be a known value."""
-    value = (raw or "").strip().lower() or TTS_ELEVENLABS
+    value = (raw or "").strip().lower() or DEFAULT_TTS_PROVIDER
+    if value in TTS_REMOVED_PROVIDERS:
+        raise TTSConfigError(
+            f"JARVIS_TTS_PROVIDER={raw!r}: {TTS_REMOVED_PROVIDERS[value]} was "
+            f"removed; speech is local only. Set JARVIS_TTS_PROVIDER to "
+            f"{_valid_values()}, or unset it for {DEFAULT_TTS_PROVIDER}.")
     if value not in TTS_PROVIDERS:
         raise TTSConfigError(
             f"JARVIS_TTS_PROVIDER={raw!r} is not one of {', '.join(TTS_PROVIDERS)}")
@@ -51,6 +72,7 @@ def normalize_tts_provider(raw: str | None) -> str:
 
 
 def is_local_tts(provider: str) -> bool:
+    """True for every provider that exists: speech is local only."""
     return provider in TTS_LOCAL_PROVIDERS
 
 
@@ -66,14 +88,19 @@ def settings_tts_provider(settings: Any) -> str:
 
 
 def local_tts_voice(settings: Any) -> str | None:
-    voice = getattr(settings, "jarvis_local_tts_voice", None)
+    """JARVIS_LOCAL_TTS_VOICE from a Settings-like object. An absent attribute
+    means the default; a value that is present but empty is None, which
+    check_tts_settings refuses."""
+    voice = getattr(settings, "jarvis_local_tts_voice", _UNSET)
+    if voice is _UNSET:
+        return DEFAULT_LOCAL_TTS_VOICE
     voice = (voice or "").strip()
     return voice or None
 
 
-def required_tts_env_vars(provider: str) -> tuple[str, ...]:
-    """Credentials the chosen TTS provider needs (kokoro needs none)."""
-    return ("ELEVENLABS_API_KEY",) if provider == TTS_ELEVENLABS else ()
+def local_tts_url(settings: Any) -> str:
+    """Base URL of the local speech service."""
+    return getattr(settings, "jarvis_local_tts_url", None) or DEFAULT_LOCAL_TTS_URL
 
 
 def check_tts_settings(settings: Any) -> str:
@@ -83,18 +110,15 @@ def check_tts_settings(settings: Any) -> str:
         raise TTSConfigError(
             "JARVIS_TTS_PROVIDER=designed needs JARVIS_LOCAL_TTS_VOICE as its "
             "Kokoro fallback voice (spoken while the designed voice loads or if "
-            "it fails); a Kokoro voice id such as one listed by GET "
-            "http://127.0.0.1:7863/voices. Set it, or unset JARVIS_TTS_PROVIDER "
-            "to go back to ElevenLabs.")
+            "it fails), and it is set but empty. Set it to a Kokoro voice id "
+            "such as one listed by GET http://127.0.0.1:7863/voices, or remove "
+            f"the line to use the default ({DEFAULT_LOCAL_TTS_VOICE}).")
     if provider == TTS_KOKORO and local_tts_voice(settings) is None:
         raise TTSConfigError(
-            "JARVIS_TTS_PROVIDER=kokoro needs JARVIS_LOCAL_TTS_VOICE (a Kokoro "
-            "voice id such as one listed by GET http://127.0.0.1:7863/voices). "
-            "There is no default: the voice is chosen by listening. Set it, or "
-            "unset JARVIS_TTS_PROVIDER to go back to ElevenLabs.")
-    if provider == TTS_ELEVENLABS and not getattr(settings, "elevenlabs_api_key", None):
-        raise TTSConfigError(
-            "ELEVENLABS_API_KEY is required while JARVIS_TTS_PROVIDER is elevenlabs.")
+            "JARVIS_TTS_PROVIDER=kokoro needs JARVIS_LOCAL_TTS_VOICE, and it "
+            "is set but empty. Set it to a Kokoro voice id such as one listed "
+            "by GET http://127.0.0.1:7863/voices, or remove the line to use "
+            f"the default ({DEFAULT_LOCAL_TTS_VOICE}).")
     return provider
 
 
@@ -103,72 +127,38 @@ def tts_usage_labels(settings: Any) -> tuple[str, str]:
     provider = settings_tts_provider(settings)
     if provider == TTS_DESIGNED:
         return "local", DESIGNED_MODEL_LABEL
-    if provider == TTS_KOKORO:
-        return "local", KOKORO_MODEL_LABEL
-    return "elevenlabs", ELEVENLABS_MODEL
+    return "local", KOKORO_MODEL_LABEL
 
 
-def tts_voice_changeable(settings: Any) -> bool:
-    """False under a local provider: the voice is fixed by configuration."""
-    return settings is None or not is_local_tts(settings_tts_provider(settings))
+def initial_tts_voice(settings: Any) -> str | None:
+    """The local voice a session starts with. config/voices.yaml is the menu
+    for switching afterwards, not a second source of this."""
+    if settings_tts_provider(settings) == TTS_DESIGNED:
+        return DESIGNED_VOICE_ID
+    return local_tts_voice(settings)
 
 
-KOKORO_VOICE_SWITCH_MESSAGE = (
-    "The voice can't be changed while local speech is on; it uses the one "
-    "voice set for it.")
-
-
-def tts_voice_id(voice_row: Mapping[str, Any], settings: Any) -> str | None:
-    """Voice id for a voices.yaml row. Under kokoro the catalog does not
-    apply (its rows carry ElevenLabs ids), so the fixed local voice is used
-    for every row; callers must not push a voice change in that mode."""
-    if settings is not None:
-        provider = settings_tts_provider(settings)
-        if provider == TTS_DESIGNED:
-            return DESIGNED_VOICE_ID
-        if provider == TTS_KOKORO:
-            return local_tts_voice(settings)
-    return voice_row["elevenlabs_voice_id"]
-
-
-def build_tts(
-    settings: Any,
-    voice_row: Mapping[str, Any],
-    *,
-    elevenlabs_cls: Any,
-    elevenlabs_settings_cls: Any,
-    text_filters: list | None = None,
-) -> Any:
-    """Construct the TTS service. The ElevenLabs classes are passed in by the
-    pipeline (which owns that import) so existing wiring tests that patch
-    them on the pipeline module keep working."""
+def build_tts(settings: Any, *, text_filters: list | None = None) -> Any:
+    """Construct the TTS service: the client of the local speech service.
+    The fallback voice is JARVIS_LOCAL_TTS_VOICE under both providers, so a
+    later switch to a designed voice (jarvis/bot/voice_switch.py) still has
+    a voice to speak with while that voice's model loads."""
     provider = check_tts_settings(settings)
-    if provider == TTS_KOKORO:
-        from jarvis.bot.local_tts import LocalSpeechTTSService
+    from jarvis.bot.local_tts import LocalSpeechTTSService
 
-        return LocalSpeechTTSService(
-            base_url=getattr(settings, "jarvis_local_tts_url", None) or DEFAULT_LOCAL_TTS_URL,
-            voice=local_tts_voice(settings),
-            engine_label="Kokoro",
-            text_filters=text_filters,
-        )
+    fallback = local_tts_voice(settings)
     if provider == TTS_DESIGNED:
-        from jarvis.bot.local_tts import LocalSpeechTTSService
-
         return LocalSpeechTTSService(
-            base_url=getattr(settings, "jarvis_local_tts_url", None) or DEFAULT_LOCAL_TTS_URL,
+            base_url=local_tts_url(settings),
             voice=DESIGNED_VOICE_ID,
-            fallback_voice=local_tts_voice(settings),
+            fallback_voice=fallback,
             engine_label="Designed voice (Qwen3-TTS)",
             text_filters=text_filters,
         )
-    return elevenlabs_cls(
-        api_key=settings.elevenlabs_api_key,
-        settings=elevenlabs_settings_cls(
-            voice=voice_row["elevenlabs_voice_id"],
-            model=ELEVENLABS_MODEL,
-            stability=0.5,
-            similarity_boost=0.75,
-        ),
+    return LocalSpeechTTSService(
+        base_url=local_tts_url(settings),
+        voice=fallback,
+        fallback_voice=fallback,
+        engine_label="Kokoro",
         text_filters=text_filters,
     )

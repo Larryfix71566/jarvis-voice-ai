@@ -5,7 +5,8 @@
   "data": {
     "type": "voice/catalog",
     "voices": [
-      {"id": "jarvis", "elevenlabs_voice_id": "abc", "label": "Jarvis"}
+      {"id": "jarvis", "label": "Jarvis (designed, local)", "local_voice": "designed:jarvis"},
+      {"id": "daniel", "label": "Daniel (Kokoro, British male)", "local_voice": "bm_daniel"}
     ],
     "current": "jarvis"
   }

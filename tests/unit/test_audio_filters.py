@@ -25,7 +25,6 @@ def _settings(**overrides) -> Settings:
         _env_file=None,
         openai_api_key="test",
         deepgram_api_key="test",
-        elevenlabs_api_key="test",
     )
     base.update(overrides)
     return Settings(**base)

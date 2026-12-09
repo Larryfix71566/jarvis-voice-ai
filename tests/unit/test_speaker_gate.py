@@ -599,16 +599,14 @@ class _FakeLLM:
 
 
 class _FakeTTS:
-    class Settings:
-        def __init__(self, **kwargs):
-            pass
-
-    def __init__(self, api_key, settings, text_filters=None):
-        # MORTIMER_SESSION_MISSES_PLAN.md S9: the real ElevenLabsTTSService
-        # is now built with text_filters=[MarkdownTextFilter()]; this fake
-        # (the second TTS fake in the suite, alongside
-        # tests/integration/test_bot_wiring.py's) must accept the kwarg or
-        # every build_pipeline call in this file raises TypeError.
+    def __init__(self, *, base_url, voice, fallback_voice=None,
+                 engine_label="Kokoro", text_filters=None):
+        # Stands in for LocalSpeechTTSService (same keyword constructor).
+        # MORTIMER_SESSION_MISSES_PLAN.md S9: the real service is built with
+        # text_filters=[MarkdownTextFilter()]; this fake (the second TTS fake
+        # in the suite, alongside tests/integration/test_bot_wiring.py's)
+        # must accept the kwarg or every build_pipeline call in this file
+        # raises TypeError.
         pass
 
 
@@ -645,7 +643,6 @@ def wiring_runtime(monkeypatch, tmp_path):
         openai_api_key="sk",
         openai_base_url="http://llm",
         openai_model="m",
-        elevenlabs_api_key="el",
         jarvis_name="Jarvis",
         jarvis_user_name="Boss",
         jarvis_timezone="America/New_York",
@@ -657,8 +654,8 @@ def wiring_runtime(monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "1")
     monkeypatch.setattr(
         "jarvis.bot.subscription_llm.SubscriptionVoiceLLMService", _FakeLLM)
-    monkeypatch.setattr(bp, "ElevenLabsTTSService", _FakeTTS)
-    monkeypatch.setattr(bp, "ElevenLabsTTSSettings", _FakeTTS.Settings)
+    # providers.build_tts imports the class from this module when it builds.
+    monkeypatch.setattr("jarvis.bot.local_tts.LocalSpeechTTSService", _FakeTTS)
     monkeypatch.setattr(bp, "Pipeline", _FakePipeline)
     monkeypatch.setattr(bp, "VADProcessor", _FakeVAD)
 

@@ -29,6 +29,8 @@ class FakeSpeech:
         self.disconnected = asyncio.Event()
         self.first_sent = asyncio.Event()
         self.endless = False
+        self.hold = None
+        self.received = asyncio.Event()
 
     async def warm(self, request):
         self.warms.append(await request.json())
@@ -36,6 +38,9 @@ class FakeSpeech:
 
     async def synthesize(self, request):
         self.requests.append(await request.json())
+        self.received.set()
+        if self.hold is not None:
+            await self.hold.wait()  # a test decides when this request answers
         status = self.statuses.get(self.requests[-1]["voice"], self.status)
         if status != 200:
             return web.json_response({"ok": False, "error": "nope"}, status=status)
@@ -206,3 +211,128 @@ async def test_warm_errors_are_swallowed(fake, bare_start):
     fake.warm_status = 500
     await _designed(fake.url).start(StartFrame())
     await _designed("http://127.0.0.1:9").start(StartFrame())
+
+
+# --- mid-session voice change (closure plan 10.4 row 10) ---------------------
+
+def _voice_frame(voice):
+    from pipecat.frames.frames import TTSUpdateSettingsFrame
+    from pipecat.services.settings import TTSSettings
+
+    return TTSUpdateSettingsFrame(delta=TTSSettings(voice=voice))
+
+
+async def _apply(svc, voice):
+    """Deliver the frame the way the pipeline does: through pipecat's own
+    TTSService.process_frame, not by calling our override."""
+    from pipecat.processors.frame_processor import FrameDirection
+
+    await svc.process_frame(_voice_frame(voice), FrameDirection.DOWNSTREAM)
+
+
+def test_settings_store_is_complete_with_the_voice():
+    """pipecat checks the store at start; the voice is its one live field."""
+    from pipecat.services.settings import is_given
+
+    svc = _service("http://127.0.0.1:9")
+    assert svc._settings.voice == "bm_test"
+    assert svc._settings.model is None and svc._settings.language is None
+    assert all(is_given(getattr(svc._settings, n)) for n in ("model", "voice", "language"))
+
+
+async def test_voice_update_frame_changes_the_voice_for_the_next_sentence(fake):
+    svc = _service(fake.url, fallback_voice="bm_test")
+    await _collect(svc.run_tts("one", "c"))
+    await _apply(svc, "bm_other")
+    assert svc._voice == "bm_other" and svc._settings.voice == "bm_other"
+    await _collect(svc.run_tts("two", "c"))
+    assert [(r["text"], r["voice"]) for r in fake.requests] == [
+        ("one", "bm_test"), ("two", "bm_other")]
+
+
+async def test_voice_update_keeps_the_fallback_voice(fake):
+    svc = _service(fake.url, fallback_voice="bm_test")
+    await _apply(svc, "designed:x")
+    assert svc._fallback_voice == "bm_test"
+    fake.statuses = {"designed:x": 503}  # the designed voice is still loading
+    frames = await _collect(svc.run_tts("Hi.", "c"))
+    assert [r["voice"] for r in fake.requests] == ["designed:x", "bm_test"]
+    assert any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    assert not [f for f in frames if isinstance(f, ErrorFrame)]
+
+
+async def test_voice_update_warms_a_voice_that_differs_from_the_fallback(fake):
+    svc = _service(fake.url, fallback_voice="bm_test")
+    await _apply(svc, "designed:x")
+    assert fake.warms == [{"voice": "designed:x"}]
+    fake.warms.clear()
+    await _apply(svc, "bm_test")  # back to the fallback voice: nothing to load
+    assert fake.warms == [] and svc._voice == "bm_test"
+
+
+async def test_voice_update_with_the_service_down_still_changes_the_voice():
+    svc = _service("http://127.0.0.1:9", fallback_voice="bm_test")
+    await _apply(svc, "designed:x")  # the warm-up fails quietly
+    assert svc._voice == "designed:x"
+
+
+async def test_a_sentence_in_progress_keeps_its_voice(fake):
+    """The voice is read once when a sentence starts. A change that lands
+    while that sentence is being spoken applies from the next one, including
+    to the sentence's own fallback decision."""
+    fake.endless = True
+    svc = _service(fake.url, fallback_voice="bm_test")
+    gen = svc.run_tts("a long sentence", "c")
+    assert isinstance(await gen.__anext__(), TTSAudioRawFrame)
+    await svc._update_settings(_voice_frame("bm_other").delta)
+    assert isinstance(await gen.__anext__(), TTSAudioRawFrame)
+    await gen.aclose()
+    assert [r["voice"] for r in fake.requests] == ["bm_test"]
+    fake.endless = False
+    await _collect(svc.run_tts("next", "c"))
+    assert [r["voice"] for r in fake.requests] == ["bm_test", "bm_other"]
+
+
+async def test_a_voice_change_mid_sentence_does_not_reach_that_sentence(fake):
+    """One sentence, one voice, pinned where it can differ: the primary voice
+    is still being asked for when the voice changes to the fallback voice,
+    and then answers 503. The sentence was started as bm_test, so it retries
+    with the fallback and is spoken. If run_tts re-read the voice it would
+    see primary == fallback and give up with an error instead. The next
+    sentence uses the new voice."""
+    fake.hold = asyncio.Event()
+    fake.statuses = {"bm_test": 503}
+    svc = _service(fake.url, fallback_voice="bm_fb")
+    task = asyncio.create_task(_collect(svc.run_tts("first sentence", "c")))
+    await asyncio.wait_for(fake.received.wait(), timeout=3)
+    assert [r["voice"] for r in fake.requests] == ["bm_test"]
+    await _apply(svc, "bm_fb")  # lands while the sentence is in flight
+    assert svc._voice == "bm_fb"
+    fake.hold.set()
+    frames = await asyncio.wait_for(task, timeout=5)
+    assert [(r["text"], r["voice"]) for r in fake.requests] == [
+        ("first sentence", "bm_test"), ("first sentence", "bm_fb")]
+    assert any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    assert not [f for f in frames if isinstance(f, ErrorFrame)]
+    await _collect(svc.run_tts("second sentence", "c"))
+    assert (fake.requests[-1]["text"], fake.requests[-1]["voice"]) == ("second sentence", "bm_fb")
+    assert len(fake.requests) == 3
+
+
+def test_settings_update_is_an_ordered_frame_not_a_system_frame():
+    """Why a change cannot land mid-sentence in the pipeline: pipecat 1.4
+    queues TTSUpdateSettingsFrame in order with the text frames (a control
+    frame), and run_tts is awaited inside the text frame's processing."""
+    from pipecat.frames.frames import ControlFrame, SystemFrame, TTSUpdateSettingsFrame
+
+    assert issubclass(TTSUpdateSettingsFrame, ControlFrame)
+    assert not issubclass(TTSUpdateSettingsFrame, SystemFrame)
+
+
+async def test_kokoro_shaped_client_does_not_warm_at_start(fake, bare_start):
+    """Primary voice equal to the fallback (how the kokoro provider builds
+    it): nothing to load, so start() posts no /warm."""
+    from pipecat.frames.frames import StartFrame
+
+    await _service(fake.url, fallback_voice="bm_test").start(StartFrame())
+    assert fake.warms == []

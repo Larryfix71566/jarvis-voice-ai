@@ -320,8 +320,25 @@ final class AppMessageTests: XCTestCase {
         let data = try fixture("voice_catalog")
         let message = try XCTUnwrap(try AppMessage.decode(frame: data))
         guard case .voiceCatalog(let catalog) = message else { return XCTFail("expected .voiceCatalog") }
+        XCTAssertEqual(catalog.voices.count, 2)
+        XCTAssertEqual(catalog.voices.map(\.id), ["jarvis", "daniel"])
+        XCTAssertEqual(catalog.voices.first?.localVoice, "designed:jarvis")
+        XCTAssertEqual(catalog.voices.last?.localVoice, "bm_daniel")
+        XCTAssertEqual(catalog.voices.last?.label, "Daniel (Kokoro, British male)")
+        XCTAssertEqual(catalog.current, "jarvis")
+    }
+
+    /// A bot from before the local voice catalog sends no `local_voice` (its
+    /// rows carried another key, which is ignored). The catalog still decodes.
+    func testDecodeVoiceCatalogFromAnOlderBot() throws {
+        let json = """
+        {"id":"m","label":"rtvi-ai","type":"server-message","data":{"type":"voice/catalog","voices":[{"id":"jarvis","elevenlabs_voice_id":"abc","label":"Jarvis"}],"current":"jarvis"}}
+        """
+        let message = try XCTUnwrap(try AppMessage.decode(frame: Data(json.utf8)))
+        guard case .voiceCatalog(let catalog) = message else { return XCTFail("expected .voiceCatalog") }
         XCTAssertEqual(catalog.voices.count, 1)
-        XCTAssertEqual(catalog.voices.first?.elevenlabsVoiceID, "abc")
+        XCTAssertEqual(catalog.voices.first?.id, "jarvis")
+        XCTAssertNil(catalog.voices.first?.localVoice)
         XCTAssertEqual(catalog.current, "jarvis")
     }
 

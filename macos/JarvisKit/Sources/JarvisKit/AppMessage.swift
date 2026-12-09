@@ -455,17 +455,18 @@ public struct UICommand: Sendable, Equatable, Decodable {
 
 public struct Voice: Sendable, Equatable, Decodable {
     public let id: String
-    /// Present in the payload because it comes straight out of
-    /// config/voices.yaml; the web client ignores it.
-    public let elevenlabsVoiceID: String?
+    /// The local speech service's voice id for this entry, straight out of
+    /// config/voices.yaml (`local_voice`). Nil for a bot that predates the
+    /// local voice catalog: its payload has no such key, and still decodes.
+    public let localVoice: String?
     public let label: String
     enum CodingKeys: String, CodingKey {
-        case id, elevenlabsVoiceID = "elevenlabs_voice_id", label
+        case id, localVoice = "local_voice", label
     }
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
-        elevenlabsVoiceID = try c.decodeIfPresent(String.self, forKey: .elevenlabsVoiceID)
+        localVoice = try c.decodeIfPresent(String.self, forKey: .localVoice)
         label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
     }
 }

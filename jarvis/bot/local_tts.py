@@ -8,6 +8,12 @@ kokoro or any numpy-2 code.
 Barge-in: pipecat cancels the run_tts generator on interruption. Leaving the
 `async with` closes the HTTP connection, which the service sees as a hang-up
 and stops synthesizing. A failure yields one ErrorFrame, never an exception.
+
+Voice change mid-session (closure plan 10.4 row 10): a
+TTSUpdateSettingsFrame(delta=TTSSettings(voice=...)) changes the primary
+voice. pipecat handles that frame in this processor's own frame order, between
+text frames, and run_tts reads the voice once when a sentence starts, so a
+sentence is never spoken in two voices. The fallback voice does not change.
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ from loguru import logger
 
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 
 SERVICE_SAMPLE_RATE = 24000
@@ -29,6 +36,9 @@ class LocalSpeechTTSService(TTSService):
     def __init__(self, *, base_url: str, voice: str, speed: float | None = None,
                  fallback_voice: str | None = None, engine_label: str = "Kokoro",
                  **kwargs):
+        # A complete settings store (pipecat checks it at start): the voice is
+        # the one runtime-updatable field; model and language do not apply.
+        kwargs.setdefault("settings", TTSSettings(model=None, voice=voice, language=None))
         super().__init__(push_start_frame=True, push_stop_frames=True, **kwargs)
         self._base_url = base_url.rstrip("/")
         self._voice = voice
@@ -42,10 +52,23 @@ class LocalSpeechTTSService(TTSService):
 
     async def start(self, frame):
         await super().start(frame)
-        if not self._fallback_voice:
-            return
-        # Designed mode: ask the service to start loading the voice's model.
+        await self._warm()
+
+    async def _update_settings(self, delta):
+        """A voice change (set_voice / the app's voice/set) lands here."""
+        changed = await super()._update_settings(delta)
+        voice = self._settings.voice
+        if "voice" in changed and isinstance(voice, str) and voice:
+            self._voice = voice
+            await self._warm()
+        return changed
+
+    async def _warm(self) -> None:
+        # Only a voice that has a different fallback can need loading (a
+        # designed voice): ask the service to start loading its model.
         # Never raises and never waits long; the fallback voice covers a slow load.
+        if not self._fallback_voice or self._voice == self._fallback_voice:
+            return
         try:
             timeout = aiohttp.ClientTimeout(total=WARM_TIMEOUT_S)
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -85,22 +108,23 @@ class LocalSpeechTTSService(TTSService):
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=CONNECT_TIMEOUT_S)
+        voice = self._voice  # read once: one sentence, one voice
         try:
             await self.start_tts_usage_metrics(text)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 failure: list = []
                 async for frame in self._stream(
-                        session, text, self._voice, context_id, failure):
+                        session, text, voice, context_id, failure):
                     yield frame
                 if not failure:
                     return
                 fb = self._fallback_voice
-                if not fb or fb == self._voice:
+                if not fb or fb == voice:
                     yield ErrorFrame(
                         error=f"Local speech service returned {failure[0]}")
                     return
                 logger.warning(
-                    f"{self}: voice {self._voice!r} failed ({failure[0]}); "
+                    f"{self}: voice {voice!r} failed ({failure[0]}); "
                     f"retrying with fallback voice {fb!r}")
                 second: list = []
                 async for frame in self._stream(session, text, fb, context_id, second):
@@ -108,7 +132,7 @@ class LocalSpeechTTSService(TTSService):
                 if second:
                     yield ErrorFrame(
                         error=(f"Local speech service failed for voice "
-                               f"{self._voice!r} ({failure[0]}) and fallback "
+                               f"{voice!r} ({failure[0]}) and fallback "
                                f"{fb!r} ({second[0]})"))
         except aiohttp.ClientError as exc:
             logger.warning(f"{self}: local speech service unreachable: {exc}")

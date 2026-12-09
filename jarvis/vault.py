@@ -56,7 +56,7 @@ DEFAULT_PATH = Path("data") / "secrets.vault"
 # S5 — what `migrate` moves out of .env: this explicit list plus the
 # name patterns below. Names, not guesses.
 MIGRATE_NAMES = frozenset({
-    "DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY",
+    "DEEPGRAM_API_KEY",
     "TAVILY_API_KEY", "GITHUB_TOKEN", "JARVIS_GITHUB_TOKEN",
     "SAYGM_API_KEY",
 })

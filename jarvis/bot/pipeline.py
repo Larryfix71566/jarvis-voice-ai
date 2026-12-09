@@ -9,7 +9,7 @@ Locked processor order (Phase 5):
       -> SubscriptionVoiceLLMService         # Claude subscription only (2026-11-23)
       -> ReplyGuard                          # MORTIMER_VOICE_WORKFLOWS_PLAN.md D6
       -> TranscriptLogger
-      -> ElevenLabsTTSService (eleven_flash_v2_5)
+      -> LocalSpeechTTSService               # the local speech service, 127.0.0.1:7863 (WS-44)
       -> transport.output()
       -> context_aggregator.assistant()
 
@@ -55,10 +55,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.services.deepgram.flux.base import DeepgramFluxSTTSettings
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
-from pipecat.services.elevenlabs.tts import (
-    ElevenLabsTTSService,
-    ElevenLabsTTSSettings,
-)
 from pipecat.turns.user_start import MinWordsUserTurnStartStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
@@ -167,13 +163,13 @@ from jarvis.bot.ui_control import ui_control_enabled as ui_control_flag_enabled
 from jarvis.bot.usage_watcher import UsageMetricsObserver
 from jarvis.bot.delegation_ack import ACK_RESPONSE, LocalAcknowledgement, local_ack_enabled
 from jarvis.prompts import LOCAL_ACK_GUIDANCE
-from jarvis.bot.providers import build_tts, tts_usage_labels, tts_voice_changeable
+from jarvis.bot.providers import build_tts, initial_tts_voice, local_tts_url, tts_usage_labels
 from jarvis.bot.route_status import voice_routes_message
 from jarvis.bot.voice_switch import (
+    VoiceSwitcher,
     build_set_voice_tool,
     catalog_summary,
     load_voice_catalog,
-    resolve_voice,
 )
 from jarvis.cli import bridge_settings_to_env
 from jarvis.config import Settings, load_settings
@@ -878,6 +874,10 @@ class Runtime:
     # local/cloud ring). build_pipeline sets it from the services it built;
     # run_session sends it on connect.
     voice_routes: dict | None = None
+    # The one voice-switch path (jarvis/bot/voice_switch.py): build_pipeline
+    # creates it for the set_voice tool; run_session's voice/set handler and
+    # the voice/catalog message use the same object.
+    voice_switcher: Any = None
     # C3: per-connection AnswerComposer, None when the kill switch is off.
     display_composer: Any = None
     # C7-py: per-connection pending-approval list (None when
@@ -1420,6 +1420,20 @@ class FramePusher:
             await self._task.queue_frame(frame)
 
 
+def _voice_switcher(catalog: dict, pusher: "FramePusher", settings: Any) -> VoiceSwitcher:
+    """The session's voice switcher, starting from the voice the TTS provider
+    builds with (jarvis/bot/providers.py)."""
+    async def push(frame: Any) -> None:
+        await pusher.push(frame)
+
+    return VoiceSwitcher(
+        catalog,
+        push_frame=push,
+        active_voice=initial_tts_voice(settings),
+        base_url=local_tts_url(settings),
+    )
+
+
 # Deepgram Flux keyterm boosting — proper nouns this vocabulary-heavy
 # console actually needs recognized. Static by design: deriving these
 # from the model registry at boot would couple STT config to
@@ -1529,8 +1543,6 @@ def build_pipeline(
         future.add_done_callback(finished)
         return future
     catalog = load_voice_catalog()
-    default_voice = next(
-        v for v in catalog["voices"] if v["id"] == catalog["default"])
 
     sub_agents = load_sub_agents(settings, runtime.registry)
     runtime.sub_agents = sub_agents
@@ -1604,7 +1616,8 @@ def build_pipeline(
         is_sensitive=_voice_is_sensitive,
     )
     runtime.skill_creator_dispatcher = creator_dispatcher
-    _, set_voice_handler = build_set_voice_tool(pusher.push, catalog, settings)
+    runtime.voice_switcher = _voice_switcher(catalog, pusher, settings)
+    _, set_voice_handler = build_set_voice_tool(runtime.voice_switcher)
     _, remember_handler = build_remember_tool(runtime.session_id)
     _, cost_summary_handler = build_cost_summary_tool()
     # Phase 2 D4 (D-L6): "where am I" asks THIS session's client first.
@@ -2115,16 +2128,13 @@ def build_pipeline(
         register_voice_tool("follow_up", follow_up_handler)
     if local_weather_on:
         register_voice_tool("local_weather", local_weather_handler)
-    # WS-44: providers.build_tts is the one place JARVIS_TTS_PROVIDER is read
-    # (elevenlabs by default, or the local speech service).
+    # WS-44: providers.build_tts is the one place JARVIS_TTS_PROVIDER is read.
+    # Speech is local only: the client of the local speech service.
     tts = build_tts(
         settings,
-        default_voice,
-        elevenlabs_cls=ElevenLabsTTSService,
-        elevenlabs_settings_cls=ElevenLabsTTSSettings,
         # MORTIMER_SESSION_MISSES_PLAN.md S9 — VOICE_ADDENDUM has forbidden
-        # markdown since it was written, and on 2026-09-03 Haiku spoke
-        # "**Scheduler**", "**Librarian**" … at ElevenLabs anyway. Emphasis
+        # markdown since it was written, and on 2026-09-03 Haiku sent
+        # "**Scheduler**", "**Librarian**" … to the TTS service anyway. Emphasis
         # and backticks are stripped HERE, in code, where a prompt cannot
         # be ignored. Verified against the deployment venv's pipecat 1.4.0:
         # the filter leaves prose, em-dashes, digits and quotes untouched
@@ -2591,6 +2601,10 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 transport, runtime, client_messages=client_messages)
         else:
             pipeline, llm, aggregators, pusher = build_pipeline(transport, runtime)
+        # build_pipeline creates the switcher; the fallback covers a caller
+        # that supplies its own pipeline.
+        voice_switcher = runtime.voice_switcher or _voice_switcher(
+            catalog, pusher, runtime.settings)
         from jarvis.bot.skill_creator_dispatch import register_session
         from jarvis.tenant import current_user_id
 
@@ -2682,9 +2696,9 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 provider="subscription",
                 session_id=runtime.session_id,
                 default_model=getattr(llm, "resolved", None) and llm.resolved.model or "",
-                # S2 — the same literals the TTS service is built with
-                # (ElevenLabsTTSService(...) above); one place would be
-                # better, but the TTS model string is inline there today.
+                # S2 — the labels for the TTS provider the session was
+                # built with (jarvis/bot/providers.py). A voice switched
+                # mid-session keeps the starting provider's label.
                 tts_provider=tts_usage_labels(settings)[0],
                 tts_default_model=tts_usage_labels(settings)[1],
             ),
@@ -2761,7 +2775,9 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             await send_app_message(transport, {
                 "type": "voice/catalog",
                 "voices": catalog["voices"],
-                "current": catalog["default"],
+                # The catalog id of the voice this session speaks with, or
+                # the raw local voice id when no entry has it.
+                "current": voice_switcher.current,
             })
             if runtime.voice_routes:
                 await send_app_message(transport, runtime.voice_routes)
@@ -2980,7 +2996,7 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             offer_pending=lambda: runtime.pending_content_offer is not None)
         typed_tasks: set[asyncio.Task] = set()
 
-        def _spawn_typed(coro: Any) -> None:
+        def _spawn_typed(coro: Any, failed: str = "typed_request_handler_failed") -> None:
             # Detached on purpose: on the WebSocket this handler runs on the
             # client-message processor's input task, which must stay free to
             # carry the very InterruptionFrame start_typed_turn waits for.
@@ -2990,7 +3006,7 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001
-                    _logger.warning("typed_request_handler_failed")
+                    _logger.warning("%s", failed)
             task = asyncio.create_task(guarded())
             typed_tasks.add(task)
             task.add_done_callback(typed_tasks.discard)
@@ -3007,24 +3023,42 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 return
             _spawn_typed(typed_session.handle_decide(msg))
 
-        voice_state = {"current": catalog["default"]}
+        # One switch at a time, in arrival order (asyncio.Lock wakes waiters
+        # first come, first served), so of two quick voice/set messages the
+        # later one is applied last and wins.
+        voice_set_lock = asyncio.Lock()
 
         async def handle_voice_set(message: Any) -> None:
             msg = _unwrap_client_message(message)
             if msg is None or msg.get("type") != "voice/set":
                 return
             _log_client_app_message_received("voice/set")
-            voice = resolve_voice(str(msg.get("voice", "")), catalog)
-            if voice is not None:
-                from pipecat.frames.frames import TTSUpdateSettingsFrame
-                if tts_voice_changeable(runtime.settings):
-                    voice_state["current"] = voice["id"]
-                    await pusher.push(TTSUpdateSettingsFrame(
-                        settings={"voice": voice["elevenlabs_voice_id"]}))
+            # Detached, like a typed turn: on the WebSocket this handler runs
+            # on the client-message processor, directly after
+            # transport.input(), and the switch waits on the speech service
+            # (up to 2 s a request). Awaited here it would hold every
+            # microphone frame behind it. Session teardown cancels it.
+            _spawn_typed(_apply_voice_set(str(msg.get("voice", ""))),
+                         failed="voice_set_handler_failed")
+
+        async def _apply_voice_set(query: str) -> None:
+            async with voice_set_lock:
+                await _apply_voice_set_locked(query)
+
+        async def _apply_voice_set_locked(query: str) -> None:
+            # The same switch the set_voice tool uses. It asks the local
+            # speech service first and changes nothing on a refusal.
+            result = await voice_switcher.switch(query)
+            if result.reason in ("not_offered", "unusable"):
+                # A known voice the service will not speak: say the fixed
+                # sentence (no model). Not attempted when the speech service
+                # itself is not answering, since it could not be spoken, and
+                # not for an unknown id (silent, as before).
+                await pusher.push(TTSSpeakFrame(text=result.message))
             # Reply on failure too (unchanged id) so the UI reconciles its
             # optimistic select against server truth.
             await send_app_message(transport, {
-                "type": "voice/current", "voice": voice_state["current"]})
+                "type": "voice/current", "voice": voice_switcher.current})
 
         async def handle_ui_noop(message: Any) -> None:
             """MORTIMER_VOICE_UI_PLAN.md U2 — the hybrid feedback's spoken

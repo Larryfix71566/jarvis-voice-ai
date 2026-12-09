@@ -189,7 +189,7 @@ def test_unknown_access_mode_fails_closed():
 def test_retirement_settings_do_not_require_api_credential(retired):
     from jarvis.config import Settings
     retired.delenv("OPENAI_API_KEY", raising=False)
-    settings = Settings(_env_file=None, deepgram_api_key="synthetic", elevenlabs_api_key="synthetic")
+    settings = Settings(_env_file=None, deepgram_api_key="synthetic")
     assert not hasattr(settings, "openai_api_key")
 
 

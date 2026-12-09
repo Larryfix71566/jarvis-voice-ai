@@ -29,7 +29,6 @@ PARTS = ("hearing", "thinking", "voice")
 # from this table is reported as unknown.
 _CLOUD_SERVICES = {
     "DeepgramFluxSTTService": "Deepgram",
-    "ElevenLabsTTSService": "ElevenLabs",
 }
 # Our own localhost speech client: where it runs is read from its URL.
 _URL_SERVICES = {
