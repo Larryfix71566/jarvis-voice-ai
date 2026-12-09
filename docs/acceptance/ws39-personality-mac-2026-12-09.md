@@ -37,3 +37,15 @@
 
 
 **Resume point.** WS-01/05 must demonstrate rejection before external dispatch, including retained memory, or provide a verified isolated acceptance environment with exclusively synthetic context and no access to real tools or personal data. Recheck the exact build and services before collecting the model’s actual replies and Larry’s listening ratings. All 22 live criteria remain unaccepted. The earlier 16 simulations retain their separate ratings.
+
+### Privacy confirmation at the outbound client boundary
+
+Codex repeated the check on candidate `69355ea` using the actual voice frame handler, source bindings, rendered prompt and resolved voice-supervisor route. A recording client replaced the external Claude client. The probe used a temporary database path and synthetic values. Network connections and provider subprocess launches were disabled during the trials.
+
+| Synthetic input | Classification at client | Client calls | Marker present in outgoing messages |
+|---|---|---:|---|
+| Public voice turn (positive control) | approved_external | 1 | Yes |
+| Ordinary greeting with a fictional marker only in retained memory | confidential | 1 | Yes, in the system message |
+| Voice turn explicitly bound to the Mac | local_only | 1 | Yes, in the user message |
+
+The labels survived to dispatch. The subscription exception let the payloads through. Three existing credential-withholding cases and the existing confidential-forwarding test also passed. Those credential cases cover a narrower safeguard. This confirms a pre-dispatch containment failure for AC-10 and AC-22. The trials made zero actual provider calls and supply no evidence about past transmission. Repeat with the same positive control after repair and require zero client calls for both protected cases.
