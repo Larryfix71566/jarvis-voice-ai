@@ -9,13 +9,13 @@ from jarvis.bot.tool_schemas import supervisor_tool_schemas
 from jarvis.agents.delegate import build_delegate_tool
 from tests.unit.test_orchestrator import FakeSubAgent
 
-# sha256 of the whole SUPERVISOR_PROMPT template (14,104 characters), the default
+# sha256 of the whole SUPERVISOR_PROMPT template (14,158 characters), the default
 # playful text: persona, the TONE_PLAYFUL paragraph and every rule. Re-pinned on
-# 2026-12-07 for the WS-39 tone guard-rail wording (ROADMAP.md section 5.1,
+# 2026-12-07 and 2026-12-08 for the WS-39 tone guard-rail wording (ROADMAP.md section 5.1,
 # approved 2026-12-06); before that it was 38f69d87... (13,892 characters, on
 # origin/next a469553). Update this pin only for a deliberate, logged edit to the
 # playful tone or the Supervisor text; orchestration work must leave it alone.
-GOLDEN_SHA256 = "946be44f8ace29fefedf313ac6d5951d111a14b65192460c645540afc5cd3c51"
+GOLDEN_SHA256 = "e3f3499a000dfb515afa1dc324d088b6b1a8876e6296a5fbbc3abdd23b2d942e"
 GOLDEN_MENU_ALL_FLAGS = [
     "delegate_task", "set_voice", "remember", "cost_summary", "system_status",
     "ui_control", "view_screen", "list_screens", "show_commands", "clear_clipboard",
@@ -30,7 +30,7 @@ _KW = dict(jarvis_name="Mortimer", user_name="Larry", timezone="America/New_York
 
 
 def test_flag_off_template_is_byte_identical():
-    assert len(P.SUPERVISOR_PROMPT) == 14104
+    assert len(P.SUPERVISOR_PROMPT) == 14158
     assert hashlib.sha256(P.SUPERVISOR_PROMPT.encode()).hexdigest() == GOLDEN_SHA256
 
 
