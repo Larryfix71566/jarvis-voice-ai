@@ -311,18 +311,18 @@ Package 2 timing refinement (Larry, 2026-12-07): with local speech enabled, ackn
 </details>
 
 <details id="ws-39">
-<summary>WS-39 — Mortimer's tone: dry humor and sarcasm with Larry · Claude</summary>
+<summary>WS-39 — Mortimer's tone: dry humor and sarcasm with Larry · Codex</summary>
 
 **Workstream:** Larry asked in his Claude Duet channel on 2026-11-19 at 02:56:45 UTC: "I would also like mortimer to have the ability to be sarchastic when answering me, humor is fine for our interactions". No existing row covered the Supervisor persona, so this block is added with the PR that implements it; merging the PR approves the row (§0 rule 2). Under §0 rule 14 this block keeps systems from overlapping; it is not exclusive.
 
-- **Owner:** `claude`
+- **Owner:** `codex`
 - **Status:** claimed 2026-11-19: one PR into `next`. #399 merged into `next` (`55cb1e5`, 11-18); not tried on the Mac ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-11-19-ws-39-mortimer-playful-tone.md)). 12-07: claim #465 on `main` (`eaa7dd2`) names `claude/ws39-tone-guardrails-20261207` into `next`; nothing built yet ([log](docs/roadmap-log/2026-12-07-voice-programme-claims.md)). 12-07: #478 merged into `next`: the playful tone now excludes approvals, status reports about Mortimer's own systems, privacy and sensitive information, and says a relayed `[system]` note plainly (ROADMAP §5.1: "fixed approval, error/status and privacy semantics prevail"). `TONE_PLAYFUL` only; the Supervisor prompt hash pinned in `test_orchestration_prompt.py` is re-pinned for this deliberate edit. 160 tests pass; no model was called, so how the model behaves under the new wording is untested ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-12-07-ws-39-tone-guardrails.md)).
 - **Implemented by:** Claude
 - **Remaining work / acceptance:** Larry: merge, redeploy the bot (no app rebuild), then talk to Mortimer and confirm the humor lands where it should and stays out of failures, approvals and facts. `JARVIS_PERSONALITY=formal` restores the earlier persona if it does not.
 - **Model version:** not recorded
-- **Where:** `claude/mortimer-playful-tone-20261119` into `next`; Claude, 2026-12-07: `claude/ws39-tone-guardrails-20261207` into `next` (`TONE_PLAYFUL` and its tests only, for §5.1's rule that approval, error, status and privacy wording stays plain)
+- **Where:** `codex/ws39-personality-acceptance-20261209` into `next` (Codex; Larry-authorized WS-39 handoff 2026-12-09, via this claim PR). Prior implementation: Claude #399, #478 and #485; provenance retained in their logs.
 - **Plan:** none (one PR); status in its `docs/roadmap-log/` file
-- **Scope:** `PERSONA_*`, `TONE_PLAYFUL`, `apply_personality` and the `personality` argument of `build_supervisor_prompt` in `jarvis/prompts.py`; `jarvis_personality` and its validator in `jarvis/config.py`; the one `personality=` argument at the `build_supervisor_prompt` calls in `jarvis/bot/pipeline.py` and `jarvis/agents/supervisor.py`; `JARVIS_PERSONALITY` in `.env.example`; directly related tests in `tests/unit/test_prompts.py` and `tests/unit/test_config.py`. No other Supervisor rule, addendum, tool, model or voice changes.
+- **Scope:** `PERSONA_*`, `TONE_PLAYFUL`, `apply_personality` and the `personality` argument of `build_supervisor_prompt` in `jarvis/prompts.py`; `jarvis_personality` and its validator in `jarvis/config.py`; the one `personality=` argument at the `build_supervisor_prompt` calls in `jarvis/bot/pipeline.py` and `jarvis/agents/supervisor.py`; `JARVIS_PERSONALITY` in `.env.example`; directly related tests in `tests/unit/test_prompts.py` and `tests/unit/test_config.py`. No other Supervisor rule, addendum, tool, model or voice changes. For this handoff and the next acceptance slice only: the WS-39 simulation record in its own `docs/roadmap-log/` file, and sanitized WS-39 acceptance receipts under `docs/acceptance/`; no runtime, prompt, voice, routing, configuration or deployment changes are authorized by the documentation claim. Larry retains physical Mac checks and merge/deployment decisions.
 - **Next step:** larry: redeploy the bot, then try a few questions. In the same try, ask for a key or service status and an approval: they should come back plain ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-12-07-ws-39-tone-guardrails.md)).
 - **Updated:** 12-08 (daily batch). Previous: 12-07 (daily batch 2). Previous: 12-02 (daily batch). Previous: 11-19 (claim and PR)
 
