@@ -1,4 +1,4 @@
-"""Larry, 2026-11-24: only account or password info stays on the Mac."""
+"""Credential detection and protected-turn admission on subscription routes."""
 import pytest
 
 from jarvis.bot.sensitive_turn import (
@@ -72,17 +72,19 @@ def _resolved(name, adapter, billing):
     return SimpleNamespace(route=AccessRoute(name, adapter, billing, None, "approved_external"))
 
 
-def test_agent_gate_lets_private_turns_through_the_subscription_only(turn):
+@pytest.mark.parametrize(("name", "adapter"), [
+    ("subscription", "subscription_runtime"),
+    ("codex_subscription", "codex_subscription_runtime"),
+])
+def test_agent_gate_blocks_protected_turns_on_external_subscriptions(turn, name, adapter):
     from jarvis.agents.base import _protected_turn_blocks
     from jarvis.privacy_policy import DataPolicy
-    claude = _resolved("subscription", "subscription_runtime", "subscription")
-    codex = _resolved("codex_subscription", "codex_subscription_runtime", "subscription")
-    floor = DataPolicy("local_only", "synthetic")
-    assert not _protected_turn_blocks(claude, False, floor)
-    assert _protected_turn_blocks(codex, False, floor)
+
+    external = _resolved(name, adapter, "subscription")
+    assert not _protected_turn_blocks(external, False, DataPolicy("approved_external", "synthetic"))
+    assert _protected_turn_blocks(external, False, DataPolicy("local_only", "synthetic"))
     turn.arm("balance")
-    assert not _protected_turn_blocks(claude, False)
-    assert _protected_turn_blocks(codex, False)
+    assert _protected_turn_blocks(external, False)
     turn.arm("account")
-    assert _protected_turn_blocks(claude, False)
-    assert not _protected_turn_blocks(claude, True)
+    assert _protected_turn_blocks(external, False)
+    assert not _protected_turn_blocks(None, True)

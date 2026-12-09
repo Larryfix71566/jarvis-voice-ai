@@ -116,10 +116,9 @@ def _protected_turn_blocks(resolved: ResolvedModelRoute | None, private_route: b
                            floor: DataPolicy | None = None) -> bool:
     """True when this turn's protected material may not go to the route.
 
-    Larry, 2026-11-24: only account or password information is barred from
-    leaving the Mac. Account and credential details never go to an external
-    route; any other protected material (a confidential source, a balance,
-    a private workload floor) goes wherever the route may carry it.
+    Account and credential details require a private route. Other protected
+    material must satisfy the selected route's privacy ceiling for both
+    the workload floor and the current turn.
     """
     if private_route:
         return False
