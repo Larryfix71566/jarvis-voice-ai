@@ -33,11 +33,8 @@ from jarvis.sensitive import (
     detect_spoken_credential, leaves_credential_pending,
 )
 
-# Larry, 2026-11-24: "the only text that should be banned from outside the
-# machine would include account or password info". These arm kinds hold
-# account or credential details; every other sensitive kind (a balance, a
-# confidential tool source, imported content) may go to the Claude
-# subscription, which carries every privacy level.
+# Redact recognizable account and credential details independently of the
+# whole-context routing check. Redaction does not lower the source policy.
 ACCOUNT_INFO_KINDS = frozenset({"card", "account", "routing", "iban", "credential"})
 
 
