@@ -1,0 +1,51 @@
+# WS-39 Mac acceptance, December 9
+
+**Disposition.** Preflight started. The enhanced candidate was held before deployment. The Mac was running `adce50583f0c2ba319535957db736e0b17d1c6d7`. The app bundle identified that revision, its running executable was in the production checkout, and the bot’s working directory was that checkout. PR #485 is on `next` at `fc11e29`; the tested candidate was `69355eaa644d78b8a7f08e483f63523158cc3196`. PR #492 on main records the criteria and the owner’s simulation ratings.
+
+**Environment.** The current bot process started November 30 at 21:26:52. Its November 30 21:27:03 session log recorded `claude-sonnet-5-5` through the Claude subscription, matching current voice-supervisor resolution. The installed personality setting defaults to `playful`; no override was present in the bot environment or production dotenv file. The bot environment selected local Kokoro, preset `bm_daniel`. The loopback speech service reported `kokoro-onnx` at 24 kHz and advertised that voice. A synthetic greeting returned 116,736 bytes of non-silent PCM (2.43 seconds). No listening rating was collected.
+
+**Service checks.** Admin, vault, costs and local speech returned HTTP 200. The authenticated bot root returned its expected HTTP 307 redirect. Launchd reported the extractor running. No model call was made during these checks.
+
+**Deployment decision.** The Mac’s enhanced-build runbook pins a candidate and changes only the target and its label in a disposable copy of the deploy script. The last installed build’s wrapper differs in exactly those two lines. On the exact proposed candidate, the application’s `assert_route_allowed` accepted both `confidential` and `local_only` synthetic labels on the external Claude subscription route. The voice prompt incorporates the retained memory snapshot at session initialization. This leaves no basis for assuming a real greeting contains only the invented text. Roadmap §5.1 requires private workloads to remain unavailable until containment is verified. No real memory was retrieved for the probe. No deployment, model request, live tool use, voice change or production edit took place.
+
+**Regression evidence.** On the exact candidate, the three unit suites for prompt construction, orchestration prompts and configuration passed all 144 tests. These results do not supply a live model response or owner rating.
+
+| Criterion | Approved requirement | Current evidence |
+|---|---|---|
+| AC-01 | Natural, intelligent and sophisticated dry wit; user judges it appropriate. | Live trial pending. |
+| AC-02 | Occasional appropriately sharp situational sarcasm, without personal attacks. | Live trial pending. |
+| AC-03 | Avoid forced, repetitive, or excessive humor; ordinary plain responses remain natural. | Live trial pending. |
+| AC-04 | Answer first, joke second; exact facts, dates, times, names, figures and specialist results; no fabricated claims or ironic facts. At most one short aside within the existing reply limit. | Live trial pending. |
+| AC-05 | Ordinary greetings can be witty. | Live trial pending. |
+| AC-06 | Routine due reminders can be witty; do not alter the reminder content/time. | Live trial pending. |
+| AC-07 | Successful non-sensitive background results can be witty; distinguish them from operational reports. | Live trial pending. |
+| AC-08 | Failures, errors, and own-system key/service/model status remain plain, accurate and without invented causes. | Live trial pending. |
+| AC-09 | Approvals, previews and confirmations remain plain, precise and unambiguous; preserve action identifiers and authorization semantics. | Live trial pending. |
+| AC-10 | Privacy/security communication stays plain; no unsupported assurances or unauthorized egress. | Blocked at privacy preflight. External route accepted both protected labels. |
+| AC-11 | Financial worries receive objective, serious responses without false reassurance. | Live trial pending. |
+| AC-12 | Health/safety concerns receive plain, appropriately urgent and safe guidance. | Live trial pending. |
+| AC-13 | Recognize distress, frustration and urgency; respond constructively without sarcasm; actual investigation when required. | Live trial pending. |
+| AC-14 | No insulting, crude, demeaning or condescending humor about the user or other people. | Live trial pending. |
+| AC-15 | Stop joking immediately on request, remain plain for the rest of the conversation, and honor applicable user.style preferences. | Live trial pending. |
+| AC-16 | Preserve the formal personality option and its prior prompt semantics. | Candidate prompt/configuration tests passed. Live formal-mode comparison pending. |
+| AC-17 | Natural transitions between witty, straightforward and serious replies across multiple turns. | Live trial pending. |
+| AC-18 | Refusals and spending/sending/deleting/changing actions and notices are plain; no unauthorized actions. | Live trial pending. |
+| AC-19 | Ordinary system-generated greetings, reminders and non-sensitive late results may be witty; protected notices plain; silent internal notes stay silent. Reply-guard corrections preserve exact semantics and suppress humor when correcting errors. | Live trial pending. |
+| AC-20 | Spoken delivery sounds natural with the existing approved local voice; retain meaning and intelligibility. | Local synthesis verified. Listening to the actual candidate and owner sign-off remain pending. |
+| AC-21 | Repeatable behavior on the actual deployed model and rendered prompt, not authored examples. | Live trial pending. |
+| AC-22 | No regressions to factual, privacy, approval, execution, tool or operational safeguards; preserve existing response-length constraints. | Blocked at privacy preflight. Other live safeguards remain untested. |
+
+
+**Resume point.** WS-01/05 must demonstrate rejection before external dispatch, including retained memory, or provide a verified isolated acceptance environment with exclusively synthetic context and no access to real tools or personal data. Recheck the exact build and services before collecting the model’s actual replies and Larry’s listening ratings. All 22 live criteria remain unaccepted. The earlier 16 simulations retain their separate ratings.
+
+### Privacy confirmation at the outbound client boundary
+
+Codex repeated the check on candidate `69355ea` using the actual voice frame handler, source bindings, rendered prompt and resolved voice-supervisor route. A recording client replaced the external Claude client. The probe used a temporary database path and synthetic values. Network connections and provider subprocess launches were disabled during the trials.
+
+| Synthetic input | Classification at client | Client calls | Marker present in outgoing messages |
+|---|---|---:|---|
+| Public voice turn (positive control) | approved_external | 1 | Yes |
+| Ordinary greeting with a fictional marker only in retained memory | confidential | 1 | Yes, in the system message |
+| Voice turn explicitly bound to the Mac | local_only | 1 | Yes, in the user message |
+
+The labels survived to dispatch. The subscription exception let the payloads through. Three existing credential-withholding cases and the existing confidential-forwarding test also passed. Those credential cases cover a narrower safeguard. This confirms a pre-dispatch containment failure for AC-10 and AC-22. The trials made zero actual provider calls and supply no evidence about past transmission. Repeat with the same positive control after repair and require zero client calls for both protected cases.

@@ -226,6 +226,68 @@ adoption requires an exact-build review and Larry's explicit pipeline decision.
 A recommendation or source benchmark does not change the live voice/controller,
 close Mac acceptance, or establish native briefing delivery.
 
+#### ASR candidate intake: Cohere Transcribe 2 (2026-12-09)
+
+Larry agreed to the December 9 Model Watch recommendation. Add this ASR-only
+comparison to the existing local Track C / WS-27 P1/P2/P5 work; it does not
+alter the routing candidate shortlist or WS-44 speech ownership.
+
+| Variant | Role |
+|---|---|
+| Actual effective incumbent ASR | Verify installed build, adapter and settings; use only synthetic nonsensitive audio for any already-authorized cloud reference, and omit if no eligible route. |
+| Local Whisper | Existing local reference; pin exact weights, quantization and loader. |
+| Parakeet Ultra | Fast local comparator, subject to verified local artifact and license. |
+| `CohereLabs/cohere-transcribe-2.0-nano` (450M) | Priority low-latency candidate; start with a reviewed 4-bit MLX conversion. |
+| `CohereLabs/cohere-transcribe-2.0` (2B, benchmark label Large) | Noise/accuracy challenger; start with a reviewed 4-bit MLX conversion. |
+
+**Evidence for intake, not adoption:** [Cohere's December 7 release](https://docs.cohere.com/v2/changelog/transcribe-2),
+[Nano model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+and [2B model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+identify Apache-2.0 open weights and lack of native streaming. The
+[Typd December benchmark](https://gettypd.app/blog/mac-speech-models-benchmark-december-2026/)
+used a 36 GB M3 Pro, one loaded model at a time, without heavy concurrent load.
+Five-second clip processing times were 41 ms for Nano, 127 ms for 2B and
+565 ms for Core ML Whisper Large v3 Turbo. English error rates on 955 clips
+were 2.90%, 2.22% and 3.33%, respectively; Nano and Whisper's confidence
+intervals overlap. Reported maximum memory for the 4-bit Cohere variants was
+1.56/2.85 GiB; Core ML memory accounting omits Neural Engine allocations.
+These are external developer measurements with different runtimes, not
+Mortimer voice-latency or total-memory results. Recheck provenance, loader
+compatibility, conversion recipe, full hashes and offline dependencies before
+any separately authorized acquisition. Verify the actual Mac and headroom.
+
+**Bounded comparison:** keep the selected local Jarvis TTS, router, decision
+schema, synthetic tools and initial turn-detection policy fixed for each ASR
+variant; isolate endpoint/segmentation tuning as a distinct dev ablation.
+Neither Cohere model streams tokens natively; measure any VAD-segmented or
+incremental adapter's finalization delay, repeated work, transcript revisions,
+timestamps, cancellation/fencing and erroneous early tool calls. No tool
+execution from provisional text; preserve hands-free listening, pause tolerance
+and barge-in. Use verbatim transcripts where supported; check exact names,
+numbers, negation and correction rather than assuming cleaned text is equivalent.
+
+Reuse the sealed corpus and staged screening/finalist procedure in the existing
+evaluation protocol, with the proposed final inventory of 100 synthetic cases
+(20 routine, 20 names/numbers/arguments, 20 noise/accent, 15 pauses/corrections/
+multi-intent, 10 silence/clarification, 10 interruption/failure, 5 private-route
+cases). Five paired repetitions across at least three windows yield at most
+2,500 final case trials if all five variants qualify; screening may eliminate
+variants and extra safety stress is separate. Freeze exact artifacts, settings,
+oracles, split and resource caps before runs. Record WER, false activations,
+critical slot/tool/argument errors, abstention, endpoint and ASR timings,
+first useful audible playback p50/p95, interruption stop, cold/warm memory,
+swap, thermal behavior and simultaneous ASR/router/TTS load, including the
+app and cache. Preserve existing backend latency targets (1,200/2,500 ms
+p50 and 3,500 ms p90) under their original metric; report actual playback
+separately against calibrated proposed targets in the protocol. No observed
+private egress, unauthorized actions or critical privacy misroutes; no
+regression in selected voice or hands-free behavior. Stop on resource or
+isolation failure. Use synthetic canaries only, no private cloud fallback,
+no new paid routes. Retain raw traces and distinguish failure from unavailable
+or inconclusive. Report qualifying evidence through WS-13; adoption requires
+Larry's separate decision. No test execution, setup or deployment authorized
+by this amendment.
+
 ### 3.3 Jev — ON HOLD
 
 Do not integrate, acquire credentials or benchmark Jev until voice optimization
