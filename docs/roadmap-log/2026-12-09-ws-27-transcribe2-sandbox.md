@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: codex
 rows: [WS-27]
-prs: []
+prs: [491]
 ---
 
 # WS-27 — Transcribe 2 ASR candidate intake
