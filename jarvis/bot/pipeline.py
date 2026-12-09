@@ -2460,7 +2460,7 @@ async def send_app_message_checked(transport: Any, message: dict) -> None:
 
 
 async def run_session(transport: Any, webrtc_connection: Any = None,
-                      client_messages: Any = None) -> None:
+                      client_messages: Any = None, *, personality_trial=None) -> None:
     """Build per-connection resources and run the pipeline to completion.
 
     ``webrtc_connection`` is the SmallWebRTC case's connection object (its
@@ -2469,6 +2469,15 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
     (native-audio plan D7), placed after ``transport.input()`` and bound to
     the same two handlers. A session has one or the other.
     """
+    if personality_trial is not None:
+        # Host-only launch path. Network transports never select a trial.
+        from jarvis.bot.personality_trial import PersonalityTrial
+        if (type(personality_trial) is not PersonalityTrial or transport is not None
+                or webrtc_connection is not None or client_messages is not None):
+            raise ValueError("a personality trial requires its isolated launcher")
+        await personality_trial.run()
+        return
+
     # MORTIMER_SESSION_MISSES_PLAN.md S3 — Deepgram Flux streams for the
     # whole connection and emits no usage metric, so the session's
     # wall-clock is what the teardown below bills as streamed audio.

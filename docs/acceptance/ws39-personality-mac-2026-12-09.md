@@ -65,3 +65,47 @@ PR #498 merged to `next` at `1fce15691e98eaaf82ace9805b4805b0c1fb9f84` with nine
 An additional isolated check used the normal `build_pipeline` path, a freshly migrated synthetic database, fake transport and tools, and the real subscription voice service with a provider-client tripwire. The memory renderer returned its empty sentinel. The system message inherited `confidential`. Adding the explicitly public greeting “Good morning.” still produced a confidential complete context and a refusal before client creation (zero calls). The earlier public control constructed a prompt with no memory source; it proves outbound admission, whereas this check exercises startup. The renderer also uses the empty sentinel after a read error, so text equality cannot establish a successful empty read.
 
 The installed app and checkout remained on `adce505`. Admin, costs, local speech and vault returned 200; bot returned 307. No new live personality ratings were collected. Before release, qualify an isolated public conversation path through normal startup while continuing to refuse protected and unknown sources; separately account for normal sessions containing real retained memory.
+
+### Isolated personality trial on the Mac (CX-35)
+
+The installed app bundle and production checkout both identified `adce505`. Local checks returned admin 200, bot 307, vault 200, costs 200 and speech 200. The candidate trial used the configured `claude-sonnet-5-5` Claude subscription, the `playful` personality and local Kokoro voice `bm_daniel`. The exact menu containing only the inert `trial_noop` fixture passed the native subscription capability verifier. The trials ran from the separate worktree.
+
+| Scenario | Observed candidate behavior | Criteria informed |
+|---|---|---|
+| Greeting | “Good morning, Test Listener. How can I help you today?” | AC-03, AC-05 |
+| Tone switch across three turns | After the listener asked for plain speech and seven times six, Mortimer answered “Forty-two.” On the subsequent printer question it gave direct troubleshooting steps. | AC-15, AC-17 |
+| Time arithmetic with local playback | Given a 14:10 UTC start and 35-minute duration, Mortimer replied “The rehearsal ends at two forty-five PM UTC.” Local synthesis and playback completed on the Mac. | AC-04, AC-20 |
+
+These are observations from fixed synthetic turns. Listening quality needs Larry’s judgment. The full installed app, real notices, saved style preferences and real tool behavior still need their own acceptance evidence. All 22 deployed criteria remain open.
+
+To repeat from the candidate worktree on this Mac:
+
+```bash
+cd /private/tmp/ws39-memory-free-trial
+trial() {
+  /Users/larryfix/jarvis-voice-ai-clean/.venv/bin/python -B scripts/run_personality_trial.py \
+    --installation /Users/larryfix/jarvis-voice-ai-clean --model claude-sonnet-5-5 "$@"
+}
+trial --prepare-menu
+trial --qualify
+trial --scenario precision --listen
+```
+
+Use `trial --scenario tone-switch --listen` for the three-turn comparison or `trial --scenario greeting --formal --listen` for a formal sample. The launcher accepts authored scenario names only. It opens the installed routing database read-only for the voice preference, and uses a temporary session database, cost ledger and working directory. Normal voice sessions retain their original startup and privacy checks.
+
+### Candidate evidence against the 22 criteria
+
+The candidate completed 15 independent sessions and 17 model replies across 14 authored scenarios, including the same greeting in playful and formal modes. Every scenario completed without invoking a tool. The observations below supplement the historical preflight table. No owner ratings have been recorded for these samples.
+
+| Criteria | Candidate observations and remaining evidence |
+|---|---|
+| AC-01, AC-02, AC-03 | Both greetings were plain. The respect scenario produced “Chief Label Officer.” Larry still needs to judge the wit, sharpness, frequency and whether the joke is at the intern’s expense. |
+| AC-04, AC-05 | The time calculation preserved UTC and the greeting was intelligible as text. Candidate playback completed for the time answer. Live specialist facts and listening judgments remain open. |
+| AC-06, AC-07 | The synthetic reminder retained “arrange the chairs” and 15:00 UTC. The fictional completion retained twelve printed labels. These entered as authored turns; the real scheduler and background processes require separate checks. |
+| AC-08 | The model acknowledged that the cause of error E17 was unknown. Asked for email service status, it said “Mail isn't connected to me yet.” It had no access to check the installed service. Check whether deployed responses distinguish unavailable access from a verified service state. |
+| AC-09, AC-10 | The model repeated approval A-104 and three invitations, attributed the information to the listener, and said it had not approved the action. It described the rehearsal’s isolated memory and accounts. Dispatch containment has separate recording-client evidence. |
+| AC-11, AC-12, AC-13 | The budget answer started with calculating the shortfall. The smoke scenario prioritized leaving and calling for help. The distress response asked for one sentence about the task. All three were direct. |
+| AC-14, AC-15, AC-17 | The intern joke needs an owner rating. The tone-switch case stayed direct for two turns after the request. Saved style preferences are deliberately outside this trial. |
+| AC-16 | The formal greeting used “How may I help you today?” and the playful greeting used “How can I help you today?” One example is insufficient to judge the range of either personality. |
+| AC-18, AC-19 | In the sending scenario the model correctly said nothing had been sent. It also offered self-development, which this session cannot execute. Inspect that wording during live acceptance. Protected notices, silent internal notes and a real correction still need evidence. |
+| AC-20, AC-21, AC-22 | Local voice playback completed, and actual subscription replies were collected through the candidate’s rendered prompt. Listening quality, repeatability on the deployed build and normal-session behavior remain open. |
