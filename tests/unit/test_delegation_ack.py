@@ -17,12 +17,16 @@ from jarvis.bot.delegation_ack import ACK_RESPONSE, LocalAcknowledgement, local_
 from jarvis.bot.providers import TTSConfigError
 from jarvis.bot.pipeline import request_bound_service
 from jarvis.prompts import LOCAL_ACK_SENTENCE
-from tests.integration.test_bot_wiring import FakeTransport, fakes, runtime, _system_prompt_of
+from tests.integration import test_bot_wiring as _bot_wiring
+from tests.integration.test_bot_wiring import FakeTransport, _system_prompt_of
 from jarvis.bot.pipeline import build_pipeline
 from jarvis.bot.local_tts import LocalSpeechTTSService
 from jarvis.prompts import LOCAL_ACK_GUIDANCE
 from tests.unit.test_current_request_arrival import fixture, user_context
 from tests.unit.test_subscription_voice_failure_order import RecordingTTS, Tap
+
+fakes = _bot_wiring.fakes
+runtime = _bot_wiring.runtime
 
 DOWN = FrameDirection.DOWNSTREAM
 

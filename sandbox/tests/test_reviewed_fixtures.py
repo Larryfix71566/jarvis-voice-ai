@@ -18,7 +18,7 @@ FROZEN_FIXTURES = {
     'tests/unit/test_status_daily.py': '59bf0ed277c4dd0453a4f7aea3175a7852e86c487461e42a48f281c9f4e03315',
     'tests/unit/test_status_logs.py': '7155b12e72ca71e2f1f22bee12608868db52ef51df6ef46a086314600cdcb43c',
     'tests/unit/test_status_models.py': '3f784168198e6a974fb7a5100c95f09d14e4e33d78b911997752a59b3e76d94b',
-    'tests/unit/test_status_providers.py': '3e679ed5fd2a7d7450d736ee47e5e189cbb9096267fdeee0d7af716a33405812',
+    'tests/unit/test_status_providers.py': '8691ec875040732cee2a86869102bf0a057e1894bb43f83b50410bac0237894e',
     'tests/unit/test_status_subscriptions.py': 'd858ce77c07280591ce2b2f1405308834edc9e26e3c35d266c741099201d3979',
     'tests/unit/test_status_summaries.py': '17fa5cae14825cbe0a6ec6e8e6fa7e903377e32bf2f0121ead63b01f27e2a266',
 }

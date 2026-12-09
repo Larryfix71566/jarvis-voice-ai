@@ -523,7 +523,7 @@ class SubscriptionVoiceLLMService(LLMService):
                     # already gone. With a TTS that pushes the spoken text
                     # itself nothing else would commit the sentence, and it
                     # would open the next reply's message; this frame commits
-                    # it the same way. With a word-timestamp TTS (ElevenLabs),
+                    # it the same way. With a word-timestamp TTS,
                     # when the partial reply produced audio, pipecat commits
                     # the sentence itself when its audio context ends; this
                     # frame then finds no open turn and does nothing. When it
