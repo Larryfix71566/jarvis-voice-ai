@@ -805,9 +805,10 @@ Sources: [verified-gap plan §§12–14](docs/plans/MORTIMER_VERIFIED_GAP_CLOSUR
 - **Implemented by:** Codex
 - **Remaining work / acceptance:** The app-build/self-edit action-claim ordering fix landed and PR #115 passed full CI with it. Larry retains the original physical/live acceptance.
 - **Model version:** not recorded; do not infer from system name.
-- **Where:** main (`539f8f6` foundation; PR #125 `ab2a2ef` claim-order fix); shared-roadmap documentation: `codex/isolated-20260924`
+- **Where:** main (`539f8f6` foundation; PR #125 `ab2a2ef` claim-order fix); shared-roadmap documentation: `codex/isolated-20260924`; full acceptance coordination: `codex/ws01-acceptance-ownership`
 - **Plan:** `docs/plans/MORTIMER_VERIFIED_GAP_CLOSURE_PLAN.md`. The 12 gap-index plans fold into it (CX-05).
 - **Scope:** Existing WS-01 scope includes execution routes in `jarvis/admin/server.py`. This bounded follow-up changes only app-build/self-edit terminal claim ordering there, focused tests in `tests/unit/test_admin_appbuild.py` and `tests/unit/test_admin_selfedit.py`, this row's plan/acceptance evidence, and `ROADMAP.md` status. It does not edit WS-08 orb files or alter idempotency decisions.
+- **Acceptance ownership:** Codex coordinates all six checklist groups, runs the available checks, gathers receipts from dependency owners and follows up on failures. Larry supplies physical actions and first-person observations where required. The exact-candidate verifier is independent.
 - **Next step:** Complete the original WS-01 physical/live acceptance on a frozen deployed candidate. The action-claim CI repair is on main; no new WS-01 code change was found in this read-only review.
 - **Updated:** 10-02 (source/receipt recheck; no new live gate)
 
