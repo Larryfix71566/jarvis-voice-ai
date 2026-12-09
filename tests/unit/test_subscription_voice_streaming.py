@@ -258,16 +258,15 @@ async def test_start_frame_prestarts_before_any_prompt_and_first_turn_reuses_ids
 
 
 @pytest.mark.parametrize("case", ["streaming-off", "prestart-off", "no-context",
-                                 "confidential", "mixed", "mutated", "unregistered"])
-@pytest.mark.usefixtures("subscription_without_carry")
+                                 "confidential", "local_only", "mixed", "mutated", "unregistered"])
 async def test_start_frame_never_preloads_unapproved_context(setup, monkeypatch, case):
     native, sources = StreamNative(), VoiceSources()
     if case == "prestart-off":
         monkeypatch.setenv("JARVIS_VOICE_PRESTART_ENABLED", "0")
     service = setup(native, streaming=case != "streaming-off",
                     prestart=True, sources=sources)
-    ctx = startup_context(sources, "confidential" if case == "confidential" else
-                          "approved_external")
+    level = case if case in {"confidential", "local_only"} else "approved_external"
+    ctx = startup_context(sources, level)
     if case == "mixed":
         msg = {"role": "assistant", "content": "Synthetic history, never preload."}
         sources.bind(msg, DataPolicy("approved_external", "synthetic-fixture"))

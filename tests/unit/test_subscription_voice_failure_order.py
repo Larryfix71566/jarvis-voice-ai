@@ -392,16 +392,17 @@ async def test_midstream_failure_treats_the_fixed_sentence_as_the_buffered_failu
         assert r.sources.floor == floor
 
 
-async def test_midstream_failure_leaves_nothing_behind_for_the_next_reply(rig):
-    """The fixed sentence is committed in its own turn, not carried into the next."""
+async def test_midstream_failure_with_unclassified_history_blocks_retry(rig):
+    """The fixed sentence stays separate and its unknown source blocks a retry."""
     async with rig(BreaksMidStream(then=("Recovered.",))) as r:
         await midstream_failure(r)
         await r.start_turn("Try again.")
         await r.settle(lambda: len(r.assistant()) == 3)
         assert [message["content"] for message, _ in r.assistant()] == [
-            PARTIAL, FAILED, "Recovered."]
-        assert r.spoken() == SENTENCES + [FAILED, "Recovered."]
-        assert r.assistant()[2][1] != UNKNOWN
+            PARTIAL, FAILED, FAILED]
+        assert r.spoken() == SENTENCES + [FAILED, FAILED]
+        assert r.assistant()[2][1] == UNKNOWN
+        assert len(r.native.requests) == 1
 
 
 async def test_midstream_failure_pushes_one_response_start_and_one_end(rig):
@@ -446,8 +447,9 @@ async def test_whitespace_only_stream_then_failure_sounds_like_the_buffered_fail
         assert (r.spoken(), speech(r), r.assistant(), r.errors()) == reference
         assert reference[0] == [FAILED] and reference[2] == [(FAILED_MESSAGE, UNKNOWN)]
         await r.turn("Try again.")
-        assert [message["content"] for message, _ in r.assistant()] == [FAILED, "Recovered."]
-        assert r.assistant()[1][1] != UNKNOWN
+        assert [message["content"] for message, _ in r.assistant()] == [FAILED, FAILED]
+        assert r.assistant()[1][1] == UNKNOWN
+        assert len(r.native.requests) == 1
 
 
 # -- the reply guard in "correct" mode ----------------------------------------
@@ -493,9 +495,10 @@ async def test_midstream_failure_through_a_word_timestamp_tts(rig):
         await r.start_turn("Try again.")
         await r.settle(lambda: len(r.assistant()) == 3)
         assert [message["content"] for message, _ in r.assistant()] == [
-            PARTIAL, FAILED, "Recovered."]
-        assert r.assistant()[2][1] != UNKNOWN
-        assert r.emitted() == PARTIAL.split() + FAILED.split() + ["Recovered."]
+            PARTIAL, FAILED, FAILED]
+        assert r.assistant()[2][1] == UNKNOWN
+        assert len(r.native.requests) == 1
+        assert r.emitted() == PARTIAL.split() + FAILED.split() * 2
 
 
 # -- barge-in -----------------------------------------------------------------
@@ -555,26 +558,27 @@ async def test_interruption_right_after_the_failure_frames_leaves_the_next_turn_
                        and not r.service._context_lock.locked())
         await r.worker.queue_frame(InterruptionFrame())
         await r.settle(lambda: bool(of(r.out.down, InterruptionFrame)))
-        await r.start_turn("Try again.")
-        await r.settle(lambda: r.assistant()[-1][0]["content"] == "Recovered.")
-        assert r.assistant()[-1][1] != UNKNOWN
-        # Nothing of the failed turn was merged: the fixed sentence, if the
-        # interruption left time to commit it, stands alone and is the only
-        # unclassified message.
-        for message, policy in r.assistant()[:-1]:
+        before = r.assistant()
+        for message, policy in before:
             assert (message == FAILED_MESSAGE) == (policy == UNKNOWN)
             assert message == FAILED_MESSAGE or PARTIAL.startswith(message["content"])
-        assert r.spoken().count(FAILED) <= 1 and r.spoken()[-1] == "Recovered."
+        floor = r.sources.policy_for_context(r.context).level
+        await r.start_turn("Try again.")
+        await r.settle(lambda: len(r.assistant()) > len(before))
+        assert r.assistant()[:-1] == before
+        if floor == "approved_external":
+            assert len(r.native.requests) == 2
+            assert r.spoken()[-1] == "Recovered."
+        else:
+            assert len(r.native.requests) == 1
+            assert r.assistant()[-1] == (FAILED_MESSAGE, UNKNOWN)
+            assert r.spoken()[-1] == FAILED
 
 
 # -- does an unclassified message make the route refuse the next turn? --------
 
-@pytest.mark.parametrize("carry", [True, False])
-async def test_turn_after_an_unclassified_assistant_message(rig, monkeypatch, request, carry):
-    """The Claude subscription carries every level (2026-11-24), so the turn
-    after an UNKNOWN message is sent. Before that decision it was refused."""
-    if not carry:
-        request.getfixturevalue("subscription_without_carry")
+async def test_turn_after_an_unclassified_assistant_message(rig, monkeypatch):
+    """Unclassified history prevents a second subscription request."""
     monkeypatch.setenv(STREAM_ENV, "1")
     monkeypatch.setenv("JARVIS_VOICE_PRESTART_ENABLED", "0")
     native = Native(fail=True)
@@ -585,9 +589,9 @@ async def test_turn_after_an_unclassified_assistant_message(rig, monkeypatch, re
         refused = Mock(wraps=voice._log_voice_failure)
         monkeypatch.setattr(voice, "_log_voice_failure", refused)
         await r.turn("Try again.")
-        assert len(native.requests) == (2 if carry else 1)
+        assert len(native.requests) == 1
         raised = [type(call.args[0]).__name__ for call in refused.call_args_list]
-        assert raised == (["RuntimeError"] if carry else ["ModelRouteError"])
+        assert raised == ["ModelRouteError"]
 
 
 # -- the frames the service itself pushes (mocked fixture, no pipeline) -------

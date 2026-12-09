@@ -222,7 +222,6 @@ async def test_foreign_or_mutated_continuation_cannot_resume_native_session(setu
     await service._close_turn()
 
 
-@pytest.mark.usefixtures("subscription_without_carry")
 @pytest.mark.asyncio
 async def test_unclassified_context_and_private_tool_results_refuse_before_transmission(setup):
     native = Native(tool=True)
@@ -268,7 +267,6 @@ async def test_error_is_payload_free_and_never_falls_back(setup, caplog):
     assert "PRIVATE_PROVIDER_ERROR_CANARY" not in caplog.text
 
 
-@pytest.mark.usefixtures("subscription_without_carry")
 @pytest.mark.asyncio
 async def test_refusal_before_transmission_is_logged_with_its_reason(setup, caplog):
     native = Native()
@@ -331,11 +329,8 @@ def test_codex_or_paid_voice_route_is_not_accepted():
     "Use the key sk-ant-SYNTHETICSYNTHETICSYNTHETIC0000 for that.",
 ])
 async def test_account_or_password_details_are_withheld_and_the_turn_still_runs(setup, said):
-    # Larry, 2026-11-24: account or password info never leaves the Mac, and a
-    # confidential label alone no longer refuses the subscription.
     native = Native()
     service = setup(native)
-    service.policy_for_context = lambda _: DataPolicy("confidential", "retained-memory-snapshot")
     ctx = context()
     ctx.get_messages()[-1]["content"] = said
     await service._process_context(ctx)
@@ -349,13 +344,45 @@ async def test_account_or_password_details_are_withheld_and_the_turn_still_runs(
 
 
 @pytest.mark.asyncio
-async def test_ordinary_confidential_turn_is_sent_unchanged(setup):
+async def test_redaction_does_not_make_confidential_context_public(setup):
     native = Native()
     service = setup(native)
-    service.policy_for_context = lambda _: DataPolicy("local_only", "synthetic-private")
-    await service._process_context(context())
-    assert len(native.requests) == 1
-    assert "Read the synthetic clock." in repr(native.requests[0])
+    service.policy_for_context = lambda _: DataPolicy("confidential", "synthetic-memory")
+    ctx = context()
+    ctx.get_messages()[-1]["content"] = "Pay it from checking account 000123456789 please."
+    with pytest.raises(ModelRouteError):
+        await service._process_context(ctx)
+    assert ctx.get_messages()[-1]["content"] == voice.ACCOUNT_DETAILS_WITHHELD
+    assert native.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["public", "retained_memory", "local_input"])
+async def test_voice_subscription_enforces_bound_sources_at_dispatch(setup, source):
+    from jarvis.memory import classify_memory_context
+    from jarvis.voice_sources import VoiceSources, bound_context_type
+
+    public = DataPolicy("approved_external", "synthetic-public")
+    sources = VoiceSources()
+    retained = source == "retained_memory"
+    system = {"role": "system", "content": "Synthetic memory" if retained else "Synthetic greeting"}
+    user = {"role": "user", "content": "Good morning"}
+    system_policy = classify_memory_context(system["content"]).policy if retained else public
+    sources.bind(system, system_policy)
+    sources.bind(user, DataPolicy("local_only", "synthetic-user") if source == "local_input" else public)
+    ctx = bound_context_type()(sources=sources, messages=[system, user], tools=context().tools)
+    native = Native()
+    service = setup(native)
+    service.sources = sources
+    service.policy_for_context = sources.policy_for_context
+    await service.process_frame(LLMContextFrame(ctx), FrameDirection.DOWNSTREAM)
+    if source == "public":
+        assert len(native.requests) == 1
+        assert user in native.requests[0][1]["messages"]
+        service.push_error.assert_not_awaited()
+    else:
+        assert native.requests == []
+        service.push_error.assert_awaited_once()
     await service._close_turn()
 
 
@@ -439,7 +466,6 @@ async def test_production_voice_menu_reaches_the_native_client_on_every_turn(set
     assert "console_action" in names
     for name in names:
         service.register_function(name, AsyncMock())
-    service.policy_for_context = lambda _: DataPolicy("confidential", "retained-memory-snapshot")
     await service._process_context(ctx)
     assert len(native.requests) == 1
     assert service.run_function_calls.await_args.args[0][0].function_name == "local_weather"

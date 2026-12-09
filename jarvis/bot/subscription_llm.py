@@ -316,9 +316,7 @@ class SubscriptionVoiceLLMService(LLMService):
         # partial assistant message is classified (VoiceSources.added matches
         # by prefix); otherwise an interrupted streamed reply re-enters the
         # next turn's context as UNKNOWN, which raises the session's source
-        # floor to confidential. The Claude subscription has carried every
-        # level since 2026-11-24, so the next turn is still sent; a route
-        # without that carry refuses it.
+        # floor to confidential, which blocks external subscription dispatch.
         streamed, meta = self._streamed, self._streamed_meta
         self._streamed, self._streamed_meta = [], None
         if streamed and meta is not None and self.sources is not None:
