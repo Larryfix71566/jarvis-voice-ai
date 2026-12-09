@@ -49,3 +49,11 @@ Codex repeated the check on candidate `69355ea` using the actual voice frame han
 | Voice turn explicitly bound to the Mac | local_only | 1 | Yes, in the user message |
 
 The labels survived to dispatch. The subscription exception let the payloads through. Three existing credential-withholding cases and the existing confidential-forwarding test also passed. Those credential cases cover a narrower safeguard. This confirms a pre-dispatch containment failure for AC-10 and AC-22. The trials made zero actual provider calls and supply no evidence about past transmission. Repeat with the same positive control after repair and require zero client calls for both protected cases.
+
+### Post-merge check on 0f7c523
+
+PR #495 merged into `next` as `0f7c523705fb1e23ff713ecbdc9204545a935017`. On that exact revision the offline voice-frame probe recorded one public client call, zero calls for a greeting with confidential retained memory, and zero for explicitly local-only input. Both protected markers were absent at the recording client. No live provider received these inputs.
+
+The Mac still ran `adce505`. Admin, vault, costs and local speech returned 200; the bot returned its expected 307. The local speech endpoint reported Kokoro ONNX at 24 kHz.
+
+Release verification remains open. The controller fixture hash for `test_status_providers.py` and the four Pyflakes findings in `test_delegation_ack.py` reproduced on the merged revision. In the deployer's clean Python environment, the local-speech gate passed six checks and failed its vendor-name scan at a comment in `jarvis/bot/subscription_llm.py`. The cloud-import check passed. Installation was held before modifying production. The next live trial requires a passing build and a session limited to synthetic history and disabled real tools. The 22 personality criteria are still open.
