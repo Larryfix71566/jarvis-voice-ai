@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-35]
-prs: []
+prs: [510]
 ---
 # 2026-12-09: WS-35 where the 8-second miniaturize hold goes (Claude)
 
