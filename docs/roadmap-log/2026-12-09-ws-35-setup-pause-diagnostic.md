@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-35]
-prs: []
+prs: [508]
 ---
 # 2026-12-09: WS-35 does the test's setup trigger the outside hide? (Claude)
 
