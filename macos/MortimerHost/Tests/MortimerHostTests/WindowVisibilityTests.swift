@@ -56,7 +56,21 @@ final class WindowVisibilityTests: XCTestCase {
     // bound or an assertion condition.
     private var traceOrigin: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var traceActive = false
+    /// When false, the observer's routine didUpdate traffic (receipt, queue,
+    /// duplicate, superseded) is counted, not listed; deliveries and every
+    /// other notification are still listed.
+    private var traceVerbose = true
+    private var traceSuppressed = 0
     private var traceLines: [String] = []
+
+    private func traceObserverLine(_ line: String) {
+        if !traceVerbose && (line.contains("DidUpdate") || line.hasPrefix("publish.queued")
+            || line.hasPrefix("publish.duplicate") || line.hasPrefix("publish.superseded")) {
+            if traceActive { traceSuppressed += 1 }
+            return
+        }
+        traceMark(line)
+    }
 
     private func traceNow() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
@@ -398,7 +412,7 @@ final class WindowVisibilityTests: XCTestCase {
         let traceViewID = ObjectIdentifier(view)
         WindowVisibilityView.traceSink = { [weak self] id, line in
             guard id == traceViewID else { return }
-            self?.traceMark(line)
+            self?.traceObserverLine(line)
         }
         defer { WindowVisibilityView.traceSink = nil }
         view.changed = { [weak self] in
@@ -446,7 +460,8 @@ final class WindowVisibilityTests: XCTestCase {
         traceActive = true
         traceMark("fixture window=\(ObjectIdentifier(window)) number=\(window.windowNumber) view=\(traceViewID) viewInFixture=\(view.window === window) reports.last=\(String(describing: reports.last))")
         var postedTokens: [NSObjectProtocol] = []
-        for name in [NSWindow.willMiniaturizeNotification, NSWindow.didMiniaturizeNotification] {
+        for name in [NSWindow.willMiniaturizeNotification, NSWindow.didMiniaturizeNotification,
+                     NSWindow.didDeminiaturizeNotification] {
             postedTokens.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: nil) { [weak self] note in
                 guard Thread.isMainThread else { return }
                 MainActor.assumeIsolated {
@@ -473,24 +488,33 @@ final class WindowVisibilityTests: XCTestCase {
         // Diagnostics only, after both assertions: run the main queue once
         // (a sentinel block queued now runs after every block already queued)
         // to show whether a callback was still waiting when the bound ended.
-        var sentinelRan = false
+        let sentinelRan = TraceFlag()
         DispatchQueue.main.async { [weak self] in
-            sentinelRan = true
-            self?.traceMark("postassert.sentinel.ran")
+            MainActor.assumeIsolated {
+                sentinelRan.value = true
+                self?.traceMark("postassert.sentinel.ran")
+            }
         }
         traceMark("postassert.drain.begin reports.last=\(String(describing: reports.last))")
         let drainStarted = Date()
-        while !sentinelRan && Date().timeIntervalSince(drainStarted) < 1.0 {
+        while !sentinelRan.value && Date().timeIntervalSince(drainStarted) < 1.0 {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
-        traceMark("postassert.drain.end sentinelRan=\(sentinelRan) reports.last=\(String(describing: reports.last))")
-        traceActive = false
-        print("VISIBILITY_MINIMIZE_TRACE clock=uptime seconds since test start: " + traceLines.joined(separator: " | "))
+        traceMark("postassert.drain.end sentinelRan=\(sentinelRan.value) reports.last=\(String(describing: reports.last))")
+        // Keep tracing, less verbosely, through deminiaturize: when AppKit
+        // posts didMiniaturize, if it does.
+        traceVerbose = false
+        traceMark("deminiaturize.start isMiniaturized=\(window.isMiniaturized)")
         window.deminiaturize(nil)
+        traceMark("deminiaturize.return isMiniaturized=\(window.isMiniaturized)")
         markPhase("deminiaturize-call")
         showWithoutActivating(window)
+        traceMark("deminiaturize.show.return isMiniaturized=\(window.isMiniaturized)")
         markPhase("deminiaturize-show-call")
         waitForVisibleFixture(window, phase: "deminiaturize", until: { !window.isMiniaturized && reports.last == true })
+        traceMark("deminiaturize.settled suppressedDidUpdateLines=\(traceSuppressed)")
+        traceActive = false
+        print("VISIBILITY_MINIMIZE_TRACE clock=uptime seconds since test start: " + traceLines.joined(separator: " | "))
         markPhase("deminiaturize-settled", pumped: true)
         XCTAssertFalse(window.isMiniaturized)
         XCTAssertEqual(reports.last, true)
@@ -499,6 +523,77 @@ final class WindowVisibilityTests: XCTestCase {
         pumpEvents(until: { reports.last == false })
         markPhase("detach-reported", pumped: true)
         XCTAssertEqual(reports.last, false)
+    }
+
+    /// Diagnostics only (WS-35, #508), hosted runner only, no assertions:
+    /// repeats the minimize step four times on one fixture and prints a
+    /// trace for each, to catch the case where the bound ends without a
+    /// report. Removed once the cause is fixed.
+    func testZZDiagnosticMinimizeTraceRepeated() throws {
+        guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" else {
+            throw XCTSkip("hosted-runner diagnostic only")
+        }
+        traceOrigin = traceNow()
+        let appEvents = AppEventRecorder(started: Date())
+        appEvents.start()
+        defer { appEvents.stop() }
+        let originalPolicy = try prepareVisibleWindowServer()
+        defer { _ = NSApp.setActivationPolicy(originalPolicy) }
+        settleAfterSetup(appEvents)
+        let view = WindowVisibilityView(frame: NSRect(x: 0, y: 0, width: 300, height: 160))
+        var reports: [Bool] = []
+        view.changed = { [weak self] in
+            self?.traceMark("test.changed(\($0))")
+            reports.append($0)
+        }
+        let window = NSWindow(contentRect: view.frame, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = view
+        let viewID = ObjectIdentifier(view)
+        WindowVisibilityView.traceSink = { [weak self] id, line in
+            guard id == viewID else { return }
+            self?.traceObserverLine(line)
+        }
+        defer { WindowVisibilityView.traceSink = nil }
+        let didMiniaturizePosted = TraceFlag()
+        var tokens: [NSObjectProtocol] = []
+        for name in [NSWindow.willMiniaturizeNotification, NSWindow.didMiniaturizeNotification,
+                     NSWindow.didDeminiaturizeNotification] {
+            tokens.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: nil) { [weak self] note in
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated {
+                    if note.name == NSWindow.didMiniaturizeNotification { didMiniaturizePosted.value = true }
+                    self?.traceMark("nc.posted \(note.name.rawValue) isMiniaturized=\(window.isMiniaturized)")
+                }
+            })
+        }
+        defer { tokens.forEach(NotificationCenter.default.removeObserver) }
+        showWithoutActivating(window)
+        pumpEvents(until: { reports.last == true })
+        for rep in 1...4 {
+            traceLines = []
+            traceSuppressed = 0
+            traceVerbose = true
+            traceActive = true
+            didMiniaturizePosted.value = false
+            traceMark("rep=\(rep) window=\(ObjectIdentifier(window)) number=\(window.windowNumber) view=\(viewID) flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last))")
+            traceMark("miniaturize.start")
+            window.miniaturize(nil)
+            traceMark("miniaturize.return isMiniaturized=\(window.isMiniaturized)")
+            pumpEvents(until: { window.isMiniaturized && reports.last == false })
+            traceMark("bound.end met=\(window.isMiniaturized && reports.last == false) flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last))")
+            traceVerbose = false
+            pumpEvents(until: { didMiniaturizePosted.value && reports.last == false }, timeout: 12)
+            traceMark("wait.end didMiniaturizePosted=\(didMiniaturizePosted.value) flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last))")
+            window.deminiaturize(nil)
+            showWithoutActivating(window)
+            traceMark("deminiaturize.return flags=\(fixtureFlags(window))")
+            pumpEvents(until: { !window.isMiniaturized && reports.last == true }, timeout: 12)
+            traceMark("rep.end flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last)) suppressedDidUpdateLines=\(traceSuppressed)")
+            traceActive = false
+            print("VISIBILITY_MINIMIZE_REP rep=\(rep) " + traceLines.joined(separator: " | "))
+        }
     }
 
     func testStoppedObserverCannotDeliverQueuedState() {
@@ -584,6 +679,12 @@ final class WindowVisibilityTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(sampled, 1,
             "Reduce Motion keeps a slow cadence; the approved orb is not paused")
     }
+}
+
+/// Diagnostics only (WS-35, #508): a mutable flag a notification or
+/// dispatch block can set without capturing a `var`.
+private final class TraceFlag {
+    var value = false
 }
 
 /// Diagnostics only (WS-35): records application hide/unhide/activation
