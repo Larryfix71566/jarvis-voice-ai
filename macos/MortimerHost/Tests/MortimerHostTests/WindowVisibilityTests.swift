@@ -133,6 +133,45 @@ final class WindowVisibilityTests: XCTestCase {
         window.orderFrontRegardless()
     }
 
+    /// Test setup, not the behaviour under test (WS-35, #503/#506/#508).
+    /// On the hosted runner, switching the process to a regular app and
+    /// calling `finishLaunching()` makes macOS activate it, hand activation
+    /// back to Finder and hide it from outside the process 0.12-0.24 s later
+    /// (four runs), with no window on screen. Unhide requests then have no
+    /// effect for roughly 2.4 s. Showing the fixture inside that period kept
+    /// the first show near its three-second bound; showing it afterwards
+    /// settled in 0.495 s (#508, job 148851009435).
+    ///
+    /// This waits, before any fixture exists, until the app has stayed
+    /// unhidden for `quiet` seconds, restoring it whenever it is hidden.
+    /// `quiet` is three times the latest hide seen after setup, so a hide
+    /// that is coming lands inside it. Where no hide comes (a Mac with an
+    /// interactive session) it ends after `quiet`. It never fails the test:
+    /// if `limit` passes first, the fixture's own assertions decide.
+    private func settleAfterSetup(_ events: AppEventRecorder,
+                                  quiet: TimeInterval = 0.75, limit: TimeInterval = 6.0) {
+        let started = Date()
+        var unhiddenSince: Date?
+        var hides = 0
+        var settled = false
+        while Date().timeIntervalSince(started) < limit {
+            pumpEvents(for: 0.05)
+            if NSApp.isHidden {
+                if unhiddenSince != nil { hides += 1 }
+                unhiddenSince = nil
+                NSApp.unhideWithoutActivation()
+                continue
+            }
+            if unhiddenSince == nil { unhiddenSince = Date() }
+            if Date().timeIntervalSince(unhiddenSince!) >= quiet {
+                settled = true
+                break
+            }
+        }
+        let elapsed = elapsedText(Date().timeIntervalSince(started))
+        events.note("setup-settle settled=\(settled) elapsed=\(elapsed) hiddenSpells=\(hides)")
+    }
+
     /// Shows the fixture without making it key, so the test process is never
     /// activated. On the hosted runner, `makeKeyAndOrderFront` activated the
     /// app, Finder took activation back ~18 ms later, and the system then hid
@@ -300,14 +339,8 @@ final class WindowVisibilityTests: XCTestCase {
         let originalPolicy = try prepareVisibleWindowServer()
         appEvents.note("prepared")
         markPhase("prepare")
-        // Diagnostics (WS-35): pump events for 3 s with no window on screen,
-        // before the fixture exists. If the activation and the outside hide
-        // seen in #503/#506 land here, the activation policy change and
-        // `finishLaunching()` cause them, not the fixture window. This runs
-        // before any bound starts and changes no assertion.
-        pumpEvents(for: 3.0)
-        appEvents.note("setup-pause-end")
-        markPhase("setup-pause")
+        settleAfterSetup(appEvents)
+        markPhase("setup-settle", pumped: true)
         var reportTimeline: [String] = []
         defer {
             // Declared first, so it runs last: "teardown" covers closing the
