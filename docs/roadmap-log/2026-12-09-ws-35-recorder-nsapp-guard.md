@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-35]
-prs: [this PR]
+prs: [509]
 ---
 # 2026-12-09: WS-35 `AppEventRecorder` no longer crashes when the window test runs alone (Claude)
 
