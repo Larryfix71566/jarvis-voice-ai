@@ -24,12 +24,44 @@ final class WindowVisibilityTests: XCTestCase {
         _ = NSApplication.shared
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
-            if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true) {
+            // Diagnostics only: each call is timed, and any call that holds
+            // the main thread for 0.5 s or more is recorded with the event
+            // involved. The calls and their order are unchanged.
+            var callStarted = Date()
+            let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true)
+            noteSlowCall("nextEvent", since: callStarted, event: event)
+            if let event {
+                callStarted = Date()
                 NSApp.sendEvent(event)
+                noteSlowCall("sendEvent", since: callStarted, event: event)
             }
+            callStarted = Date()
             NSApp.updateWindows()
+            noteSlowCall("updateWindows", since: callStarted, event: nil)
+            callStarted = Date()
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            noteSlowCall("runLoop", since: callStarted, event: nil)
         }
+    }
+
+    /// Diagnostics only (WS-35): calls inside the event pump that held the
+    /// main thread for 0.5 s or more, with seconds since `diagnosticOrigin`.
+    private var slowCalls: [String] = []
+    private var diagnosticOrigin: Date?
+
+    private func noteSlowCall(_ name: String, since started: Date, event: NSEvent?) {
+        let held = Date().timeIntervalSince(started)
+        guard held >= 0.5 else { return }
+        let origin = diagnosticOrigin ?? started
+        var line = "\(name) at=" + elapsedText(started.timeIntervalSince(origin)) + " held=" + elapsedText(held)
+        if let event {
+            line += " event=type:\(event.type.rawValue)"
+            if event.type == .appKitDefined || event.type == .systemDefined || event.type == .applicationDefined {
+                line += ",subtype:\(event.subtype.rawValue)"
+            }
+            line += ",window:\(event.windowNumber)"
+        }
+        slowCalls.append(line)
     }
 
     /// Pumps events until `condition` holds or `timeout` elapses. The
@@ -131,6 +163,45 @@ final class WindowVisibilityTests: XCTestCase {
         window.level = .floating
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+    }
+
+    /// Test setup, not the behaviour under test (WS-35, #503/#506/#508).
+    /// On the hosted runner, switching the process to a regular app and
+    /// calling `finishLaunching()` makes macOS activate it, hand activation
+    /// back to Finder and hide it from outside the process 0.12-0.24 s later
+    /// (four runs), with no window on screen. Unhide requests then have no
+    /// effect for roughly 2.4 s. Showing the fixture inside that period kept
+    /// the first show near its three-second bound; showing it afterwards
+    /// settled in 0.495 s (#508, job 148851009435).
+    ///
+    /// This waits, before any fixture exists, until the app has stayed
+    /// unhidden for `quiet` seconds, restoring it whenever it is hidden.
+    /// `quiet` is three times the latest hide seen after setup, so a hide
+    /// that is coming lands inside it. Where no hide comes (a Mac with an
+    /// interactive session) it ends after `quiet`. It never fails the test:
+    /// if `limit` passes first, the fixture's own assertions decide.
+    private func settleAfterSetup(_ events: AppEventRecorder,
+                                  quiet: TimeInterval = 0.75, limit: TimeInterval = 6.0) {
+        let started = Date()
+        var unhiddenSince: Date?
+        var hides = 0
+        var settled = false
+        while Date().timeIntervalSince(started) < limit {
+            pumpEvents(for: 0.05)
+            if NSApp.isHidden {
+                if unhiddenSince != nil { hides += 1 }
+                unhiddenSince = nil
+                NSApp.unhideWithoutActivation()
+                continue
+            }
+            if unhiddenSince == nil { unhiddenSince = Date() }
+            if Date().timeIntervalSince(unhiddenSince!) >= quiet {
+                settled = true
+                break
+            }
+        }
+        let elapsed = elapsedText(Date().timeIntervalSince(started))
+        events.note("setup-settle settled=\(settled) elapsed=\(elapsed) hiddenSpells=\(hides)")
     }
 
     /// Shows the fixture without making it key, so the test process is never
@@ -292,14 +363,20 @@ final class WindowVisibilityTests: XCTestCase {
         // hide, who requested it. Started before the activation policy changes.
         let appEvents = AppEventRecorder(started: testStarted)
         appEvents.start()
+        diagnosticOrigin = testStarted
+        slowCalls = []
         defer {
             appEvents.note("test-end")
             appEvents.stop()
             print("VISIBILITY_APP_EVENTS " + appEvents.lines.joined(separator: " | "))
+            print("VISIBILITY_SLOW_CALLS " + (slowCalls.isEmpty ? "none" : slowCalls.joined(separator: " | ")))
+            diagnosticOrigin = nil
         }
         let originalPolicy = try prepareVisibleWindowServer()
         appEvents.note("prepared")
         markPhase("prepare")
+        settleAfterSetup(appEvents)
+        markPhase("setup-settle", pumped: true)
         var reportTimeline: [String] = []
         defer {
             // Declared first, so it runs last: "teardown" covers closing the
@@ -350,7 +427,9 @@ final class WindowVisibilityTests: XCTestCase {
         // expression, unchanged.
         let miniaturizeStarted = Date()
         var miniaturizedAfter = "never"
+        appEvents.note("miniaturize-call")
         window.miniaturize(nil)
+        appEvents.note("miniaturize-returned")
         markPhase("miniaturize-call")
         pumpEvents(until: {
             if miniaturizedAfter == "never" && window.isMiniaturized {
@@ -362,9 +441,13 @@ final class WindowVisibilityTests: XCTestCase {
         let miniaturizeEvidence = "flags=\(fixtureFlags(window)) isMiniaturizedAfter=\(miniaturizedAfter) \(lastPumpSummary)"
         XCTAssertTrue(window.isMiniaturized, "The fixture must actually minimize the window")
         XCTAssertEqual(reports.last, false, "after miniaturize: \(miniaturizeEvidence)")
+        appEvents.note("deminiaturize-call")
         window.deminiaturize(nil)
+        appEvents.note("deminiaturize-returned")
         markPhase("deminiaturize-call")
+        appEvents.note("deminiaturize-show-call")
         showWithoutActivating(window)
+        appEvents.note("deminiaturize-show-returned")
         markPhase("deminiaturize-show-call")
         waitForVisibleFixture(window, phase: "deminiaturize", until: { !window.isMiniaturized && reports.last == true })
         markPhase("deminiaturize-settled", pumped: true)
@@ -497,6 +580,9 @@ private final class AppEventRecorder {
             (NSApplication.didUnhideNotification, "didUnhide"),
             (NSApplication.didBecomeActiveNotification, "didBecomeActive"),
             (NSApplication.didResignActiveNotification, "didResignActive"),
+            (NSWindow.willMiniaturizeNotification, "window.willMiniaturize"),
+            (NSWindow.didMiniaturizeNotification, "window.didMiniaturize"),
+            (NSWindow.didDeminiaturizeNotification, "window.didDeminiaturize"),
         ]
         // queue nil: delivered synchronously on the posting thread, so the
         // willHide call stack still contains whoever called -hide:.
