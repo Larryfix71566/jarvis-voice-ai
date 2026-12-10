@@ -2971,13 +2971,14 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 return
             _spawn_typed(typed_session.handle_decide(msg))
 
-        # The switcher itself runs one switch at a time, in arrival order,
-        # for this handler and the set_voice tool alike. This lock is about
-        # the replies only: it keeps each voice/set's spoken refusal and its
-        # voice/current in arrival order too (asyncio.Lock wakes waiters
-        # first come, first served).
-        voice_set_lock = asyncio.Lock()
-
+        # No lock of its own here: the switcher runs one switch at a time,
+        # in arrival order, for this handler and the set_voice tool alike.
+        # A second lock in front of it made a later voice/set wait outside
+        # the switcher's queue while a set_voice call that arrived after it
+        # went in ahead, so the request that arrived last could lose (review
+        # of PR #507). The replies need no lock: voice/current reads the
+        # switcher's state when it is sent, so the last one sent names the
+        # voice in effect.
         async def handle_voice_set(message: Any) -> None:
             msg = _unwrap_client_message(message)
             if msg is None or msg.get("type") != "voice/set":
@@ -2992,18 +2993,14 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                          failed="voice_set_handler_failed")
 
         async def _apply_voice_set(query: str) -> None:
-            async with voice_set_lock:
-                await _apply_voice_set_locked(query)
-
-        async def _apply_voice_set_locked(query: str) -> None:
             # The same switch the set_voice tool uses. It asks the local
             # speech service first and changes nothing on a refusal.
             try:
                 result = await voice_switcher.switch(query)
             except Exception:
-                # The switch failed outright. The app has already shown its
-                # choice, so it is still told the voice in use (unchanged);
-                # _spawn_typed then logs voice_set_handler_failed.
+                # The switch failed outright. The app's picker shows only
+                # what the bot reports, so it is still told the voice in use
+                # (unchanged); _spawn_typed then logs voice_set_handler_failed.
                 await send_voice_current(transport, voice_switcher)
                 raise
             if result.reason in ("not_offered", "unusable"):
@@ -3012,8 +3009,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 # itself is not answering, since it could not be spoken, and
                 # not for an unknown id (silent, as before).
                 await pusher.push(TTSSpeakFrame(text=result.message))
-            # Reply on failure too (unchanged id) so the UI reconciles its
-            # optimistic select against server truth.
+            # Reply on failure too (unchanged id), so the picker shows the
+            # voice actually in use.
             await send_voice_current(transport, voice_switcher)
 
         async def handle_ui_noop(message: Any) -> None:

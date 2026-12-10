@@ -8,7 +8,7 @@ prs: [507]
 
 System: Claude Fable 5.2, an author sub-agent of Larry's Claude session. Session: https://claude.ai/code/session_01EHREEWP49cWouJTX4gp9RZ
 
-Branch `claude/ws44-voice-switch-followup-20261209`, cut from `origin/next` at `37f221ab`. Not pushed; no PR yet.
+Branch `claude/ws44-voice-switch-followup-20261209`, cut from `origin/next` at `37f221ab`. PR #507.
 
 ## Why
 
@@ -33,7 +33,7 @@ An independent review of #490 (the cloud speech path removed, `VoiceSwitcher` ad
 
 ## What differs from the brief
 
-- The outer lock in `run_session` (`voice_set_lock`) is kept. The switcher's own lock now orders the switches. The outer lock still keeps each `voice/set`'s spoken refusal and its `voice/current` in arrival order. Removing it would leave the order of those replies to task scheduling. Its comment now says this.
+- The first commit kept an outer lock in `run_session` (`voice_set_lock`). The review of PR #507 showed it broke the arrival order this log claims, and a second commit removes it (see the review section below).
 - The tests for 3(a) and 3(b) pass on `origin/next`, because the code there is correct and only the tests were weak. They were shown to fail under the reviewer's two mutations instead (below).
 
 ## Evidence
@@ -77,7 +77,7 @@ Linux sandbox, Python 3.12.3, from the worktree root. `T` stands for `PYTHONDONT
 - The Swift app was not built or run. Its handling of a `voice/current` that it did not ask for was read, not observed:
   - `macos/JarvisKit/Sources/JarvisKit/AppMessage.swift:686` decodes the message.
   - `macos/JarvisKit/Sources/JarvisKit/JarvisClient.swift:564-565` sets `currentVoice` to its value. There is no check that a `voice/set` was pending.
-  - The picker reads `client.currentVoice` and only sends `voice/set` when changed (`macos/MortimerHost/Sources/MortimerHost/Console/TopBarView.swift:234-237`). By that reading the picker follows a tool switch, and the app holds no selection of its own to reconcile.
+  - The picker is a `Binding` whose getter reads `client.currentVoice` and whose setter sends `voice/set` (`macos/MortimerHost/Sources/MortimerHost/Console/TopBarView.swift:234-237`); whether SwiftUI calls the setter when the same row is picked again was not established. By that reading the picker follows a tool switch, and the app holds no selection of its own to reconcile.
 - The real `FramePusher` and pipecat task under cancellation. The shielded step is tested with a fake push that records the frame and then waits.
 - Whether the order of two `voice/current` messages can change inside the real transport. The tests use a fake transport that records messages in call order.
 - The cost summary against Larry's own `data/costs.db`.
@@ -94,3 +94,16 @@ Linux sandbox, Python 3.12.3, from the worktree root. `T` stands for `PYTHONDONT
 - Larry, on the Mac: ask for a voice by speech and see the Voice menu move to it. Pick a voice in the menu while the speech service is stopped and see the menu return to the voice in use. Ask for the cost summary after a few spoken sentences and check that the count of unpriced calls does not grow.
 - Larry to decide: whether the earlier local speech rows in the ledger should be set to zero as well. That is a change to stored data, which this branch does not make.
 - Claude's daily batch folds this log after merge.
+
+## Independent review of the first commit, and the second commit (2026-12-10)
+
+Reviewed by a separate Claude Opus 5.5 sub-agent that did not write the code; an earlier review attempt on Claude Fable 5.2 stopped at a usage limit and left no findings. Verdict: APPROVE WITH NITS, nothing that can hang or break the voice loop or teardown.
+
+- **Medium, fixed in the second commit.** The outer `voice_set_lock` made a later `voice/set` wait outside the switcher's queue, so a `set_voice` call that arrived after it went in first. The reviewer's run through the real `run_session` (voice/set jarvis, then voice/set daniel 0.05 s later, then the tool asking for a third voice 0.05 s after that) left `daniel` in effect while the Supervisor had confirmed the third voice. The outer lock is removed. The replies need no lock: `send_voice_current` reads the switcher's state when it sends. A new step 4b in `test_voice_set_does_not_hold_up_the_microphone` sends two `voice/set` messages and a tool call in that pattern and requires them to apply in arrival order; with the outer lock put back it fails (pushes `bm_daniel, bm_daniel, designed:jarvis` instead of `bm_daniel, designed:jarvis, bm_daniel`).
+- **Low, fixed in the second commit.** A push that fails after its caller is cancelled was reported by asyncio as "Task exception was never retrieved", with the exception text. The switcher now reads the outcome and logs `voice_switch_apply_failed error_type=<type>` only. New test `test_a_push_that_fails_after_the_caller_is_cancelled_is_logged_by_type`; it fails on the first commit.
+- **Comments corrected.** Two comments in the `voice/set` handler said the app shows an optimistic choice; by the Swift reading above it shows only what the bot reports.
+- **Low, not changed.** If a `set_voice` tool call is cancelled after its voice has changed, it raises and the app is not told until the next `voice/current`. The window is the duration of the push, which with the real pipeline queue (`PipelineTask.queue_frame` onto an unbounded queue) does not suspend.
+- **Nit, not changed.** With only zero-priced speech rows the cost summary reads "the biggest line is tts at 0.00"; that wording predates this change.
+- **Second commit, coordinating session (Claude Opus 5.5):** full `tests/unit` 9742 passed, 142 skipped, 1 error (the same `test_ws_transport.py::test_build_websocket_transport_wraps_the_fastapi_transport` teardown error); the nine voice and cost test files 223 passed; the microphone test 5 of 5; `ruff --select F` clean; import smoke ok.
+- **The reviewer's own numbers on the first commit:** full `tests/unit` 9741 passed, 142 skipped, 1 error (the known root-only teardown error); nine voice and cost test files 222 passed; the microphone test 10 of 10; 9 of 10 mutations killed, the survivor being "outer lock removed", which the new step 4b now kills. Teardown with a push that never returns took 0.118 s (app path) and 0.045 s (tool path).
+

@@ -272,6 +272,13 @@ class VoiceSwitcher:
         except asyncio.CancelledError:
             if not apply.done():
                 await asyncio.wait([apply])
+            # Once the caller is cancelled nothing else awaits the step, so
+            # its outcome is read here; otherwise a failed push would be
+            # reported later as "Task exception was never retrieved", with
+            # its text. Only the error type is logged.
+            if not apply.cancelled() and apply.exception() is not None:
+                _logger.warning("voice_switch_apply_failed error_type=%s",
+                                type(apply.exception()).__name__)
             raise
         return SwitchResult(True, f"Voice switched to {voice['label']}.", "switched", voice)
 

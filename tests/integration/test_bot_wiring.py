@@ -2493,6 +2493,23 @@ async def test_voice_set_does_not_hold_up_the_microphone(monkeypatch, tmp_path, 
         assert sent("voice/current")[-1]["voice"] == switcher.current == "jarvis"
         assert switcher.active_voice == pushed[-1].delta.voice
 
+        # 4b. Review of PR #507: two voice/set messages and a set_voice call
+        # overlapping. They apply in the order they arrived, so the tool call,
+        # which arrived last, wins, and the last voice/current names it.
+        announced = lambda: bp.send_voice_current(transport, switcher)  # noqa: E731
+        _, announcing_tool = bp.build_set_voice_tool(switcher, announce=announced)
+        delays.extend([0.3, 0.01, 0.01])
+        await deliver({"type": "voice/set", "voice": "daniel"})
+        await asyncio.sleep(0.05)
+        await deliver({"type": "voice/set", "voice": "jarvis"})
+        await asyncio.sleep(0.05)
+        tool_call = asyncio.create_task(announcing_tool({"voice": "daniel"}))
+        assert (await tool_call).startswith("Voice switched to Daniel")
+        await until(lambda: len(sent("voice/current")) == 8)
+        assert [f.delta.voice for f in pushed[5:]] == [
+            "bm_daniel", "designed:jarvis", "bm_daniel"]
+        assert sent("voice/current")[-1]["voice"] == switcher.current == "daniel"
+
         # 5. A switch still in flight at teardown is cancelled, not left running.
         delays.append(30.0)
         await deliver({"type": "voice/set", "voice": "daniel"})
@@ -2507,5 +2524,5 @@ async def test_voice_set_does_not_hold_up_the_microphone(monkeypatch, tmp_path, 
     # The 30 s lookup was cancelled by the session's teardown: it is over
     # now, well inside its 30 s, and it did not finish.
     assert cancelled_lookups == [30.0] and 30.0 not in finished_lookups
-    assert captured["runtime"].voice_switcher.current == "jarvis"
-    assert len(sent("voice/current")) == 5
+    assert captured["runtime"].voice_switcher.current == "daniel"
+    assert len(sent("voice/current")) == 8

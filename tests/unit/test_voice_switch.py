@@ -353,6 +353,48 @@ class TestSerialisation:
         assert (await asyncio.wait_for(switcher.switch("rachel"), 2)).ok
         assert switcher.active_voice == pushed[-1] == "af_rachel"
 
+    async def test_a_push_that_fails_after_the_caller_is_cancelled_is_logged_by_type(
+            self, caplog):
+        """Review of PR #507: once the caller is cancelled nothing else awaits
+        the shielded step, so a push that then fails must be read and logged
+        (error type only), not left for asyncio to report as "Task exception
+        was never retrieved" with its text."""
+        import gc
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        failures = [RuntimeError("PRIVATE_CANARY_late_push_7c1e")]
+
+        async def push(frame):
+            entered.set()
+            await release.wait()
+            if failures:
+                raise failures.pop()
+
+        async def fetch(base_url, designed=True):
+            return OFFERED
+
+        switcher = VoiceSwitcher(CATALOG, push_frame=push, active_voice="af_rachel",
+                                 fetch=fetch)
+        with caplog.at_level("WARNING"):
+            task = asyncio.create_task(switcher.switch("george"))
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+            await asyncio.sleep(0.02)
+            gc.collect()
+            await asyncio.sleep(0.02)
+        assert "voice_switch_apply_failed error_type=RuntimeError" in caplog.text
+        assert "never retrieved" not in caplog.text
+        assert "PRIVATE_CANARY" not in caplog.text
+        assert switcher.active_voice == "af_rachel"
+        # The lock was released: the next switch goes through.
+        assert (await asyncio.wait_for(switcher.switch("eric"), 2)).ok
+
     async def test_cancel_while_waiting_for_the_service_changes_nothing(self):
         switcher, pushed = self._timed([30.0, 0.0])
         task = asyncio.create_task(switcher.switch("george"))
