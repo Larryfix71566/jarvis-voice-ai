@@ -300,6 +300,14 @@ final class WindowVisibilityTests: XCTestCase {
         let originalPolicy = try prepareVisibleWindowServer()
         appEvents.note("prepared")
         markPhase("prepare")
+        // Diagnostics (WS-35): pump events for 3 s with no window on screen,
+        // before the fixture exists. If the activation and the outside hide
+        // seen in #503/#506 land here, the activation policy change and
+        // `finishLaunching()` cause them, not the fixture window. This runs
+        // before any bound starts and changes no assertion.
+        pumpEvents(for: 3.0)
+        appEvents.note("setup-pause-end")
+        markPhase("setup-pause")
         var reportTimeline: [String] = []
         defer {
             // Declared first, so it runs last: "teardown" covers closing the
