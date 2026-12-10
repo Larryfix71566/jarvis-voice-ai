@@ -115,11 +115,29 @@ models:
   # carry quantity/unit and zero tokens (rungs tts / stt). The model
   # strings are the labels the bot records for the TTS and STT services.
   #
-  # Text-to-speech has no row. Since 2026-12 it is the local speech service
-  # (ledger provider "local"), and the cloud TTS row that was here went with
-  # that provider. Usage recorded before then keeps its cost: the ledger
-  # computes a row's cost once, when it is written (usage_ledger.record_call),
-  # and the reports read that stored value, not this file.
+  # Text-to-speech is the local speech service since 2026-12 (ledger provider
+  # "local"), and the cloud TTS row that was here went with that provider.
+  # Usage recorded before then keeps its cost: the ledger computes a row's
+  # cost once, when it is written (usage_ledger.record_call), and the reports
+  # read that stored value, not this file.
+  #
+  # Local synthesis has no per-call charge: it runs on this machine. The two
+  # rows below are priced at zero so that each spoken sentence is recorded as
+  # costing nothing, and not as a call with no price (compute_cost returns
+  # None for a model with no row, and the cost summary then counts it as
+  # unpriced). The model strings are the labels jarvis/bot/providers.py
+  # records (KOKORO_MODEL_LABEL, DESIGNED_MODEL_LABEL). A zero here says
+  # nothing about electricity or hardware. Rows written before these existed
+  # keep their empty cost, for the reason given above.
+  local/kokoro-82m:
+    unit: chars
+    usd_per_1k_chars: 0.0
+    history: []
+
+  local/qwen3-tts-0.6b-base:
+    unit: chars
+    usd_per_1k_chars: 0.0
+    history: []
 
   # Deepgram Flux streaming, pay-as-you-go list (deepgram.com/pricing,
   # 2026-09-03): $0.0077/min regular; a $0.0065/min promotion was showing
