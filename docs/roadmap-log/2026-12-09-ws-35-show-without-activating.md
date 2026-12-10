@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-35]
-prs: []
+prs: [506]
 ---
 # 2026-12-09: WS-35 the flaky window test shows its fixture without activating the app (Claude)
 
