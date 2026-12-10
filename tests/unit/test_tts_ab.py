@@ -70,10 +70,12 @@ def fmt_pcm(channels: int = 1, rate: int = 16000, bits: int = 16, tag: int = 1) 
     return struct.pack("<HHIIHH", tag, channels, rate, rate * align, align, bits)
 
 
-def fmt_extensible(sub: int = 1, channels: int = 2, rate: int = 48000, bits: int = 24) -> bytes:
+def fmt_extensible(sub: int = 1, channels: int = 2, rate: int = 48000, bits: int = 24,
+                   valid: int | None = None, mask: int = 0x3) -> bytes:
     align = channels * bits // 8
     return (struct.pack("<HHIIHH", 0xFFFE, channels, rate, rate * align, align, bits)
-            + struct.pack("<HHI", 22, bits, 0x3) + struct.pack("<H", sub) + PCM_GUID_TAIL)
+            + struct.pack("<HHI", 22, bits if valid is None else valid, mask)
+            + struct.pack("<H", sub) + PCM_GUID_TAIL)
 
 
 def info_list(**fields: bytes) -> bytes:
@@ -162,6 +164,12 @@ class FakeSpeech:
         self.health: dict = {"ok": True, "engine": "fake", "sample_rate": 24000}
         self.health_calls = 0
         self.raw_reply: bytes | None = None    # sent as the whole answer to /synthesize
+        # Designed voices as the real service runs them (mortimer_speech.py warm()/stream()):
+        # a request for a voice that is cold or failed starts its load again and reads
+        # `loading`; here every load fails after load_fail_after seconds.
+        self.designed: dict[str, str] = {}
+        self.load_fail_after = 0.05
+        self.load_reason = "failed: weights missing"
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -185,10 +193,22 @@ class FakeSpeech:
             def reply_json(self, status, body):
                 self.reply(status, json.dumps(body).encode(), "application/json")
 
+            def start_load(self, voice):
+                state = fake.designed[voice]
+                if state == "cold" or state.startswith("failed"):
+                    fake.designed[voice] = "loading"
+                    timer = threading.Timer(fake.load_fail_after, fake.designed.__setitem__,
+                                            (voice, fake.load_reason))
+                    timer.daemon = True
+                    timer.start()
+
             def do_GET(self):
                 if self.path == "/health":
                     fake.health_calls += 1
-                    self.reply_json(200, fake.health)
+                    health = dict(fake.health)
+                    if fake.designed:
+                        health["designed"] = dict(fake.designed)
+                    self.reply_json(200, health)
                     return
                 fake.other.append("GET " + self.path)
                 self.reply(200, b"\x01\x00" * 30, "application/octet-stream")
@@ -203,6 +223,8 @@ class FakeSpeech:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if self.path == "/warm":
                     fake.warm.append(body)
+                    if body.get("voice") in fake.designed:
+                        self.start_load(body["voice"])
                     self.reply_json(fake.warm_status, {"ok": True, "voice": body.get("voice"),
                                                        "state": "loading"})
                     return
@@ -223,6 +245,10 @@ class FakeSpeech:
                     return
                 if fake.redirect_to:
                     self.reply(302, b"", None, {"Location": fake.redirect_to + "/synthesize"})
+                    return
+                if body.get("voice") in fake.designed:
+                    self.start_load(body["voice"])
+                    self.reply_json(503, dict(LOADING, state="loading"))
                     return
                 if fake.loading_always or call <= fake.loading_calls:
                     self.reply_json(503, LOADING)
@@ -1757,7 +1783,7 @@ def test_n2_a_voice_that_failed_to_load_is_named_as_failed(tmp_path, fake, capsy
     out = tmp_path / "run"
     assert service_run(tmp_path, out, fake.url, extra=["--warm-seconds", "0.1"]) == 1
     err = capsys.readouterr().err
-    assert fake.health_calls == 1
+    assert fake.health_calls >= 1
     assert "failed: model file missing" in err and "--warm-seconds" in err
     assert len([ln for ln in err.splitlines() if ln.startswith("tts_ab:")]) == 1
 
@@ -1801,3 +1827,178 @@ def test_n8_text_from_the_server_stays_on_one_line(tmp_path, fake, capsys, raw):
     err = capsys.readouterr().err
     lines = [ln for ln in err.splitlines() if not ln.startswith("Speech service:")]
     assert len(lines) == 1 and lines[0].startswith("tts_ab: source 'alpha' failed on sentence 1")
+
+
+# ---------------------------------------------------------------- review of 7ff1fdf4
+
+def test_m1_a_load_that_fails_is_named_even_though_each_request_restarts_it(tmp_path, fake, capsys):
+    """The real service turns `failed` back into `loading` on every /synthesize,
+    so the reason is only visible on /health between two requests."""
+    fake.designed = {"designed:demo": "cold"}
+    out = tmp_path / "run"
+    assert service_run(tmp_path, out, fake.url, extra=["--warm-seconds", "0.6"]) == 1
+    err = capsys.readouterr().err
+    assert "'charlie' failed on sentence 1" in err and "HTTP 503" in err
+    assert "failed: weights missing" in err and "--warm-seconds" in err
+    assert fake.health_calls >= 2 and not out.exists()
+
+
+def test_m1_no_reason_is_invented_when_health_never_showed_one(tmp_path, fake, capsys):
+    fake.designed = {"designed:demo": "cold"}
+    fake.load_fail_after = 30  # still loading when the wait runs out
+    assert service_run(tmp_path, tmp_path / "run", fake.url, extra=["--warm-seconds", "0.2"]) == 1
+    err = capsys.readouterr().err
+    assert "HTTP 503" in err and "weights" not in err and "reports the voice" not in err
+
+
+SLOW_DRIVER = DRIVER.replace(
+    'ab.readme_text = stuck',
+    """ab.readme_text = stuck
+real_rmtree = ab.shutil.rmtree
+def slow_rmtree(*args, **kwargs):
+    print("CLEANING", flush=True)
+    time.sleep(1.5)
+    real_rmtree(*args, **kwargs)
+ab.shutil.rmtree = slow_rmtree""")
+
+
+def _start(driver, tmp_path, work, **popen):
+    if not (tmp_path / "alpha").exists():
+        make_folder(tmp_path, "alpha", 10)
+        make_folder(tmp_path, "bravo", 50)
+    work.mkdir()
+    return subprocess.Popen(
+        [sys.executable, "-c", driver, str(SCRIPT), "--out", str(work / "run"),
+         "--sentences", str(sentences_file(tmp_path)),
+         "--source", f"alpha=folder:{tmp_path / 'alpha'}",
+         "--source", f"bravo=folder:{tmp_path / 'bravo'}"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **popen)
+
+
+def _wait_for(process, word):
+    while True:
+        line = process.stdout.readline()
+        assert line, process.stderr.read()
+        if line.strip() == word:
+            return
+
+
+def test_m2_a_sighup_that_was_ignored_stays_ignored(tmp_path):
+    """Under nohup SIGHUP arrives already ignored; the run must not die of it."""
+    work = tmp_path / "work"
+    process = _start(DRIVER, tmp_path, work,
+                     preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    try:
+        _wait_for(process, "WRITING")
+        process.send_signal(signal.SIGHUP)
+        time.sleep(0.7)
+        assert process.poll() is None  # still running
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=20)
+    finally:
+        process.kill()
+    assert process.returncode == 143
+    assert list(work.iterdir()) == []
+
+
+@pytest.mark.parametrize("first, code", [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+def test_l1_more_signals_during_clean_up_do_not_stop_it(tmp_path, first, code):
+    work = tmp_path / "work"
+    process = _start(SLOW_DRIVER, tmp_path, work)
+    try:
+        _wait_for(process, "WRITING")
+        process.send_signal(first)
+        _wait_for(process, "CLEANING")
+        for again in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            process.send_signal(again)
+            time.sleep(0.1)
+        _, err = process.communicate(timeout=20)
+    finally:
+        process.kill()
+    assert process.returncode == code
+    assert list(work.iterdir()) == []  # the staging folder was removed all the same
+    assert "Traceback" not in err
+
+
+def test_a_run_refused_for_its_arguments_never_touches_the_parent_of_out(tmp_path, monkeypatch, capsys):
+    made = []
+    real = ab.tempfile.mkdtemp
+
+    def spy(*args, **kwargs):
+        made.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ab.tempfile, "mkdtemp", spy)
+    make_folder(tmp_path, "alpha", 10)
+    make_folder(tmp_path, "bravo", 50, count=2)          # wrong number of WAVs
+    assert folder_run(tmp_path, tmp_path / "run", 1) == 2
+    (tmp_path / "bravo" / "03.wav").write_bytes(b"junk")  # an unusable WAV
+    assert folder_run(tmp_path, tmp_path / "run", 1) == 2
+    write_wav(tmp_path / "bravo" / "03.wav", 9)
+    assert folder_run(tmp_path, tmp_path / "run", 1, extra=["--sentences", str(tmp_path / "no.txt")]) == 2
+    assert made == []
+    assert folder_run(tmp_path, tmp_path / "run", 1) == 0
+    assert len(made) == 2
+
+
+def test_a_handler_installed_from_c_is_not_restored_with_none(tmp_path, monkeypatch):
+    real = signal.signal
+
+    def from_c(signum, handler):
+        real(signum, handler)
+        return None  # what signal.signal returns when the old handler was not set from Python
+
+    monkeypatch.setattr(ab.signal, "signal", from_c)
+    try:
+        assert folder_run(tmp_path, tmp_path / "run", 1) == 0  # must not raise TypeError
+    finally:
+        monkeypatch.undo()
+        real(signal.SIGTERM, signal.SIG_DFL)
+        real(signal.SIGHUP, signal.SIG_DFL)
+        real(signal.SIGINT, signal.default_int_handler)
+
+
+def test_output_error_modes_are_put_back_after_main(tmp_path, monkeypatch):
+    import io
+    out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
+    err = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="replace")
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    assert ab.main(["--reveal", str(tmp_path / "nothing")]) == 2
+    assert (out.errors, err.errors) == ("strict", "replace")
+
+
+def test_control_characters_from_the_server_are_escaped(tmp_path, fake, capsys):
+    fake.fail_on_call = 1
+    fake.fail_status = 500
+    fake.fail_body = {"ok": False, "error": "bad \x1b[31mred\x07 \x9b2J thing\x7f"}
+    assert service_run(tmp_path, tmp_path / "run", fake.url) == 1
+    err = capsys.readouterr().err
+    for raw in ("\x1b", "\x07", "\x9b", "\x7f"):
+        assert raw not in err
+    assert "\\x1b[31mred\\x07 \\x9b2J thing\\x7f" in err
+
+
+def test_extensible_valid_bits_and_channel_mask_are_kept(tmp_path):
+    audio = bytes(range(60)) * 2
+    fmt = fmt_extensible(valid=20, mask=0x60F)
+    out = tmp_path / "run"
+    assert run_with(tmp_path, [riff([(b"fmt ", fmt + b"xx"), (b"data", audio)])] * 3, out) == 0
+    for file, record in read_key(out)["files"].items():
+        if record["source"] == "alpha":
+            written = (out / file).read_bytes()
+            assert written == riff([(b"fmt ", fmt), (b"data", audio)])
+            assert struct.unpack("<HI", written[38:44]) == (20, 0x60F)
+
+
+def test_out_above_the_current_folder_is_refused_as_such(tmp_path, capsys, monkeypatch):
+    here = tmp_path / "here"
+    inner = here / "inner" / "deeper"
+    inner.mkdir(parents=True)
+    monkeypatch.chdir(inner)
+    for spelling in ("../..", str(here), "..", str(here / "inner")):
+        assert folder_run(tmp_path, Path(spelling), 1) == 2
+        assert "not standing in" in capsys.readouterr().err  # not merely "not empty"
+    sibling = here / "inner2"   # shares a name prefix with an ancestor but is not one
+    sibling.mkdir()
+    assert folder_run(tmp_path, sibling, 1) == 0

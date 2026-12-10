@@ -165,6 +165,11 @@ scoring:
 """
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_STOP_SIGNALS = tuple(s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None))
+                      if s is not None)
+
+
 class Refusal(Exception):
     """The run must not start or go on. The message is shown; the exit code is non-zero."""
 
@@ -177,7 +182,10 @@ class ServiceFailure(Exception):
     """One request to the speech service did not return usable audio."""
 
     def __init__(self, message: str, loading: bool = False):
-        super().__init__(" ".join(message.split()))  # server text never breaks the line
+        # Server text never breaks the line and never drives the terminal:
+        # whitespace is collapsed and control characters are shown escaped.
+        super().__init__(_CONTROL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}",
+                                         " ".join(message.split())))
         self.loading = loading  # a 503 that says the voice is still loading
 
 
@@ -383,7 +391,9 @@ def parse_wav(raw: bytes) -> WavAudio:
     if frames < 1:
         raise WavProblem("holds no audio")
     # The fmt chunk is written afresh from the fields read, so that no byte
-    # beyond the standard ones (and nothing odd inside them) reaches a clip.
+    # beyond the standard fields reaches a clip. The fields themselves are
+    # carried over as read (valid bits and channel mask included); they are
+    # not checked beyond the tests above. The byte rate is recomputed.
     if extensible is None:
         clean = struct.pack("<HHIIHH", 1, channels, rate, rate * align, align, bits)
     else:
@@ -584,8 +594,15 @@ def synthesize(opener, base_url: str, voice: str, text: str, timeout: float,
 
 def synthesize_when_ready(opener, base_url: str, voice: str, text: str, timeout: float,
                           max_seconds: float, warm_seconds: float, on_wait=None) -> bytes:
-    """synthesize(), retried while the service says the voice is still loading."""
+    """synthesize(), retried while the service says the voice is still loading.
+
+    The service starts a failed load again on every /synthesize and then reads
+    `loading`, so the reason for a failure shows on /health only between two
+    requests. It is asked there before each retry and the last reason seen is
+    put in the final error.
+    """
     waiting_since = None
+    last_failed = None
     while True:
         try:
             return synthesize(opener, base_url, voice, text, timeout, max_seconds)
@@ -599,11 +616,12 @@ def synthesize_when_ready(opener, base_url: str, voice: str, text: str, timeout:
                     on_wait()
             left = warm_seconds - (now - waiting_since)
             if left <= 0:
-                state = failed_state(opener, base_url, voice, timeout)
-                why = f"; the service reports the voice as {state!r}" if state else ""
+                why = (f"; the service reported the voice as {last_failed!r}"
+                       if last_failed else "")
                 raise ServiceFailure(
                     f"{exc}; still not ready after {warm_seconds:g} s (--warm-seconds){why}") from None
             time.sleep(min(WARM_POLL_S, left))
+            last_failed = failed_state(opener, base_url, voice, timeout) or last_failed
 
 
 def pcm_to_wav(pcm: bytes) -> bytes:
@@ -686,6 +704,16 @@ def check_out(arg: str) -> Path:
     out = Path(os.path.abspath(os.path.expanduser(arg)))
     if os.path.islink(out):
         raise Refusal(f"--out {str(out)!r} is a symbolic link. Give the real folder, or a new name.")
+    # An existing empty --out is removed and replaced by the run. Doing that to
+    # the folder the shell is in (or one above it) would leave the shell in a
+    # folder that no longer exists.
+    try:
+        here, real = os.path.realpath(os.getcwd()), os.path.realpath(out)
+    except OSError:
+        here = real = None
+    if here is not None and (here == real or here.startswith(real.rstrip(os.sep) + os.sep)):
+        raise Refusal(f"--out {str(out)!r} is the folder you are in, or one above it. "
+                      "Name a folder you are not standing in.")
     try:
         if os.path.lexists(out):
             if not out.is_dir() or any(out.iterdir()):
@@ -697,24 +725,34 @@ def check_out(arg: str) -> Path:
                           "exist. Create it first.")
     except OSError as exc:
         raise Refusal(f"cannot use --out {str(out)!r}: {exc}") from None
-    # An existing empty --out is removed and replaced by the run. Doing that to
-    # the folder the shell is in (or one above it) would leave the shell in a
-    # folder that no longer exists.
+    return out
+
+
+class _signals_held:
+    """Hold SIGINT, SIGTERM and SIGHUP back for a few lines; they are delivered
+    on leaving. Does nothing where that is not possible (not the main thread)."""
+
+    def __enter__(self):
+        try:
+            self.old = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        except (AttributeError, ValueError, OSError):
+            self.old = None
+
+    def __exit__(self, *exc):
+        if self.old is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.old)
+
+
+def probe_parent(out: Path) -> None:
+    """The run is built beside --out: find out, before any request is made,
+    whether a folder can be created there. Signals are held back for the two
+    calls so that the probe folder cannot be left behind."""
     try:
-        here, real = os.path.realpath(os.getcwd()), os.path.realpath(out)
-    except OSError:
-        here = real = None
-    if here is not None and (here == real or here.startswith(real.rstrip(os.sep) + os.sep)):
-        raise Refusal(f"--out {str(out)!r} is the folder you are in, or one above it. "
-                      "Name a folder you are not standing in.")
-    # The run is built beside --out. Find out now, before any request is made,
-    # whether a folder can be created there.
-    try:
-        os.rmdir(tempfile.mkdtemp(dir=str(out.parent), prefix=STAGING_PREFIX))
+        with _signals_held():
+            os.rmdir(tempfile.mkdtemp(dir=str(out.parent), prefix=STAGING_PREFIX))
     except OSError as exc:
         raise Refusal(f"cannot create a folder in {str(out.parent)!r}, where the run is built "
                       f"({exc.strerror or exc}). Choose an --out in a folder you can write to.") from None
-    return out
 
 
 def publish(staging: Path, out: Path) -> None:
@@ -777,6 +815,9 @@ def generate(args) -> int:
         for index, clip in enumerate(folder_clips, start=1):
             clips[(index, source.name)] = clip.wav
             origins[(index, source.name)] = clip
+
+    # Every argument has been checked; only now is the parent of --out touched.
+    probe_parent(out)
 
     total = len(files)
     print(f"Sources: {len(sources)}. Sentences: {len(sentences)}. Clips: {total}.")
@@ -1205,25 +1246,41 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _on_signal(signum, frame):
+    # From the first signal on, further ones are ignored until main() has
+    # finished cleaning up; a second signal must not interrupt the clean-up.
+    for other in _STOP_SIGNALS:
+        try:
+            signal.signal(other, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
     raise Signalled(signum)
 
 
 def main(argv: list[str] | None = None) -> int:
+    modes = []
     for stream in (sys.stdout, sys.stderr):
         try:  # text a terminal cannot show is printed escaped, never a crash
+            before = stream.errors
             stream.reconfigure(errors="backslashreplace")
+            modes.append((stream, before))
         except (AttributeError, ValueError, OSError):
             pass
-    args = build_parser().parse_args(argv)
-    # A kill, or a closed terminal window (SIGHUP), cleans up exactly as Ctrl-C does.
     previous = {}
-    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-        if signum is not None:
+    try:
+        args = build_parser().parse_args(argv)
+        # A kill, or a closed terminal window (SIGHUP), cleans up exactly as
+        # Ctrl-C does. A signal that is being ignored (nohup) stays ignored,
+        # and one that something else handles is left to it.
+        for signum in _STOP_SIGNALS:
             try:
-                previous[signum] = signal.signal(signum, _on_signal)
+                current = signal.getsignal(signum)
+                ours = signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL
+                if current is ours or current == ours:
+                    previous[signum] = signal.signal(signum, _on_signal)
             except (ValueError, OSError):
                 pass  # not the main thread: nothing to install
-    try:
         if args.reveal is not None:
             return reveal(args)
         return generate(args)
@@ -1238,7 +1295,17 @@ def main(argv: list[str] | None = None) -> int:
         return 128 + stop.signum
     finally:
         for signum, handler in previous.items():
-            signal.signal(signum, handler)
+            if handler is not None:  # None: the old handler was not set from Python
+                try:
+                    signal.signal(signum, handler)
+                except (ValueError, OSError):
+                    pass
+        for stream, before in modes:
+            try:
+                stream.flush()
+                stream.reconfigure(errors=before)
+            except (AttributeError, ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":
