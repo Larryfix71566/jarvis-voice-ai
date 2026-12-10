@@ -523,8 +523,13 @@ private final class AppEventRecorder {
 
     private func appState() -> String {
         let front = NSWorkspace.shared.frontmostApplication
-        return "hidden=\(NSApp.isHidden) active=\(NSApp.isActive) policy=\(NSApp.activationPolicy().rawValue)"
-            + " front=\(front?.localizedName ?? "nil")(\(front?.processIdentifier ?? 0))"
+        let frontText = " front=\(front?.localizedName ?? "nil")(\(front?.processIdentifier ?? 0))"
+        // `NSApp` stays nil until something first reads `NSApplication.shared`.
+        // `start()` records before `prepareVisibleWindowServer()` does that, so
+        // when this test runs alone (nothing earlier in the process touched
+        // AppKit) an unguarded read crashes the test process.
+        guard let app = NSApp else { return "application not initialized" + frontText }
+        return "hidden=\(app.isHidden) active=\(app.isActive) policy=\(app.activationPolicy().rawValue)" + frontText
     }
 
     func note(_ label: String) { lines.append("\(stamp()) \(label) \(appState())") }
@@ -568,7 +573,7 @@ private final class AppEventRecorder {
     private func record(_ label: String) {
         var line = "\(stamp()) \(label) \(appState())"
         if label == "willHide" {
-            if let event = NSApp.currentEvent {
+            if let event = NSApp?.currentEvent {
                 line += " currentEvent=type:\(event.type.rawValue)"
                 if event.type == .appKitDefined || event.type == .systemDefined || event.type == .applicationDefined {
                     line += ",subtype:\(event.subtype.rawValue)"
