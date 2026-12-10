@@ -73,9 +73,12 @@ class VoiceTurnState:
         self.notes: list[dict] = []
         self.last_user_message: dict | None = None
 
-    def start_turn(self, message: dict) -> None:
+    def start_turn(self, message: dict, sources=None) -> None:
         for note in self.notes:
-            note["content"] = TOMBSTONE
+            if sources is None:
+                note["content"] = TOMBSTONE
+            else:
+                sources.rewrite(note, lambda item: item.update(content=TOMBSTONE))
         self.notes.clear()
         self.last_user_message = message
         self.user_text = str(message.get("content") or "")
@@ -134,7 +137,8 @@ class VoiceWorkflowInjector(FrameProcessor):
         last = messages[-1]
         if not is_real_user_message(last) or last is self._state.last_user_message:
             return
-        self._state.start_turn(last)
+        sources = getattr(context, "sources", None)
+        self._state.start_turn(last, sources)
         if self._gate is not None and is_explicit_command_ask(self._state.user_text):
             self._gate["explicit_ask_at"] = time.monotonic()
             logger.info("voice_explicit_command_ask")
@@ -143,6 +147,9 @@ class VoiceWorkflowInjector(FrameProcessor):
         reporting = acceptance_reporting_guidance(self._state.user_text)
         if reporting is not None:
             note = {"role": "user", "content": reporting}
+            if sources is not None:
+                # Fixed project guidance derived only from the authenticated turn.
+                sources.bind(note, sources.message_policy(last))
             context.add_message(note)
             self._state.notes.append(note)
         wf = match_voice_workflow(user_text=self._state.user_text)

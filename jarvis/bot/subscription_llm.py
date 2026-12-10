@@ -105,6 +105,17 @@ def voice_tool_references(raw_tools) -> tuple[ModelToolReference, ...]:
         tool["function"].get("description", "")) for tool in raw_tools)
 
 
+class ProtectedVoiceContext(ModelRouteError):
+    """The selected provider cannot receive the host-classified context."""
+
+
+def _admit_voice_context(route, policy):
+    try:
+        assert_route_allowed(route, policy)
+    except ModelRouteError as exc:
+        raise ProtectedVoiceContext(str(exc)) from exc
+
+
 class SubscriptionVoiceLLMService(LLMService):
     """Translate native replies into the existing Pipecat tool/speech loop.
 
@@ -262,6 +273,10 @@ class SubscriptionVoiceLLMService(LLMService):
             system_messages = [copy.deepcopy(message) for message in params["messages"]
                                if message.get("role") == "system"]
             policy = self._last_policy
+            if not startup and self.sources is not None:
+                current = self.sources.policy_for_projection(context, params["messages"])
+                assert_route_allowed(self.resolved.route, current)
+                policy = strictest(current, policy) if policy else current
             if startup:
                 # Before any real turn, do not manufacture an approved policy
                 # or preload conversation history. The stored startup context
@@ -389,13 +404,13 @@ class SubscriptionVoiceLLMService(LLMService):
             raise SubscriptionCapabilityError("voice context requires a host data policy")
         if self._turn_policy is not None:
             policy = strictest(self._turn_policy, policy)
-        assert_route_allowed(self.resolved.route, policy)
+        _admit_voice_context(self.resolved.route, policy)
         params = self.get_llm_adapter().get_llm_invocation_params(
             context, convert_developer_to_user=False)
         messages = copy.deepcopy(params["messages"])
         if self.sources is not None:
             policy = strictest(policy, self.sources.policy_for_projection(context, messages))
-            assert_route_allowed(self.resolved.route, policy)
+            _admit_voice_context(self.resolved.route, policy)
         native_messages = self._bound_messages(messages)
         tools = voice_tool_references(params["tools"])
         if any(tool.name not in self._functions for tool in tools):
@@ -501,7 +516,7 @@ class SubscriptionVoiceLLMService(LLMService):
                 # turn? Read it before _close_turn registers and clears it.
                 spoke = bool(self._streamed)
                 await self._close_turn()
-                _log_voice_failure(exc)
+                _log_voice_failure(exc.__cause__ if isinstance(exc, ProtectedVoiceContext) else exc)
                 # Provider exception strings can contain private input.
                 await self.push_error(error_msg="Subscription voice request unavailable")
                 if spoke:
@@ -516,7 +531,11 @@ class SubscriptionVoiceLLMService(LLMService):
                     await self.push_frame(LLMFullResponseEndFrame())
                     ended = True
                 # Fixed sentence, no model: Larry hears that it failed.
-                await self.push_frame(TTSSpeakFrame(VOICE_REQUEST_FAILED_SPOKEN))
+                if isinstance(exc, ProtectedVoiceContext) and getattr(self, "ordinary_session", False):
+                    from jarvis.bot.ordinary_voice import PRIVATE_REPLY
+                    await self.push_frame(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
+                else:
+                    await self.push_frame(TTSSpeakFrame(VOICE_REQUEST_FAILED_SPOKEN))
                 if spoke:
                     # A buffered failure commits the fixed sentence at its end
                     # frame, as a message of its own. Here the end frame has

@@ -24,12 +24,10 @@ import asyncio
 import json
 import logging
 import os
-import re
 import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Callable, Any
 from zoneinfo import ZoneInfo
 
@@ -49,7 +47,6 @@ from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.aggregators.llm_context import LLMContext as LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.audio.vad_processor import VADProcessor
@@ -59,6 +56,9 @@ from pipecat.turns.user_start import MinWordsUserTurnStartStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
 
+from jarvis.bot.ordinary_voice import (
+    CONNECT, HOST_PUBLIC, PRIVATE_REPLY, OrdinaryAggregators, loopback_speech_url, public_utterance,
+)
 from jarvis import speaker
 from jarvis.agents.base import load_sub_agents
 from jarvis.agents.delegate import (
@@ -197,7 +197,6 @@ from jarvis.logging_config import setup_logging
 from jarvis.memory import (
     MEMORY_EXTRACTION_TIMEOUT_S,
     memory_extraction_v2_enabled,
-    render_memory_context,
     update_memory_from_session,
 )
 from jarvis.memory_automation_eval import ConfiguredMemoryClassifier
@@ -582,12 +581,17 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
     if not runtime.alive:
         return False
     runtime.sensitive_turn.clear()
+    policy = public_utterance(text, runtime.sensitive_turn) if tag.startswith("typed:") else UNKNOWN
     arm_user_turn(text)  # before anything is logged or stored
+    if isinstance(aggregators, OrdinaryAggregators) and policy.level != "approved_external":
+        await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
+        await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
+        return tag.startswith("typed:")  # An approval must remain pending.
     _log_transcript("USER:", text)
     if not _voice_is_sensitive():
         _persist(runtime.session_id, "user", text)
     await runtime.foreground_requests.accept_typed(text, f"{time.time():.6f}", tag)
-    runtime.voice_sources.append(aggregators.user(), text)
+    runtime.voice_sources.append(aggregators.user(), text, policy=policy)
     await aggregators.user().push_context_frame()
     return True
 
@@ -964,24 +968,6 @@ class Runtime:
     # Route selected and disclosed for a specific shared-content offer. Kept
     # only until that batch is analyzed/cancelled; never persisted.
     shared_content_routes: dict[str, Any] = field(default_factory=dict)
-
-
-def connection_greeting_note(timezone: str, now: datetime | None = None) -> str:
-    """Return the connect-time context without turning maintenance into a chore.
-
-    Memory extraction, classification, consolidation, and review bookkeeping
-    run in the detached maintenance path. Open review rows remain available in
-    the Memory panel and through an explicit memory request, but they must not
-    be injected into the greeting or spoken by inference. This keeps a stale or
-    ambiguous row from interrupting every reconnect while preserving the
-    inspection/correction surface.
-    """
-    local_now = now or datetime.now(ZoneInfo(timezone))
-    greeting_time = local_now.strftime("%I:%M %p").lstrip("0")
-    return (
-        "[system] The user just connected. Greet them briefly by "
-        f"name; it is {greeting_time} their time."
-    )
 
 
 def adapt_to_pipecat(
@@ -1444,45 +1430,9 @@ STT_KEYTERMS = [
     "geolocation", "self-edit",
 ]
 
-# MORTIMER_VOICE_WORKFLOWS_PLAN.md Phase 2 W4 (2026-09-25). Place names Larry
-# uses are boosted too, read from his durable place memories rather than
-# written into code. Turn 3513 (2026-09-23): "Alfreda, Georgia" for
-# Alpharetta, one minute after 3508 heard it correctly; the analyst failed on
-# "Alfreda" and the retry guard refused the correction (fixed by #86 T1.1).
-PLACE_KEYTERM_KEYS = (
-    "user.location.home", "user.location.work",
-    "user.location.primary", "user.location.secondary",
-)
-PLACE_KEYTERM_MAX = 12
-_PLACE_WORD_RE = re.compile(r"\b[A-Z][a-z]{3,}\b")
-
-
 def vad_stop_secs(settings: Any) -> float:
     """Turn-end silence window handed to the Silero VAD (WS-44 item F)."""
     return float(getattr(settings, "jarvis_vad_stop_secs", 2.5))
-
-
-def place_keyterms(facts: list[dict]) -> list[str]:
-    """Capitalized place words from Larry's durable place facts, in key
-    order, de-duplicated, capped. Never the current location (D-L6)."""
-    by_key = {f.get("key"): str(f.get("content") or "") for f in facts}
-    out: list[str] = []
-    for key in PLACE_KEYTERM_KEYS:
-        for word in _PLACE_WORD_RE.findall(by_key.get(key, "")):
-            if word not in out and word not in STT_KEYTERMS:
-                out.append(word)
-    return out[:PLACE_KEYTERM_MAX]
-
-
-def stt_keyterms() -> list[str]:
-    """STT_KEYTERMS plus place_keyterms; the static list alone on any error."""
-    try:
-        from jarvis.memory import list_facts
-
-        return STT_KEYTERMS + place_keyterms(list_facts())
-    except Exception:  # noqa: BLE001 — STT must start even if memory can't be read
-        _logger.warning("stt_place_keyterms_unavailable", exc_info=True)
-        return list(STT_KEYTERMS)
 
 
 #: Peer addresses that count as this machine for daily_brief (R.10.5 condition 2).
@@ -1948,8 +1898,8 @@ def build_pipeline(
         # WS-42 (Option B): the router sees the specialist and model catalogs
         # the voice prompt used to carry for task writing.
         orchestrator_prompt = build_orchestrator_prompt(
-            jarvis_name=settings.jarvis_name,
-            timezone=settings.jarvis_timezone,
+            jarvis_name="Mortimer",
+            timezone="UTC",
             agent_catalog=agent_catalog,
             model_catalog=render_model_catalog(),
         )
@@ -1980,26 +1930,13 @@ def build_pipeline(
                 with weather_reuse_scope(WeatherReuseBridge(_query_native_weather)):
                     return await _plain_hand_off_handler(arguments)
 
-    # MORTIMER_OPTIMIZATION_PLAN.md Phase 4 Rev 3.4 Stage A2: the memory
-    # block is the one part of this prompt that grows on its own, and since
-    # Phase 1 the whole prompt is a cached prefix — so its size is now
-    # logged once per pipeline build rather than inferred from the
-    # memory_context_facts_dropped warnings. Two things this makes
-    # answerable without a query: how close the prefix is to Haiku 4.5's
-    # 4,096-token cache floor (below it, caching silently stops), and
-    # whether the Stage A1 cap raise actually cleared the tier-cap drops.
-    memory_stats: dict = {}
-    from jarvis.memory import classify_memory_context
-    memory_snapshot = classify_memory_context(render_memory_context(stats=memory_stats))
+    # This route serves a public prompt. Read neither the memory snapshot nor
+    # personal identity/timezone settings into it, even for an empty store.
     system_prompt = build_supervisor_prompt(
-        jarvis_name=settings.jarvis_name,
-        user_name=settings.jarvis_user_name,
-        timezone=settings.jarvis_timezone,
-        units=settings.jarvis_units,
-        agent_catalog=agent_catalog,
-        model_catalog=render_model_catalog(),
-        voice_catalog=catalog_summary(catalog),
-        memory_context=str(memory_snapshot),  # U2.5; source binding retained below
+        jarvis_name="Mortimer", user_name="the listener", timezone="UTC",
+        units="unspecified", agent_catalog=agent_catalog,
+        model_catalog=render_model_catalog(), voice_catalog=catalog_summary(catalog),
+        memory_context="Personal memory is kept on the Mac and is unavailable in this context.",
         personality=getattr(settings, "jarvis_personality", "playful"),
         voice=True,
         # U5/U6: the addendum ships only when the tool does — a prompt
@@ -2022,26 +1959,12 @@ def build_pipeline(
         runtime.foreground_requests.local_ack = LocalAcknowledgement()
         system_prompt += "\n\n" + LOCAL_ACK_GUIDANCE
 
-    # Phase 4 Rev 3.4 Stage A2 — see memory_stats above. Logged with the
-    # assembled prompt's own size so the memory half can be read against
-    # the whole cached prefix in one line.
-    # Phase 4 Rev 3.4 Stage A2 — see memory_stats above. Logged with the
-    # assembled prompt's own size so the memory half can be read against
-    # the whole cached prefix in one line.
-    _logger.info(
-        "memory_context_rendered chars=%d approx_tokens=%d facts=%d "
-        "dropped_tier_cap=%d dropped_char_budget=%d summary_dropped=%s "
-        "prompt_chars=%d",
-        memory_stats.get("chars", 0), memory_stats.get("approx_tokens", 0),
-        memory_stats.get("facts", 0), memory_stats.get("dropped_tier_cap", 0),
-        memory_stats.get("dropped_char_budget", 0),
-        memory_stats.get("summary_dropped", False), len(system_prompt),
-    )
+    _logger.info("public_voice_prompt chars=%d", len(system_prompt))
 
     stt = DeepgramFluxSTTService(
         api_key=settings.deepgram_api_key,
         settings=DeepgramFluxSTTSettings(
-            model="flux-general-en", keyterm=stt_keyterms(),
+            model="flux-general-en", keyterm=list(STT_KEYTERMS),
         ),
         # was True (plan Phase 5, D-004) until 2026-08-22. With
         # should_interrupt=True, Flux broadcasts an interruption on EVERY
@@ -2071,6 +1994,7 @@ def build_pipeline(
         resolved=voice_route,
         sources=runtime.voice_sources, session_id=runtime.session_id,
     )
+    llm.ordinary_session = True
     _logger.info("supervisor_llm_service service=claude_subscription model=%s",
                  voice_route.model)
     def register_voice_tool(name: str, handler: Any) -> None:
@@ -2180,7 +2104,7 @@ def build_pipeline(
         )
     ]
     system_message = {"role": "system", "content": system_prompt}
-    runtime.voice_sources.bind(system_message, memory_snapshot.policy)
+    runtime.voice_sources.bind(system_message, HOST_PUBLIC)
     runtime.weather_context.sources = runtime.voice_sources
     context = bound_context_type()(
         sources=runtime.voice_sources, messages=[system_message],
@@ -2241,8 +2165,11 @@ def build_pipeline(
         )
     else:
         turn_start_strategy = MinWordsUserTurnStartStrategy(min_words=2)
-    aggregators = LLMContextAggregatorPair(
-        context,
+    async def refuse_private_turn():
+        await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
+
+    aggregators = OrdinaryAggregators(
+        context, requests=runtime.foreground_requests, holder=runtime.sensitive_turn, refuse=refuse_private_turn,
         user_params=LLMUserAggregatorParams(
             user_turn_strategies=UserTurnStrategies(
                 start=[turn_start_strategy],
@@ -2688,7 +2615,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
         )
         observers = [
             TranscriptObserver(runtime.session_id, only_from=runtime.transcript_source,
-                               on_consent=handle_voice_consent),
+                               on_consent=handle_voice_consent,
+                               may_persist=lambda text: public_utterance(text, runtime.sensitive_turn).level == "approved_external"),
             InterruptionNotifier(
                 inject_silent,
                 enabled=settings.jarvis_interruption_notice_enabled,
@@ -2746,30 +2674,24 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
         pusher.bind(task)
 
         client_connected = {"value": False}
+        local_notice_peer = False
 
         # The greeting waits for the pipeline to start as well as for the
         # client (jarvis/bot/connect_greeting.py): pushed from
         # on_client_connected alone it arrived before the StartFrame and was
         # dropped on every connect since at least 2026-09-11.
         async def _send_greeting() -> None:
-            # D-008: pipecat 1.4 has add_messages (plural) and requires an
-            # explicit push_context_frame() to trigger the LLM run. Include
-            # the user's local time, but keep background memory maintenance
-            # silent; open reviews remain available from the Memory panel or
-            # an explicit memory request.
-            # Status spec T3.2 (L12, #86): notices queued while nobody was
-            # connected (late results, daily status) ride on the greeting,
-            # once — take_pending marks them delivered, so it runs here,
-            # when the greeting is actually sent.
-            pending_notices = notices.take_pending()
-            greeting_note = (connection_greeting_note(settings.jarvis_timezone)
-                             + notices.render_for_greeting(pending_notices))
-            # Persisted notice rows have no authenticated policy field. They
-            # may originate in a local-only task; do not lower that floor.
-            greeting_policy = (DataPolicy("local_only", "unclassified-persisted-notices")
-                               if pending_notices else UNKNOWN)
-            runtime.voice_sources.append(aggregators.user(), greeting_note, policy=greeting_policy)
+            runtime.voice_sources.append(aggregators.user(), CONNECT, policy=HOST_PUBLIC)
             await aggregators.user().push_context_frame()
+            # Persisted notices belong only to the local client. A remote or
+            # unidentified peer must leave its outbox intact for the Mac.
+            if local_notice_peer and runtime.alive:
+                async def queue_notice(text):
+                    if not runtime.alive:
+                        raise ConnectionError("notice recipient disconnected")
+                    await pusher.push(TTSSpeakFrame(text=text, append_to_context=False))
+
+                await notices.queue_local_playback(queue_notice)
 
         greeting = ConnectGreeting(_send_greeting)
 
@@ -2779,6 +2701,10 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
 
         @transport.event_handler("on_client_connected")
         async def on_client_connected(transport: Any, client: Any) -> None:
+            nonlocal local_notice_peer
+            local_notice_peer = (client_messages is not None and
+                                 getattr(getattr(client, "client", None), "host", None)
+                                 in BRIEF_LOOPBACK_PEERS and loopback_speech_url(local_tts_url(settings)))
             print("[session] client connected", flush=True)
             client_connected["value"] = True
             await send_app_message(transport, {

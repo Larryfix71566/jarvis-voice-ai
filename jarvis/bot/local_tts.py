@@ -87,7 +87,7 @@ class LocalSpeechTTSService(TTSService):
         if self._speed is not None:
             payload["speed"] = self._speed
         carry = b""  # a chunk may split a 16-bit sample; keep the odd byte
-        async with session.post(f"{self._base_url}/synthesize", json=payload) as resp:
+        async with session.post(f"{self._base_url}/synthesize", json=payload, allow_redirects=False) as resp:
             if resp.status != 200:
                 detail = (await resp.text())[:200]
                 failure.append(f"{resp.status}: {detail}")

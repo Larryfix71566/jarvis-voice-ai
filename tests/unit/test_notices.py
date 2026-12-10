@@ -119,3 +119,17 @@ class TestLiveSession:
         notices.set_live_session("new", new)       # reconnect before old teardown
         notices.clear_live_session("old")
         assert notices.live_session_hook() is new
+
+@pytest.mark.asyncio
+async def test_interrupted_local_playback_preserves_only_unqueued_notices():
+    import asyncio
+    for text in ("first", "second", "third"):
+        notices.add_notice("daily_status", "fixture", text)
+
+    async def speak(text):
+        if text == "second":
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await notices.queue_local_playback(speak)
+    assert [item["text"] for item in notices.take_pending()] == ["second", "third"]
