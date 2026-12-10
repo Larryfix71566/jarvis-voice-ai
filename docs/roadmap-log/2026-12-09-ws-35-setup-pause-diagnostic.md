@@ -15,4 +15,5 @@ prs: [508]
 - **Expected:** on the hosted runner, about 3 s of settle and a first show well under 1 s. On a Mac where no hide comes, 0.75 s of settle.
 - **Not addressed:** the ~8 s main-thread hold after `miniaturize`, the cause of the latest `next` failure (line 340, `3649981`).
 - **Not tested here:** no Swift toolchain in the session; this PR's hosted Swift job is the first run of the settle step.
-- **Next actor:** Claude: read the run. Larry: merge if it shows the settle working.
+- **Settle-step run** (`1fab78c`, hosted job 148861158822; 838 tests, 0 failures): the same outside hide arrived 0.132 s after setup; `setup-settle settled=true elapsed=4.722 hiddenSpells=1`; the first show then settled in 0.464 s (its three-second bound unchanged). The rest of the test is as before, including the 8.19 s hold after `miniaturize`. One run.
+- **Next actor:** Larry: merge.
