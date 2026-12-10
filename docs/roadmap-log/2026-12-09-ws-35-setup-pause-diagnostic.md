@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-35]
-prs: [508]
+prs: [508, 509]
 ---
 # 2026-12-09: WS-35 does the test's setup trigger the outside hide? (Claude)
 
@@ -16,4 +16,14 @@ prs: [508]
 - **Not addressed:** the ~8 s main-thread hold after `miniaturize`, the cause of the latest `next` failure (line 340, `3649981`).
 - **Not tested here:** no Swift toolchain in the session; this PR's hosted Swift job is the first run of the settle step.
 - **Settle-step run** (`1fab78c`, hosted job 148861158822; 838 tests, 0 failures): the same outside hide arrived 0.132 s after setup; `setup-settle settled=true elapsed=4.722 hiddenSpells=1`; the first show then settled in 0.464 s (its three-second bound unchanged). The rest of the test is as before, including the 8.19 s hold after `miniaturize`. One run.
-- **Next actor:** Larry: merge.
+
+## 2026-12-10: the minimize failure (Claude, session https://claude.ai/code/session_01EHREEXHiThh5wikwPsb3mB)
+
+- **Failure being fixed:** `29f1279`, hosted job 148868359326 (838 tests, 11 skipped, 1 failure): line 405, `window.isMiniaturized` true but `reports.last` still `true`; one event-pump turn took 8.167 s.
+- **#509 merged into this branch** at `8c754a6` (no conflicts), so one commit carries the setup settle step and the recorder's `NSApp` guard that lets the isolated test start with `NSApp == nil`.
+- **Trace (diagnostic commits `b5766e5`, `ad49cd3`, `918c6cf`; since removed).** One monotonic clock (`DispatchTime` uptime). The test stamped `miniaturize(nil)` start and return, AppKit's posting of will/didMiniaturize and didDeminiaturize (synchronous observers), each slow pump iteration with the fixture flags at every call boundary, every bounded-wait check, and `changed`; a DEBUG-only sink in `WindowVisibilityView` stamped each notification it received and each queued callback as delivered, superseded or duplicate, with its revision. A sentinel drain after the assertions showed whether a callback was still queued. Three hosted runs: the main test three times plus 16 repeats in an assertion-free hosted-only test, 19 minimizes in all.
+- **What every minimize did:** `miniaturize(nil)` returned in 0.2-3.2 ms; `willMiniaturize` was posted 2-10 ms later inside `nextEvent`; that `nextEvent` then held the main thread 8.01-8.18 s and returned no event, with the window already minimized and not visible when it returned. AppKit posted `didMiniaturize` 0 times in 19 (none within 12 s after the bound in 4 cases) and `didDeminiaturize` 0 times in 3. The only report came from the `didUpdate` that the pump's own `updateWindows()` posted after the hold.
+- **The failure, caught** (`918c6cf`, job 148886363700, the main test; 839 tests, 11 skipped, 1 failure, the same assertion): `miniaturize` returned at 5.2211 s; `nextEvent` returned at 13.3957 s with the window minimized; `updateWindows()` made the view queue its callback (revision 39) at 13.3963 s; that turn's `RunLoop.run(until:)` ran 13.3964-13.4030 s and did not run it; the condition read the old `true` at 13.4038 s, 8.183 s after the bound started, and the wait ended. The same callback, not superseded and not a duplicate, delivered `false` at 15.7321 s in the first drain after the assertion. In the 18 passing minimizes the callback ran inside that same `RunLoop.run`, 0.7-3.8 ms after it was queued.
+- **Cause:** a late callback, held back by the test harness. Not a late or missing notification from the observer's side: the view received the update and queued the right value at once. The pump's last `RunLoop.run(until:)` can return with main-queue work still queued, and when one AppKit hold has used up the whole bound there is no later turn to run it.
+- **Fix** (test harness only; `WindowVisibilityReader.swift` is unchanged from `next`): `pumpEvents(until:)` drains the main queue before each condition read. `drainMainQueue` queues a sentinel block and runs the run loop until it runs, so every block queued before it has run (the main queue is FIFO), bounded at 0.25 s; reaching the bound only counts in `drainLimitHits` and never fails the test. The one call made from inside a main-queue block (the deferred-hide test) passes `drainBeforeCheck: false`, because nothing queued can run there until that block returns. The three-second bound, where it starts, the condition and the assertion that a minimized window reports `false` are unchanged; the drain waits for no new event, it runs work already queued. The diagnostic trace, the production trace sink and the repeat test are removed.
+- **Point for Larry:** when one AppKit hold outlasts the bound, the drain still runs once before the last check, as the old loop already checked once after such a hold. It runs callbacks queued by then and nothing that arrives later. If that counts as stretching the bound under the row's no-timeout-inflation rule, say so and it comes out.
