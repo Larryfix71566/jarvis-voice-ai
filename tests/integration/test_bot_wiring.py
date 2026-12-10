@@ -512,7 +512,12 @@ async def test_registered_handlers_accept_pipecat_params(runtime, fakes, monkeyp
     """D-009: pipecat 1.4 invokes register_function handlers with a single
     FunctionCallParams object and expects the result via result_callback —
     not the locked (arguments dict) -> str contract the jarvis handlers use."""
-    _, llm, _, _ = build_pipeline(FakeTransport(), runtime)
+    transport = FakeTransport()
+    _, llm, _, _ = build_pipeline(transport, runtime)
+
+    def voice_current():
+        return [m["data"] for m in transport.sent
+                if m["data"].get("type") == "voice/current"]
 
     delivered = []
 
@@ -545,8 +550,12 @@ async def test_registered_handlers_accept_pipecat_params(runtime, fakes, monkeyp
                              designed={})
 
     monkeypatch.setattr(voice_switch, "fetch_service_voices", offered)
+    assert voice_current() == []
     await llm.functions["set_voice"](FakeParams({"voice": voice_id}))
     assert delivered and row["label"].split()[0] in delivered[0]
+    # Review follow-up 2: the app is told after a switch made by voice, with
+    # the message the voice/set path sends, so its picker follows.
+    assert voice_current() == [{"type": "voice/current", "voice": voice_id}]
     # The tool went through the session's one switcher (the object
     # run_session's voice/set handler uses too).
     assert runtime.voice_switcher.active_voice == row["local_voice"]
@@ -563,6 +572,8 @@ async def test_registered_handlers_accept_pipecat_params(runtime, fakes, monkeyp
     await llm.functions["set_voice"](FakeParams({"voice": other["id"]}))
     assert delivered == [voice_switch.VOICE_SERVICE_UNREACHABLE_MESSAGE]
     assert runtime.voice_switcher.current == voice_id
+    # A refusal changed nothing, so nothing more is announced.
+    assert len(voice_current()) == 1
 
 
 async def test_clipboard_sidecar_exception_text_is_not_logged(
@@ -2229,14 +2240,19 @@ async def test_voice_set_message_uses_the_sessions_one_switcher(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
-async def test_voice_set_does_not_hold_up_the_microphone(monkeypatch, tmp_path):
+async def test_voice_set_does_not_hold_up_the_microphone(monkeypatch, tmp_path, caplog):
     """Review finding M1. On the WebSocket path the client-message processor
     sits directly after transport.input() and awaits each handler, so a
     handler that waits for the speech service holds every microphone frame
     behind it. The switch therefore runs as its own task: an audio frame sent
     right after `voice/set` passes at once, `voice/current` still follows
     when the switch finishes, and of two quick switches the later one wins
-    even when the earlier one is slower. Uses the real ClientMessageProcessor."""
+    even when the earlier one is slower. Uses the real ClientMessageProcessor.
+
+    Review follow-up (2026-12-09): a switch that raises still answers with
+    the unchanged id and is logged under its own label; a slow set_voice
+    tool switch does not overtake a later voice/set; and the switch in
+    flight at disconnect is observed to be cancelled."""
     import time
 
     from pipecat.frames.frames import InputAudioRawFrame, InputTransportMessageFrame
@@ -2350,10 +2366,21 @@ async def test_voice_set_does_not_hold_up_the_microphone(monkeypatch, tmp_path):
     async def fake_digest(settings_arg, session_id):
         return False
 
-    delays: list[float] = []
+    # One entry per service lookup: seconds to wait, or an exception to raise.
+    delays: list = []
+    cancelled_lookups: list[float] = []
+    finished_lookups: list[float] = []
 
     async def fetch(base_url, designed=True):
-        await asyncio.sleep(delays.pop(0))
+        step = delays.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        try:
+            await asyncio.sleep(step)
+        except asyncio.CancelledError:
+            cancelled_lookups.append(step)
+            raise
+        finished_lookups.append(step)
         return service["answer"]
 
     def fake_build_pipeline(transport, runtime, client_messages=None):
@@ -2440,15 +2467,45 @@ async def test_voice_set_does_not_hold_up_the_microphone(monkeypatch, tmp_path):
         assert [f.delta.voice for f in pushed] == ["designed:jarvis", "bm_daniel", "designed:jarvis"]
         assert switcher.current == "jarvis"
 
-        # 3. A switch still in flight at teardown is cancelled, not left running.
+        # 3. A switch that raises: the app is still told the voice in use
+        # (unchanged), and the failure is logged under the voice/set label.
+        delays.append(RuntimeError("PRIVATE_CANARY_voice_set_5b9d"))
+        with caplog.at_level("WARNING"):
+            await deliver({"type": "voice/set", "voice": "daniel"})
+            await until(lambda: len(sent("voice/current")) == 4)
+            await until(lambda: "voice_set_handler_failed" in caplog.text)
+        assert sent("voice/current")[-1] == {"type": "voice/current", "voice": "jarvis"}
+        assert switcher.current == "jarvis" and len(pushed) == 3
+        assert "typed_request_handler_failed" not in caplog.text
+        assert "PRIVATE_CANARY" not in caplog.text
+
+        # 4. The reviewer's probe: a slow set_voice tool switch started
+        # first, a fast voice/set second. The later one is the one left in
+        # effect, and the last voice/current names the voice actually set.
+        _, set_voice_tool = bp.build_set_voice_tool(switcher)
+        delays.extend([0.6, 0.05])
+        tool_call = asyncio.create_task(set_voice_tool({"voice": "daniel"}))
+        await asyncio.sleep(0.05)
+        await deliver({"type": "voice/set", "voice": "jarvis"})
+        await until(lambda: len(sent("voice/current")) == 5)
+        assert (await tool_call).startswith("Voice switched to Daniel")
+        assert [f.delta.voice for f in pushed[3:]] == ["bm_daniel", "designed:jarvis"]
+        assert sent("voice/current")[-1]["voice"] == switcher.current == "jarvis"
+        assert switcher.active_voice == pushed[-1].delta.voice
+
+        # 5. A switch still in flight at teardown is cancelled, not left running.
         delays.append(30.0)
         await deliver({"type": "voice/set", "voice": "daniel"})
         await asyncio.sleep(0.05)
+        assert cancelled_lookups == [] and 30.0 not in finished_lookups
         await transport.handlers["on_client_disconnected"](transport, None)
 
     await asyncio.wait_for(
         asyncio.gather(bp.run_session(transport, client_messages=processor), drive()),
         timeout=20)
     await asyncio.sleep(0.05)
+    # The 30 s lookup was cancelled by the session's teardown: it is over
+    # now, well inside its 30 s, and it did not finish.
+    assert cancelled_lookups == [30.0] and 30.0 not in finished_lookups
     assert captured["runtime"].voice_switcher.current == "jarvis"
-    assert len(sent("voice/current")) == 3
+    assert len(sent("voice/current")) == 5

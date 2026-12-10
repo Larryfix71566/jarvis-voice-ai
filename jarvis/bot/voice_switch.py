@@ -4,7 +4,9 @@ closure plan 10.4 row 10).
 config/voices.yaml is the menu: each entry maps a catalog id to a voice of
 the local speech service (`local_voice`). `VoiceSwitcher.switch` is the one
 switch path; the Supervisor's set_voice tool and the app's `voice/set`
-message both call it. Before anything changes it asks the speech service
+message both call it. It runs one switch at a time, in the order the calls
+arrived, whichever caller they came from, so the later of two switches is
+the one left in effect. Before anything changes it asks the speech service
 what it offers, and refuses with a fixed sentence (no model in the path)
 when the service does not answer, does not offer the voice, or reports a
 designed voice as failed. A switch lasts for the session and is not saved.
@@ -16,6 +18,7 @@ so the CLI and the tests can reuse resolution without a pipeline.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,7 +177,10 @@ class VoiceSwitcher:
     voice; the TTS service applies it between sentences. `active_voice` is
     the local voice the session's TTS service was built with. `fetch` is
     `fetch_service_voices` unless a test injects another; it is called as
-    `fetch(base_url, designed=<the target is a designed voice>)`."""
+    `fetch(base_url, designed=<the target is a designed voice>)`.
+
+    `switch` is serialised here, per switcher, so every caller (the tool, the
+    app message) takes the same turn in the same queue."""
 
     def __init__(
         self,
@@ -190,6 +196,10 @@ class VoiceSwitcher:
         self._active_voice = active_voice
         self._base_url = base_url or DEFAULT_LOCAL_TTS_URL
         self._fetch = fetch
+        # Made on first use, on the loop that runs the session.
+        self._lock: asyncio.Lock | None = None
+        # Strong references to the shielded apply step (see `_decide`).
+        self._applying: set[asyncio.Future] = set()
 
     @property
     def active_voice(self) -> str | None:
@@ -204,8 +214,15 @@ class VoiceSwitcher:
                 or self._active_voice or "")
 
     async def switch(self, query: str) -> SwitchResult:
-        """Switch to a catalog voice, or refuse and change nothing."""
-        result = await self._decide(query)
+        """Switch to a catalog voice, or refuse and change nothing.
+
+        One switch at a time, first come first served (asyncio.Lock wakes
+        waiters in arrival order), so of two overlapping calls the later
+        one is applied last and wins, even when the earlier one is slower."""
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            result = await self._decide(query)
         _logger.info("voice_switch result=%s voice=%s", result.reason,
                      result.voice["id"] if result.voice else "-")
         return result
@@ -240,20 +257,54 @@ class VoiceSwitcher:
         from pipecat.frames.frames import TTSUpdateSettingsFrame
         from pipecat.services.settings import TTSSettings
 
-        await self._push_frame(TTSUpdateSettingsFrame(delta=TTSSettings(voice=local_voice)))
-        self._active_voice = local_voice
+        frame = TTSUpdateSettingsFrame(delta=TTSSettings(voice=local_voice))
+        # Pushing the frame and recording the voice are one step that a
+        # cancellation cannot split: a caller cancelled while the frame is
+        # on its way (session teardown, a tool call the user spoke over)
+        # must not leave the pipeline on the new voice and this object on
+        # the old one. The step runs shielded; a cancelled caller waits for
+        # it, still holding the lock, and then passes the cancellation on.
+        apply = asyncio.ensure_future(self._apply(frame, local_voice))
+        self._applying.add(apply)
+        apply.add_done_callback(self._applying.discard)
+        try:
+            await asyncio.shield(apply)
+        except asyncio.CancelledError:
+            if not apply.done():
+                await asyncio.wait([apply])
+            raise
         return SwitchResult(True, f"Voice switched to {voice['label']}.", "switched", voice)
 
+    async def _apply(self, frame: Any, local_voice: str) -> None:
+        await self._push_frame(frame)
+        self._active_voice = local_voice
 
-def build_set_voice_tool(switcher: VoiceSwitcher) -> tuple[dict, Callable[[dict], Any]]:
+
+def build_set_voice_tool(
+    switcher: VoiceSwitcher,
+    *,
+    announce: Callable[[], Awaitable[None]] | None = None,
+) -> tuple[dict, Callable[[dict], Any]]:
     """Return (openai_tool_schema, async_handler) for set_voice.
 
     The handler returns the confirmation sentence, which the Supervisor then
     speaks in the new voice, or one of the refusals above.
+
+    `announce` tells the app which voice is now current (the pipeline passes
+    its one `voice/current` sender). It is called after a switch that
+    happened, so the app's picker follows a voice changed by speech; a
+    refusal changed nothing and announces nothing. A failed announcement is
+    logged and does not change the tool's answer.
     """
 
     async def handler(arguments: dict) -> str:
         result = await switcher.switch(str(arguments.get("voice", "")))
+        if result.ok and announce is not None:
+            try:
+                await announce()
+            except Exception as exc:  # noqa: BLE001 - the switch itself stands
+                _logger.warning("voice_current_send_failed error_type=%s",
+                                type(exc).__name__[:64])
         return result.message
 
     return SET_VOICE_SCHEMA, handler

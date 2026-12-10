@@ -166,3 +166,50 @@ def test_past_tts_usage_keeps_its_cost_after_its_price_row_is_removed(tmp_path, 
     summary = costs_api._summary(costs_api._month_now())
     assert summary["total_usd"] == pytest.approx(0.30)
     assert summary["unpriced_calls"] == 0
+
+
+def test_local_speech_is_priced_at_zero_not_left_unpriced(tmp_path, monkeypatch):
+    """WS-44 follow-up: every sentence the local speech service speaks is a
+    ledger row. With no price row its cost was None and the summary said
+    "N calls have no price mapping". The shipped map prices both local
+    models at zero: the cost is 0 (a number, not None), the rows are not
+    counted as unpriced, and the total does not move."""
+    import yaml
+
+    from jarvis import costs_api
+    from jarvis.bot.providers import DESIGNED_MODEL_LABEL, KOKORO_MODEL_LABEL
+
+    db = tmp_path / "costs.db"
+    monkeypatch.setattr(usage_ledger, "DB_PATH", db)
+    monkeypatch.setattr(costs_api, "DB_PATH", db)
+    monkeypatch.setattr(costs_api, "BUDGET", 0.0)
+    shipped = yaml.safe_load(usage_ledger.PRICE_MAP_PATH.read_text(encoding="utf-8"))
+    monkeypatch.setattr(usage_ledger, "_price_map_cache", shipped)
+
+    # The labels the session records (jarvis/bot/providers.tts_usage_labels).
+    assert (KOKORO_MODEL_LABEL, DESIGNED_MODEL_LABEL) == (
+        "kokoro-82m", "qwen3-tts-0.6b-base")
+    for model in (KOKORO_MODEL_LABEL, DESIGNED_MODEL_LABEL):
+        cost = usage_ledger.compute_cost("local", model, 0, 0, quantity=120, unit="chars")
+        assert cost == 0 and cost is not None
+        usage_ledger.record_call(
+            rung="tts", provider="local", model=model, quantity=120, unit="chars")
+    # A local model with no row is still unpriced, never free.
+    assert usage_ledger.compute_cost(
+        "local", "some-other-model", 0, 0, quantity=120, unit="chars") is None
+
+    conn = sqlite3.connect(db)
+    try:
+        stored = conn.execute(
+            "SELECT model, computed_cost FROM llm_calls ORDER BY model").fetchall()
+        report = cost_report.build_report(conn, _month())
+    finally:
+        conn.close()
+    assert stored == [(KOKORO_MODEL_LABEL, 0.0), (DESIGNED_MODEL_LABEL, 0.0)]
+    assert report["unpriced_calls"]["count"] == 0
+    assert report["voice"]["tts_rows"] == 2 and report["voice"]["tts_chars"] == 240
+    assert report["total_cost_usd"] == 0
+    summary = costs_api._summary(costs_api._month_now())
+    assert summary["calls"] == 2 and summary["unpriced_calls"] == 0
+    assert summary["total_usd"] == 0
+    assert "no price" not in costs_api.summary_text()

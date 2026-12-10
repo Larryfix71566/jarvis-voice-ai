@@ -7,6 +7,8 @@ shaped like services/mortimer-speech/mortimer_speech.py's /voices and /health.
 """
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from jarvis.bot.voice_switch import (
@@ -223,10 +225,162 @@ class TestHandler:
         assert "rachel, george, eric" in result
         assert pushed == []
 
+    async def test_tool_announces_the_current_voice_after_a_switch(self):
+        """Review follow-up 2: after a switch made through the tool the app is
+        told (the pipeline passes its voice/current sender as `announce`). It
+        is called once, after the switch, when the new voice is in effect."""
+        switcher, pushed, _ = _switcher()
+        seen: list[str] = []
+
+        async def announce():
+            seen.append(switcher.current)
+
+        _, handler = build_set_voice_tool(switcher, announce=announce)
+        assert await handler({"voice": "george"}) == (
+            "Voice switched to George (warm, British male).")
+        assert seen == ["george"] and len(pushed) == 1
+
+    async def test_tool_announces_nothing_when_nothing_changed(self):
+        for answer, query in ((None, "george"), (OFFERED, "morgan")):
+            switcher, _, _ = _switcher(answer)
+            seen: list[str] = []
+
+            async def announce():
+                seen.append(switcher.current)
+
+            _, handler = build_set_voice_tool(switcher, announce=announce)
+            await handler({"voice": query})
+            assert seen == []
+
+    async def test_a_failed_announcement_does_not_change_the_answer(self, caplog):
+        switcher, _, _ = _switcher()
+
+        async def announce():
+            raise RuntimeError("PRIVATE_CANARY_announce_7c1e")
+
+        _, handler = build_set_voice_tool(switcher, announce=announce)
+        with caplog.at_level("WARNING", logger="jarvis.bot.voice_switch"):
+            assert await handler({"voice": "george"}) == (
+                "Voice switched to George (warm, British male).")
+        assert switcher.current == "george"
+        assert "voice_current_send_failed error_type=RuntimeError" in caplog.text
+        assert "PRIVATE_CANARY" not in caplog.text
+
     def test_tool_description_names_no_provider(self):
         from jarvis.bot.voice_switch import SET_VOICE_SCHEMA
 
         assert "eleven" not in str(SET_VOICE_SCHEMA).lower()
+
+
+class TestSerialisation:
+    """Review follow-up 1 and 3c. The switcher itself runs one switch at a
+    time, in arrival order, whoever calls it; and a cancellation cannot leave
+    the pushed frame and the recorded voice disagreeing."""
+
+    @staticmethod
+    def _timed(delays):
+        pushed: list = []
+
+        async def push(frame):
+            pushed.append(frame.delta.voice)
+
+        async def fetch(base_url, designed=True):
+            await asyncio.sleep(delays.pop(0))
+            return OFFERED
+
+        return VoiceSwitcher(CATALOG, push_frame=push, active_voice="af_rachel",
+                             fetch=fetch), pushed
+
+    async def test_a_slow_tool_switch_does_not_overtake_a_later_switch(self):
+        """The reviewer's probe: a slow set_voice tool switch started first, a
+        fast switch (the app's voice/set) second. The later one must be the
+        one in effect, and what `current` reports must be the voice whose
+        frame was pushed last."""
+        switcher, pushed = self._timed([0.3, 0.01])
+        _, handler = build_set_voice_tool(switcher)
+        tool = asyncio.create_task(handler({"voice": "eric"}))
+        await asyncio.sleep(0.02)   # the tool's switch is waiting on the service
+        app = asyncio.create_task(switcher.switch("george"))
+        await asyncio.gather(tool, app)
+        assert pushed == ["designed:eric", "bm_george"]
+        assert switcher.active_voice == pushed[-1] == "bm_george"
+        assert switcher.current == "george"
+
+    async def test_switches_apply_in_arrival_order(self):
+        switcher, pushed = self._timed([0.2, 0.05, 0.0])
+        tasks = [asyncio.create_task(switcher.switch(q))
+                 for q in ("george", "eric", "rachel")]
+        results = await asyncio.gather(*tasks)
+        assert [r.reason for r in results] == ["switched"] * 3
+        assert pushed == ["bm_george", "designed:eric", "af_rachel"]
+        assert switcher.current == "rachel"
+
+    async def test_a_refusal_releases_the_turn(self):
+        switcher, pushed = self._timed([0.0, 0.0])
+        assert (await switcher.switch("morgan")).reason == "unknown_voice"
+        assert (await switcher.switch("george")).ok
+        assert pushed == ["bm_george"]
+
+    async def test_cancel_while_the_frame_is_pushed_keeps_state_in_step(self):
+        """A caller cancelled after the settings frame has gone into the
+        pipeline, while the push is still awaited: the recorded voice must be
+        the one the frame set. The next switch then waits for that step."""
+        pushed: list = []
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def push(frame):
+            pushed.append(frame.delta.voice)   # the frame is in the pipeline
+            entered.set()
+            await release.wait()               # ...and the push has not returned
+
+        async def fetch(base_url, designed=True):
+            return OFFERED
+
+        switcher = VoiceSwitcher(CATALOG, push_frame=push, active_voice="af_rachel",
+                                 fetch=fetch)
+        task = asyncio.create_task(switcher.switch("george"))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert not task.done()                 # waiting for the pair, lock held
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert pushed == ["bm_george"]
+        assert switcher.active_voice == "bm_george" and switcher.current == "george"
+        # The lock was released: a later switch still works.
+        assert (await asyncio.wait_for(switcher.switch("rachel"), 2)).ok
+        assert switcher.active_voice == pushed[-1] == "af_rachel"
+
+    async def test_cancel_while_waiting_for_the_service_changes_nothing(self):
+        switcher, pushed = self._timed([30.0, 0.0])
+        task = asyncio.create_task(switcher.switch("george"))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pushed == [] and switcher.active_voice == "af_rachel"
+        assert (await asyncio.wait_for(switcher.switch("eric"), 2)).ok
+
+    async def test_a_failed_push_changes_nothing_and_releases_the_turn(self):
+        calls: list = []
+
+        async def push(frame):
+            calls.append(frame.delta.voice)
+            if len(calls) == 1:
+                raise RuntimeError("queue closed")
+
+        async def fetch(base_url, designed=True):
+            return OFFERED
+
+        switcher = VoiceSwitcher(CATALOG, push_frame=push, active_voice="af_rachel",
+                                 fetch=fetch)
+        with pytest.raises(RuntimeError):
+            await switcher.switch("george")
+        assert switcher.active_voice == "af_rachel"
+        assert (await asyncio.wait_for(switcher.switch("eric"), 2)).ok
+        assert switcher.active_voice == "designed:eric"
 
 
 class TestFetch:
