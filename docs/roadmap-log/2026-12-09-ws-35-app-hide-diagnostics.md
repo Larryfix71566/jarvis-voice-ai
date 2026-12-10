@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-35]
-prs: []
+prs: [503]
 ---
 # 2026-12-09: WS-35 hosted `WindowVisibilityTests`: record what hides the app (Claude)
 
