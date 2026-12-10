@@ -24,12 +24,49 @@ final class WindowVisibilityTests: XCTestCase {
         _ = NSApplication.shared
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
-            if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true) {
+            // Diagnostics only: uptime stamps around each call, reported when
+            // the minimize trace is on and one iteration took over 0.1 s.
+            let beganAt = traceNow()
+            let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true)
+            let nextEventAt = traceNow()
+            if let event {
                 NSApp.sendEvent(event)
             }
+            let sendEventAt = traceNow()
             NSApp.updateWindows()
+            let updateWindowsAt = traceNow()
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            let endedAt = traceNow()
+            if traceActive && endedAt &- beganAt > 100_000_000 {
+                var line = "pump.slowIteration began=" + traceText(beganAt)
+                line += " nextEvent->" + traceText(nextEventAt)
+                line += " event=" + (event.map { "type:\($0.type.rawValue)" } ?? "nil")
+                line += " sendEvent->" + traceText(sendEventAt)
+                line += " updateWindows->" + traceText(updateWindowsAt)
+                line += " runLoop->" + traceText(endedAt)
+                traceMark(line)
+            }
         }
+    }
+
+    // MARK: Minimize trace (WS-35, #508; diagnostics only)
+    //
+    // One monotonic clock (`DispatchTime`, mach uptime) for every stamp, in
+    // seconds since the test started. Nothing below is read by a wait, a
+    // bound or an assertion condition.
+    private var traceOrigin: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var traceActive = false
+    private var traceLines: [String] = []
+
+    private func traceNow() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+    private func traceText(_ uptime: UInt64) -> String {
+        String(format: "%.4f", Double(uptime &- traceOrigin) / 1_000_000_000)
+    }
+
+    private func traceMark(_ line: String) {
+        guard traceActive, traceLines.count < 1500 else { return }
+        traceLines.append(traceText(traceNow()) + " " + line)
     }
 
     /// Pumps events until `condition` holds or `timeout` elapses. The
@@ -48,12 +85,14 @@ final class WindowVisibilityTests: XCTestCase {
         var turns = 0
         var longestTurn: TimeInterval = 0
         var met = false
+        traceMark("until.begin bound=" + elapsedText(timeout))
         repeat {
             let turnStarted = Date()
             pumpEvents(for: 0.05)
             met = condition()
             turns += 1
             longestTurn = max(longestTurn, Date().timeIntervalSince(turnStarted))
+            traceMark("until.check turn=\(turns) met=\(met) sinceBoundStart=" + elapsedText(Date().timeIntervalSince(started)))
         } while !met && Date() < deadline
         var summary = "turns=\(turns) met=\(met)"
         summary += " longestTurn=" + elapsedText(longestTurn)
@@ -325,6 +364,7 @@ final class WindowVisibilityTests: XCTestCase {
         // step above it and the last lines of the test print them, on a pass
         // as well as a failure, so hosted runs can be compared phase by phase.
         let testStarted = Date()
+        traceOrigin = traceNow()
         phaseClock = testStarted
         phaseTimings = []
         // Diagnostics only: application hide/activation events and, for a
@@ -354,7 +394,15 @@ final class WindowVisibilityTests: XCTestCase {
         defer { _ = NSApp.setActivationPolicy(originalPolicy) }
         let view = WindowVisibilityView(frame: NSRect(x: 0, y: 0, width: 300, height: 160))
         var reports: [Bool] = []
-        view.changed = {
+        // Diagnostics only: the observer's own trace for this fixture view.
+        let traceViewID = ObjectIdentifier(view)
+        WindowVisibilityView.traceSink = { [weak self] id, line in
+            guard id == traceViewID else { return }
+            self?.traceMark(line)
+        }
+        defer { WindowVisibilityView.traceSink = nil }
+        view.changed = { [weak self] in
+            self?.traceMark("test.changed(\($0))")
             reports.append($0)
             // Diagnostics only: each observer report with its time in the test.
             reportTimeline.append("\($0)@" + String(format: "%.3f", Date().timeIntervalSince(testStarted)))
@@ -391,7 +439,25 @@ final class WindowVisibilityTests: XCTestCase {
         // expression, unchanged.
         let miniaturizeStarted = Date()
         var miniaturizedAfter = "never"
+        // Diagnostics only: trace the minimize from the call to the report.
+        // A synchronous (queue nil) observer stamps when AppKit posts each
+        // notification; the view's own trace says when it received it and
+        // what became of the callback it queued.
+        traceActive = true
+        traceMark("fixture window=\(ObjectIdentifier(window)) number=\(window.windowNumber) view=\(traceViewID) viewInFixture=\(view.window === window) reports.last=\(String(describing: reports.last))")
+        var postedTokens: [NSObjectProtocol] = []
+        for name in [NSWindow.willMiniaturizeNotification, NSWindow.didMiniaturizeNotification] {
+            postedTokens.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: nil) { [weak self] note in
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated {
+                    self?.traceMark("nc.posted \(note.name.rawValue) isMiniaturized=\(window.isMiniaturized)")
+                }
+            })
+        }
+        defer { postedTokens.forEach(NotificationCenter.default.removeObserver) }
+        traceMark("miniaturize.start")
         window.miniaturize(nil)
+        traceMark("miniaturize.return isMiniaturized=\(window.isMiniaturized)")
         markPhase("miniaturize-call")
         pumpEvents(until: {
             if miniaturizedAfter == "never" && window.isMiniaturized {
@@ -399,10 +465,27 @@ final class WindowVisibilityTests: XCTestCase {
             }
             return window.isMiniaturized && reports.last == false
         })
+        traceMark("until.end reports.last=\(String(describing: reports.last)) isMiniaturized=\(window.isMiniaturized)")
         markPhase("miniaturize-reported[isMiniaturizedAfter=\(miniaturizedAfter)]", pumped: true)
         let miniaturizeEvidence = "flags=\(fixtureFlags(window)) isMiniaturizedAfter=\(miniaturizedAfter) \(lastPumpSummary)"
         XCTAssertTrue(window.isMiniaturized, "The fixture must actually minimize the window")
         XCTAssertEqual(reports.last, false, "after miniaturize: \(miniaturizeEvidence)")
+        // Diagnostics only, after both assertions: run the main queue once
+        // (a sentinel block queued now runs after every block already queued)
+        // to show whether a callback was still waiting when the bound ended.
+        var sentinelRan = false
+        DispatchQueue.main.async { [weak self] in
+            sentinelRan = true
+            self?.traceMark("postassert.sentinel.ran")
+        }
+        traceMark("postassert.drain.begin reports.last=\(String(describing: reports.last))")
+        let drainStarted = Date()
+        while !sentinelRan && Date().timeIntervalSince(drainStarted) < 1.0 {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        traceMark("postassert.drain.end sentinelRan=\(sentinelRan) reports.last=\(String(describing: reports.last))")
+        traceActive = false
+        print("VISIBILITY_MINIMIZE_TRACE clock=uptime seconds since test start: " + traceLines.joined(separator: " | "))
         window.deminiaturize(nil)
         markPhase("deminiaturize-call")
         showWithoutActivating(window)
