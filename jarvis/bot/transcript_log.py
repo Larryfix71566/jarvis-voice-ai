@@ -118,7 +118,8 @@ class TranscriptObserver(BaseObserver):
     """
 
     def __init__(self, session_id: str, only_from: Any = None,
-                 on_consent: Callable[[str], Awaitable[bool] | bool] | None = None):
+                 on_consent: Callable[[str], Awaitable[bool] | bool] | None = None,
+                 may_persist: Callable[[str], bool] | None = None):
         """``only_from`` (Tier 2 speaker gate, 2026-08-21): when set to a
         pipeline processor, USER transcript lines are logged/persisted ONLY
         for TranscriptionFrames pushed BY that processor. The speaker
@@ -132,6 +133,7 @@ class TranscriptObserver(BaseObserver):
         self._session_id = session_id
         self._only_from = only_from
         self._on_consent = on_consent
+        self._may_persist = may_persist
         self._turn_start: float | None = None
         self._audio_logged_for_turn = False
         # WS-44 item F: clock from the VAD's own stop verdict (both STT
@@ -170,9 +172,10 @@ class TranscriptObserver(BaseObserver):
                             return
                     except Exception:  # noqa: BLE001 — consent must not break voice
                         pass
+                persist = self._may_persist is None or self._may_persist(text)
                 arm_user_turn(text)  # arm on the FULL turn text
                 _log_transcript("USER:", text)
-                if not is_sensitive():
+                if persist and not is_sensitive():
                     _persist(self._session_id, "user", text)  # P1
             return
 

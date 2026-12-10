@@ -92,6 +92,27 @@ def take_pending(limit: int = MAX_DELIVERED_PER_CONNECT) -> list[dict]:
     return items
 
 
+async def queue_local_playback(speak: Callable[[str], Awaitable[None]]) -> None:
+    """Claim each notice just before enqueueing it. Restore a failed claim."""
+    for _ in range(MAX_DELIVERED_PER_CONNECT):
+        items = take_pending(limit=1)
+        if not items:
+            return
+        item = items[0]
+        queued = False
+        try:
+            await speak(item["text"])
+            queued = True
+        finally:
+            if not queued:
+                conn = get_conn()
+                try:
+                    with conn:
+                        conn.execute("UPDATE notices SET delivered_at = NULL WHERE id = ?", (item["id"],))
+                finally:
+                    conn.close()
+
+
 def render_for_greeting(items: list[dict]) -> str:
     """The greeting suffix for `items`; "" when there are none."""
     if not items:

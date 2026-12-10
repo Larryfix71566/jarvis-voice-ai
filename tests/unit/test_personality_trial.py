@@ -34,7 +34,8 @@ def candidate(path, scenario="greeting"):
 async def test_startup_only_sends_fixture_content_and_leaves_normal_stores_alone(isolated, monkeypatch):
     path, native = isolated
     forbidden = Mock(side_effect=AssertionError("normal startup dependency reached"))
-    for name in ("render_memory_context", "load_sub_agents", "load_settings", "run_migrations",
+    monkeypatch.setattr("jarvis.memory.render_memory_context", forbidden)
+    for name in ("load_sub_agents", "load_settings", "run_migrations",
                  "setup_logging", "build_remember_tool", "build_pipeline"):
         monkeypatch.setattr(pipeline, name, forbidden)
     monkeypatch.setattr(pipeline.notices, "take_pending", forbidden)
@@ -42,9 +43,9 @@ async def test_startup_only_sends_fixture_content_and_leaves_normal_stores_alone
     from contextlib import closing
     # Deliberately seed the surrounding normal test store, outside trial storage.
     with closing(get_conn()) as db, db:
-        from jarvis.memory import upsert_fact, render_memory_context
+        from jarvis.memory import upsert_fact
         upsert_fact(db, "user.rehearsal", "PRIVATE_NORMAL_SESSION_CANARY", None)
-        assert "PRIVATE_NORMAL_SESSION_CANARY" in render_memory_context(db)
+        assert db.execute("SELECT content FROM memories WHERE key = ?", ("user.rehearsal",)).fetchone()[0] == "PRIVATE_NORMAL_SESSION_CANARY"
         before = list(db.iterdump())
     t = candidate(path)
     await pipeline.run_session(None, personality_trial=t)
@@ -99,6 +100,9 @@ async def test_trial_cannot_be_selected_by_transport_and_normal_startup_still_re
     await pipeline.run_session(None, personality_trial=candidate(path))
     _, _, aggregators, _ = pipeline.build_pipeline(wiring.FakeTransport(), runtime)
     context = aggregators.user().context
+    assert runtime.voice_sources.policy_for_context(context).level == "approved_external"
+    # A normal injected turn still has no trial grant.
+    runtime.voice_sources.append(aggregators.user(), "Private normal-session information")
     assert runtime.voice_sources.policy_for_context(context).level == "confidential"
     from jarvis.model_routing import resolve_model_route
     from jarvis.privacy_policy import assert_route_allowed

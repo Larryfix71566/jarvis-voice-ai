@@ -21,7 +21,6 @@ from jarvis.bot.pipeline import (
     Runtime,
     bot_event_log,
     build_pipeline,
-    connection_greeting_note,
 )
 from jarvis.bot.local_tts import LocalSpeechTTSService as RealLocalSpeechTTSService
 from jarvis.bot.transcript_log import TranscriptLogger
@@ -97,25 +96,9 @@ class FakePipeline:
 
 
 def test_connection_greeting_keeps_memory_maintenance_silent():
-    """Open review rows never become a reconnect-time voice chore.
-
-    The Memory panel and explicit librarian requests remain the inspection and
-    correction paths. The connect context must contain only the time-aware
-    greeting instruction, so the model cannot turn a stale queue count into a
-    spoken request for cleanup.
-    """
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-
-    note = connection_greeting_note(
-        "America/New_York",
-        datetime(2026, 9, 18, 14, 7, tzinfo=ZoneInfo("America/New_York")),
-    )
-
-    assert note == (
-        "[system] The user just connected. Greet them briefly by name; "
-        "it is 2:07 PM their time."
-    )
+    """The public greeting excludes the local queue, name and clock."""
+    note = bp.CONNECT
+    assert note == "[system] A listener just connected. Give a short greeting without using a name."
     assert "memory" not in note.lower()
     assert "review" not in note.lower()
 
@@ -312,7 +295,7 @@ def test_pipeline_processor_order_locked(runtime, fakes):
     # WS-17 minimizes completed weather delegation context before workflow
     # injection; it must not sit after the LLM or mutate the audio stages.
     assert kinds == [
-        "TRANSPORT_INPUT", "VAD", "STT", "BareYesGate", "LLMUserAggregator",
+        "TRANSPORT_INPUT", "VAD", "STT", "BareYesGate", "OrdinaryUserAggregator",
         "WeatherContextMinimizer", "VoiceWorkflowInjector", "LLM", "ReplyGuard",
         "TRANSCRIPT", "TTS", "TRANSPORT_OUTPUT", "LLMAssistantAggregator",
     ]
@@ -362,32 +345,16 @@ def test_flux_never_interrupts_on_its_own(runtime, fakes, monkeypatch):
     assert captured["should_interrupt"] is False
 
 
-def test_memory_context_size_is_logged_at_build(runtime, fakes, caplog):
-    """MORTIMER_OPTIMIZATION_PLAN.md Phase 4 Rev 3.4 Stage A2 — the memory
-    block is the one part of the cached Supervisor prefix that grows on its
-    own, so its size is logged once per pipeline build. Without this, the
-    only way to know how close the prefix sits to Haiku 4.5's 4,096-token
-    cache floor (below which caching silently stops) is to query the store
-    by hand."""
-    import logging
-
-    with caplog.at_level(logging.INFO, logger="jarvis.bot.pipeline"):
-        build_pipeline(FakeTransport(), runtime)
-    line = next(
-        (r for r in caplog.records if r.msg.startswith("memory_context_rendered")),
-        None,
-    )
-    assert line is not None, "no memory_context_rendered log line"
-    rendered = line.getMessage()
-    for field in ("chars=", "approx_tokens=", "facts=",
-                  "dropped_tier_cap=", "dropped_char_budget=", "prompt_chars="):
-        assert field in rendered
-    # prompt_chars is the WHOLE assembled prompt, so it must exceed the
-    # memory half it contains — this is what makes the pair readable
-    # against the cache floor rather than just a number in a log.
-    chars = int(rendered.split("chars=")[1].split()[0])
-    prompt_chars = int(rendered.split("prompt_chars=")[1].split()[0])
-    assert prompt_chars > chars
+def test_public_session_skips_private_prompt_sources(runtime, fakes, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("public startup touched retained memory")
+    monkeypatch.setattr("jarvis.memory.render_memory_context", forbidden)
+    monkeypatch.setattr("jarvis.memory.list_facts", forbidden)
+    _, _, aggs, _ = build_pipeline(FakeTransport(), runtime)
+    prompt = _system_prompt_of(aggs)
+    assert runtime.settings.jarvis_user_name not in prompt
+    assert runtime.settings.jarvis_timezone not in prompt
+    assert runtime.voice_sources.policy_for_context(aggs.user().context).level == "approved_external"
 
 
 def test_six_functions_registered(runtime, fakes):
@@ -1804,8 +1771,9 @@ async def test_late_result_hook_arms_the_neutralizer(monkeypatch, tmp_path, flag
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("peer", ["127.0.0.1", "192.0.2.1", None])
 async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results(
-        monkeypatch, tmp_path):
+        monkeypatch, tmp_path, peer):
     """Status spec T3.2 (L12), the pipeline half. A pending notice is spoken
     after the greeting, once (take_pending marks it delivered). While the
     session is alive inject_late_result appends and returns True; from the
@@ -1894,13 +1862,16 @@ async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results
         def bind(self, task):
             pass
 
+        async def push(self, frame):
+            captured.setdefault("local_speech", []).append(frame)
+
     async def fake_fold(settings_arg, session_id, **kwargs):
         return True
 
     async def fake_digest(settings_arg, session_id):
         return False
 
-    def fake_build_pipeline(transport, runtime):
+    def fake_build_pipeline(transport, runtime, **kwargs):
         captured["runtime"] = runtime
         # build_pipeline records where the session runs; run_session sends it.
         runtime.voice_routes = {"type": "voice/routes", "summary": "stub"}
@@ -1940,7 +1911,7 @@ async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results
         # The greeting waits for the pipeline to start as well as the client
         # (jarvis/bot/connect_greeting.py, main); a real PipelineTask fires this.
         await captured["task"].handlers["on_pipeline_started"](captured["task"], None)
-        await transport.handlers["on_client_connected"](transport, None)
+        await transport.handlers["on_client_connected"](transport, SimpleNamespace(client=SimpleNamespace(host=peer)))
         # Review finding 5(b): the connected session is the process's live
         # late-delivery target until it disconnects.
         live_hooks.append(notices.live_session_hook())
@@ -1949,7 +1920,7 @@ async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results
         live_hooks.append(notices.live_session_hook())
 
     live_hooks: list = []
-    await asyncio.wait_for(asyncio.gather(bp.run_session(transport), drive()), timeout=10)
+    await asyncio.wait_for(asyncio.gather(bp.run_session(transport, client_messages=SimpleNamespace(bind=lambda *a: None)), drive()), timeout=10)
     # Review finding 5(a): not alive from the top of on_client_disconnected,
     # before the pipeline is cancelled (not only from the teardown finally).
     assert alive_at_cancel == [False]
@@ -1957,9 +1928,14 @@ async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results
     assert live_hooks[1] is None
 
     greeting = user_agg.messages[0]["content"]
-    assert greeting.endswith(
-        " While they were away: The repo audit finished: 3 findings. Mention "
-        "these in one or two short sentences after greeting.")
+    assert greeting == bp.CONNECT
+    if peer == "127.0.0.1":
+        frame, = captured["local_speech"]
+        assert frame.text == "The repo audit finished: 3 findings."
+        assert frame.append_to_context is False
+    else:
+        assert not captured.get("local_speech")
+    assert "repo audit" not in str(user_agg.messages)
     assert outcomes == [True]
     # The local/cloud ring: sent once on connect, straight after the catalog.
     sent_types = [m["data"].get("type") for m in transport.sent]
@@ -1973,11 +1949,9 @@ async def test_notices_ride_the_greeting_and_a_dead_session_refuses_late_results
     assert await runtime.late_delivery["fn"]("after teardown") is False
     assert (user_agg.messages, user_agg.pushes) == before, "the dead pipeline was not touched"
 
-    # Delivered once: a second connect finds nothing pending.
-    assert notices.take_pending() == []
     with get_conn() as conn:
         row = conn.execute("SELECT delivered_at FROM notices").fetchone()
-    assert row["delivered_at"]
+    assert bool(row["delivered_at"]) == (peer == "127.0.0.1")
 
 
 async def test_location_asks_this_sessions_client_first(runtime, fakes, monkeypatch):
