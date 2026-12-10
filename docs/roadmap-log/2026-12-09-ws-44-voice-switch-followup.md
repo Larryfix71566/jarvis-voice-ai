@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-44]
-prs: []
+prs: [507]
 ---
 # WS-44: voice switch follow-up: one queue for every switch, the app told, zero-price rows for local speech
 
