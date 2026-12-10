@@ -2,7 +2,7 @@
 date: 2026-12-09
 system: claude
 rows: [WS-44]
-prs: []
+prs: [504]
 ---
 # WS-44: `scripts/tts_ab.py`: signals, the `/health` reason, and smaller review points
 
