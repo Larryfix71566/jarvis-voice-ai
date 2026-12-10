@@ -276,7 +276,17 @@ final class WindowVisibilityTests: XCTestCase {
         let testStarted = Date()
         phaseClock = testStarted
         phaseTimings = []
+        // Diagnostics only: application hide/activation events and, for a
+        // hide, who requested it. Started before the activation policy changes.
+        let appEvents = AppEventRecorder(started: testStarted)
+        appEvents.start()
+        defer {
+            appEvents.note("test-end")
+            appEvents.stop()
+            print("VISIBILITY_APP_EVENTS " + appEvents.lines.joined(separator: " | "))
+        }
         let originalPolicy = try prepareVisibleWindowServer()
+        appEvents.note("prepared")
         markPhase("prepare")
         var reportTimeline: [String] = []
         defer {
@@ -301,9 +311,11 @@ final class WindowVisibilityTests: XCTestCase {
         defer { window.close() }
         window.contentView = view
         markPhase("fixture")
+        appEvents.note("show-call")
         show(window)
         markPhase("show-call")
         waitForVisibleFixture(window, phase: "initial-show", until: { reports.last == true })
+        appEvents.note("show-settled")
         markPhase("show-settled", pumped: true)
         print("VISIBILITY_FIXTURE active=\(NSApp.isActive) screens=\(NSScreen.screens.count) onSpace=\(window.isOnActiveSpace) frame=\(window.frame) occlusion=\(window.occlusionState.rawValue)")
         print("VISIBILITY_WINDOWS " + windowCensus(fixture: window))
@@ -435,5 +447,103 @@ final class WindowVisibilityTests: XCTestCase {
             "Reduce Motion must sample the visible wave no faster than 10 Hz (\(sampled) in 0.5 s)")
         XCTAssertGreaterThanOrEqual(sampled, 1,
             "Reduce Motion keeps a slow cadence; the approved orb is not paused")
+    }
+}
+
+/// Diagnostics only (WS-35): records application hide/unhide/activation
+/// events with their time since `start`, and, for every hide, who asked for
+/// it. `willHideNotification` is posted synchronously inside `-[NSApplication
+/// hide:]`, so its call stack names an in-process caller; a stack that is only
+/// event dispatch, together with the current Apple event, means the request
+/// came from outside the process (the Dock, the window server or another app).
+/// Nothing in any test reads what this records; it is printed.
+@MainActor
+private final class AppEventRecorder {
+    private(set) var lines: [String] = []
+    private var tokens: [NSObjectProtocol] = []
+    private var workspaceTokens: [NSObjectProtocol] = []
+    private let started: Date
+
+    init(started: Date) { self.started = started }
+
+    private func stamp() -> String { String(format: "%.3f", Date().timeIntervalSince(started)) }
+
+    private func appState() -> String {
+        let front = NSWorkspace.shared.frontmostApplication
+        return "hidden=\(NSApp.isHidden) active=\(NSApp.isActive) policy=\(NSApp.activationPolicy().rawValue)"
+            + " front=\(front?.localizedName ?? "nil")(\(front?.processIdentifier ?? 0))"
+    }
+
+    func note(_ label: String) { lines.append("\(stamp()) \(label) \(appState())") }
+
+    func start() {
+        let center = NotificationCenter.default
+        let names: [(Notification.Name, String)] = [
+            (NSApplication.willHideNotification, "willHide"),
+            (NSApplication.didHideNotification, "didHide"),
+            (NSApplication.willUnhideNotification, "willUnhide"),
+            (NSApplication.didUnhideNotification, "didUnhide"),
+            (NSApplication.didBecomeActiveNotification, "didBecomeActive"),
+            (NSApplication.didResignActiveNotification, "didResignActive"),
+        ]
+        // queue nil: delivered synchronously on the posting thread, so the
+        // willHide call stack still contains whoever called -hide:.
+        for (name, label) in names {
+            tokens.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated { self?.record(label) }
+            })
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        let workspaceNames: [(Notification.Name, String)] = [
+            (NSWorkspace.didActivateApplicationNotification, "ws.didActivate"),
+            (NSWorkspace.didDeactivateApplicationNotification, "ws.didDeactivate"),
+            (NSWorkspace.didHideApplicationNotification, "ws.didHide"),
+            (NSWorkspace.didUnhideApplicationNotification, "ws.didUnhide"),
+            (NSWorkspace.didLaunchApplicationNotification, "ws.didLaunch"),
+        ]
+        for (name, label) in workspaceNames {
+            workspaceTokens.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let who = "\(app?.localizedName ?? "?")(\(app?.processIdentifier ?? 0))"
+                MainActor.assumeIsolated { self?.record("\(label)[\(who)]") }
+            })
+        }
+        note("recording")
+    }
+
+    private func record(_ label: String) {
+        var line = "\(stamp()) \(label) \(appState())"
+        if label == "willHide" {
+            if let event = NSApp.currentEvent {
+                line += " currentEvent=type:\(event.type.rawValue)"
+                if event.type == .appKitDefined || event.type == .systemDefined || event.type == .applicationDefined {
+                    line += ",subtype:\(event.subtype.rawValue)"
+                }
+            } else {
+                line += " currentEvent=nil"
+            }
+            if let apple = NSAppleEventManager.shared().currentAppleEvent {
+                line += " appleEvent=class:\(apple.eventClass) id:\(apple.eventID)"
+                // 'spid', keySenderPIDAttr.
+                if let sender = apple.attributeDescriptor(forKeyword: 0x7370_6964) {
+                    line += " senderPID:\(sender.int32Value)"
+                }
+            } else {
+                line += " appleEvent=nil"
+            }
+            let frames = Thread.callStackSymbols.prefix(24).map {
+                $0.split(separator: " ", omittingEmptySubsequences: true).dropFirst(3).joined(separator: " ")
+            }
+            line += " stack=[" + frames.joined(separator: " <- ") + "]"
+        }
+        lines.append(line)
+    }
+
+    func stop() {
+        for token in tokens { NotificationCenter.default.removeObserver(token) }
+        for token in workspaceTokens { NSWorkspace.shared.notificationCenter.removeObserver(token) }
+        tokens = []
+        workspaceTokens = []
     }
 }
