@@ -38,19 +38,27 @@ final class WindowVisibilityTests: XCTestCase {
     /// once not enough in the sandbox guest (verification attempt
     /// 7ef13e35…, closure C5 record). The assertion that follows is unchanged;
     /// only the wait is bounded instead of fixed.
-    private func pumpEvents(until condition: () -> Bool, timeout: TimeInterval = 3) {
+    ///
+    /// Before each read of `condition`, the main queue is drained (see
+    /// `drainMainQueue`), so the read sees every observer callback already
+    /// queued. Pass `drainBeforeCheck: false` only from inside a main-queue
+    /// block, where nothing queued can run until that block returns.
+    private func pumpEvents(until condition: () -> Bool, timeout: TimeInterval = 3,
+                            drainBeforeCheck: Bool = true) {
         let started = Date()
         let deadline = started.addingTimeInterval(timeout)
-        // Diagnostics only: `turns` and `longestTurn` are recorded, never
-        // read by the loop. The loop is the original one: pump 0.05 s,
-        // evaluate the condition once, stop when it holds or the deadline
-        // has passed.
+        // Diagnostics only: `turns`, `longestTurn` and `drainLimitHits` are
+        // recorded, never read by the loop. The loop is the original one:
+        // pump 0.05 s, evaluate the condition once, stop when it holds or the
+        // deadline has passed. The drain adds no wait for new events.
         var turns = 0
         var longestTurn: TimeInterval = 0
+        var drainLimitHits = 0
         var met = false
         repeat {
             let turnStarted = Date()
             pumpEvents(for: 0.05)
+            if drainBeforeCheck && !drainMainQueue() { drainLimitHits += 1 }
             met = condition()
             turns += 1
             longestTurn = max(longestTurn, Date().timeIntervalSince(turnStarted))
@@ -58,7 +66,39 @@ final class WindowVisibilityTests: XCTestCase {
         var summary = "turns=\(turns) met=\(met)"
         summary += " longestTurn=" + elapsedText(longestTurn)
         summary += " pumped=" + elapsedText(Date().timeIntervalSince(started))
+        if drainBeforeCheck { summary += " drainLimitHits=\(drainLimitHits)" }
         lastPumpSummary = summary
+    }
+
+    /// Runs the main queue until every block queued before this call has
+    /// run, so a condition read next sees the observer's queued callbacks.
+    ///
+    /// `pumpEvents(for:)` ends each turn with one `RunLoop.run(until:)`, which
+    /// can return after handling another source with main-queue work still
+    /// queued. WS-35 (#508), hosted job 148886363700 at `918c6cf`, one
+    /// monotonic clock: `miniaturize(nil)` returned at 5.2211 s; the next
+    /// `nextEvent` held the main thread until 13.3957 s (the whole
+    /// three-second bound); `updateWindows()` made `WindowVisibilityView`
+    /// queue its callback (revision 39) at 13.3963 s; that turn's
+    /// `RunLoop.run` ran 13.3964-13.4030 s without running it; the condition
+    /// read the old `true` at 13.4038 s and the wait ended. The callback,
+    /// neither superseded nor a duplicate, delivered `false` at 15.7321 s,
+    /// in the first main-queue drain after the assertion. AppKit posted no
+    /// `didMiniaturize` on the hosted runner in any traced run, so that
+    /// update is the only report there.
+    ///
+    /// The main queue is FIFO, so a sentinel queued now runs after all of
+    /// them. `limit` keeps a main queue that cannot run here from holding the
+    /// test; reaching it returns false and never fails the test.
+    @discardableResult
+    private func drainMainQueue(limit: TimeInterval = 0.25) -> Bool {
+        let sentinel = MainQueueSentinel()
+        DispatchQueue.main.async { sentinel.ran = true }
+        let started = Date()
+        while !sentinel.ran && Date().timeIntervalSince(started) < limit {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        return sentinel.ran
     }
 
     // MARK: Diagnostics (hosted-runner investigation, 2026-12-07)
@@ -131,6 +171,45 @@ final class WindowVisibilityTests: XCTestCase {
         window.level = .floating
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+    }
+
+    /// Test setup, not the behaviour under test (WS-35, #503/#506/#508).
+    /// On the hosted runner, switching the process to a regular app and
+    /// calling `finishLaunching()` makes macOS activate it, hand activation
+    /// back to Finder and hide it from outside the process 0.12-0.24 s later
+    /// (four runs), with no window on screen. Unhide requests then have no
+    /// effect for roughly 2.4 s. Showing the fixture inside that period kept
+    /// the first show near its three-second bound; showing it afterwards
+    /// settled in 0.495 s (#508, job 148851009435).
+    ///
+    /// This waits, before any fixture exists, until the app has stayed
+    /// unhidden for `quiet` seconds, restoring it whenever it is hidden.
+    /// `quiet` is three times the latest hide seen after setup, so a hide
+    /// that is coming lands inside it. Where no hide comes (a Mac with an
+    /// interactive session) it ends after `quiet`. It never fails the test:
+    /// if `limit` passes first, the fixture's own assertions decide.
+    private func settleAfterSetup(_ events: AppEventRecorder,
+                                  quiet: TimeInterval = 0.75, limit: TimeInterval = 6.0) {
+        let started = Date()
+        var unhiddenSince: Date?
+        var hides = 0
+        var settled = false
+        while Date().timeIntervalSince(started) < limit {
+            pumpEvents(for: 0.05)
+            if NSApp.isHidden {
+                if unhiddenSince != nil { hides += 1 }
+                unhiddenSince = nil
+                NSApp.unhideWithoutActivation()
+                continue
+            }
+            if unhiddenSince == nil { unhiddenSince = Date() }
+            if Date().timeIntervalSince(unhiddenSince!) >= quiet {
+                settled = true
+                break
+            }
+        }
+        let elapsed = elapsedText(Date().timeIntervalSince(started))
+        events.note("setup-settle settled=\(settled) elapsed=\(elapsed) hiddenSpells=\(hides)")
     }
 
     /// Shows the fixture without making it key, so the test process is never
@@ -270,7 +349,10 @@ final class WindowVisibilityTests: XCTestCase {
         var deliveredHiddenState = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
             NSApp.hide(nil)
-            self.pumpEvents(until: { NSApp.isHidden })
+            // Inside a main-queue block: the main queue is serial, so a drain
+            // here could only reach its limit. The condition reads AppKit's
+            // own state, not a queued callback.
+            self.pumpEvents(until: { NSApp.isHidden }, drainBeforeCheck: false)
             deliveredHiddenState = NSApp.isHidden
         }
         waitForVisibleFixture(window, phase: "deferred-application-hide", until: { window.occlusionState.contains(.visible) })
@@ -300,6 +382,8 @@ final class WindowVisibilityTests: XCTestCase {
         let originalPolicy = try prepareVisibleWindowServer()
         appEvents.note("prepared")
         markPhase("prepare")
+        settleAfterSetup(appEvents)
+        markPhase("setup-settle", pumped: true)
         var reportTimeline: [String] = []
         defer {
             // Declared first, so it runs last: "teardown" covers closing the
@@ -462,6 +546,11 @@ final class WindowVisibilityTests: XCTestCase {
     }
 }
 
+/// Set by the sentinel block `drainMainQueue` queues (WS-35, #508).
+private final class MainQueueSentinel {
+    var ran = false
+}
+
 /// Diagnostics only (WS-35): records application hide/unhide/activation
 /// events with their time since `start`, and, for every hide, who asked for
 /// it. `willHideNotification` is posted synchronously inside `-[NSApplication
@@ -482,8 +571,13 @@ private final class AppEventRecorder {
 
     private func appState() -> String {
         let front = NSWorkspace.shared.frontmostApplication
-        return "hidden=\(NSApp.isHidden) active=\(NSApp.isActive) policy=\(NSApp.activationPolicy().rawValue)"
-            + " front=\(front?.localizedName ?? "nil")(\(front?.processIdentifier ?? 0))"
+        let frontText = " front=\(front?.localizedName ?? "nil")(\(front?.processIdentifier ?? 0))"
+        // `NSApp` stays nil until something first reads `NSApplication.shared`.
+        // `start()` records before `prepareVisibleWindowServer()` does that, so
+        // when this test runs alone (nothing earlier in the process touched
+        // AppKit) an unguarded read crashes the test process.
+        guard let app = NSApp else { return "application not initialized" + frontText }
+        return "hidden=\(app.isHidden) active=\(app.isActive) policy=\(app.activationPolicy().rawValue)" + frontText
     }
 
     func note(_ label: String) { lines.append("\(stamp()) \(label) \(appState())") }
@@ -527,7 +621,7 @@ private final class AppEventRecorder {
     private func record(_ label: String) {
         var line = "\(stamp()) \(label) \(appState())"
         if label == "willHide" {
-            if let event = NSApp.currentEvent {
+            if let event = NSApp?.currentEvent {
                 line += " currentEvent=type:\(event.type.rawValue)"
                 if event.type == .appKitDefined || event.type == .systemDefined || event.type == .applicationDefined {
                     line += ",subtype:\(event.subtype.rawValue)"
