@@ -133,6 +133,18 @@ final class WindowVisibilityTests: XCTestCase {
         window.orderFrontRegardless()
     }
 
+    /// Shows the fixture without making it key, so the test process is never
+    /// activated. On the hosted runner, `makeKeyAndOrderFront` activated the
+    /// app, Finder took activation back ~18 ms later, and the system then hid
+    /// the app for ~2.5 s with a hide/show event from outside the process
+    /// (#503's `VISIBILITY_APP_EVENTS`, job 148820573537), which is what kept
+    /// the first show near its three-second bound. Whether the window is key
+    /// is not something this test measures.
+    private func showWithoutActivating(_ window: NSWindow) {
+        window.level = .floating
+        window.orderFrontRegardless()
+    }
+
     private func waitForVisibleFixture(_ window: NSWindow, phase: String = "unnamed", until condition: () -> Bool) {
         // One visible report can precede a queued application hide. Require
         // the existing 0.3 s settling period plus one 0.05 s event-pump turn
@@ -312,7 +324,7 @@ final class WindowVisibilityTests: XCTestCase {
         window.contentView = view
         markPhase("fixture")
         appEvents.note("show-call")
-        show(window)
+        showWithoutActivating(window)
         markPhase("show-call")
         waitForVisibleFixture(window, phase: "initial-show", until: { reports.last == true })
         appEvents.note("show-settled")
@@ -328,7 +340,7 @@ final class WindowVisibilityTests: XCTestCase {
         pumpEvents(until: { reports.last == false })
         markPhase("orderOut-reported", pumped: true)
         XCTAssertEqual(reports.last, false, "Ordering the window out must suspend animation")
-        show(window)
+        showWithoutActivating(window)
         markPhase("reshow-call")
         waitForVisibleFixture(window, phase: "show-after-orderOut", until: { reports.last == true })
         markPhase("reshow-settled", pumped: true)
@@ -352,7 +364,7 @@ final class WindowVisibilityTests: XCTestCase {
         XCTAssertEqual(reports.last, false, "after miniaturize: \(miniaturizeEvidence)")
         window.deminiaturize(nil)
         markPhase("deminiaturize-call")
-        show(window)
+        showWithoutActivating(window)
         markPhase("deminiaturize-show-call")
         waitForVisibleFixture(window, phase: "deminiaturize", until: { !window.isMiniaturized && reports.last == true })
         markPhase("deminiaturize-settled", pumped: true)
