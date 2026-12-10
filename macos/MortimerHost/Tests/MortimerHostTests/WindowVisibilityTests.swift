@@ -27,23 +27,28 @@ final class WindowVisibilityTests: XCTestCase {
             // Diagnostics only: uptime stamps around each call, reported when
             // the minimize trace is on and one iteration took over 0.1 s.
             let beganAt = traceNow()
+            let beganState = traceWindowState?() ?? ""
             let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true)
             let nextEventAt = traceNow()
+            let nextEventState = traceWindowState?() ?? ""
             if let event {
                 NSApp.sendEvent(event)
             }
             let sendEventAt = traceNow()
+            let sendEventState = traceWindowState?() ?? ""
             NSApp.updateWindows()
             let updateWindowsAt = traceNow()
+            let updateWindowsState = traceWindowState?() ?? ""
             RunLoop.main.run(until: Date().addingTimeInterval(0.005))
             let endedAt = traceNow()
             if traceActive && endedAt &- beganAt > 100_000_000 {
-                var line = "pump.slowIteration began=" + traceText(beganAt)
-                line += " nextEvent->" + traceText(nextEventAt)
+                // Each boundary: uptime, then the fixture flags read there.
+                var line = "pump.slowIteration began=" + traceText(beganAt) + "[" + beganState + "]"
+                line += " nextEvent->" + traceText(nextEventAt) + "[" + nextEventState + "]"
                 line += " event=" + (event.map { "type:\($0.type.rawValue)" } ?? "nil")
-                line += " sendEvent->" + traceText(sendEventAt)
-                line += " updateWindows->" + traceText(updateWindowsAt)
-                line += " runLoop->" + traceText(endedAt)
+                line += " sendEvent->" + traceText(sendEventAt) + "[" + sendEventState + "]"
+                line += " updateWindows->" + traceText(updateWindowsAt) + "[" + updateWindowsState + "]"
+                line += " runLoop->" + traceText(endedAt) + "[" + (traceWindowState?() ?? "") + "]"
                 traceMark(line)
             }
         }
@@ -56,6 +61,9 @@ final class WindowVisibilityTests: XCTestCase {
     // bound or an assertion condition.
     private var traceOrigin: UInt64 = DispatchTime.now().uptimeNanoseconds
     private var traceActive = false
+    /// Reads the fixture's flags for the slow-iteration line; nil when no
+    /// trace is on.
+    private var traceWindowState: (() -> String)?
     /// When false, the observer's routine didUpdate traffic (receipt, queue,
     /// duplicate, superseded) is counted, not listed; deliveries and every
     /// other notification are still listed.
@@ -458,6 +466,10 @@ final class WindowVisibilityTests: XCTestCase {
         // notification; the view's own trace says when it received it and
         // what became of the callback it queued.
         traceActive = true
+        traceWindowState = { [weak self, weak window] in
+            guard let self, let window else { return "" }
+            return self.fixtureFlags(window)
+        }
         traceMark("fixture window=\(ObjectIdentifier(window)) number=\(window.windowNumber) view=\(traceViewID) viewInFixture=\(view.window === window) reports.last=\(String(describing: reports.last))")
         var postedTokens: [NSObjectProtocol] = []
         for name in [NSWindow.willMiniaturizeNotification, NSWindow.didMiniaturizeNotification,
@@ -514,6 +526,7 @@ final class WindowVisibilityTests: XCTestCase {
         waitForVisibleFixture(window, phase: "deminiaturize", until: { !window.isMiniaturized && reports.last == true })
         traceMark("deminiaturize.settled suppressedDidUpdateLines=\(traceSuppressed)")
         traceActive = false
+        traceWindowState = nil
         print("VISIBILITY_MINIMIZE_TRACE clock=uptime seconds since test start: " + traceLines.joined(separator: " | "))
         markPhase("deminiaturize-settled", pumped: true)
         XCTAssertFalse(window.isMiniaturized)
@@ -526,7 +539,7 @@ final class WindowVisibilityTests: XCTestCase {
     }
 
     /// Diagnostics only (WS-35, #508), hosted runner only, no assertions:
-    /// repeats the minimize step four times on one fixture and prints a
+    /// repeats the minimize step twelve times on one fixture and prints a
     /// trace for each, to catch the case where the bound ends without a
     /// report. Removed once the cause is fixed.
     func testZZDiagnosticMinimizeTraceRepeated() throws {
@@ -571,7 +584,13 @@ final class WindowVisibilityTests: XCTestCase {
         defer { tokens.forEach(NotificationCenter.default.removeObserver) }
         showWithoutActivating(window)
         pumpEvents(until: { reports.last == true })
-        for rep in 1...4 {
+        traceWindowState = { [weak self, weak window] in
+            guard let self, let window else { return "" }
+            return self.fixtureFlags(window)
+        }
+        defer { traceWindowState = nil }
+        var misses: [Int] = []
+        for rep in 1...12 {
             traceLines = []
             traceSuppressed = 0
             traceVerbose = true
@@ -582,10 +601,13 @@ final class WindowVisibilityTests: XCTestCase {
             window.miniaturize(nil)
             traceMark("miniaturize.return isMiniaturized=\(window.isMiniaturized)")
             pumpEvents(until: { window.isMiniaturized && reports.last == false })
-            traceMark("bound.end met=\(window.isMiniaturized && reports.last == false) flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last))")
+            let met = window.isMiniaturized && reports.last == false
+            if !met { misses.append(rep) }
+            traceMark("bound.end met=\(met) flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last))")
+            // A short, verbose look past the bound: does the next turn report?
+            pumpEvents(for: 0.2)
             traceVerbose = false
-            pumpEvents(until: { didMiniaturizePosted.value && reports.last == false }, timeout: 12)
-            traceMark("wait.end didMiniaturizePosted=\(didMiniaturizePosted.value) flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last))")
+            traceMark("after.extra.turns flags=\(fixtureFlags(window)) reports.last=\(String(describing: reports.last)) didMiniaturizePosted=\(didMiniaturizePosted.value)")
             window.deminiaturize(nil)
             showWithoutActivating(window)
             traceMark("deminiaturize.return flags=\(fixtureFlags(window))")
@@ -594,6 +616,7 @@ final class WindowVisibilityTests: XCTestCase {
             traceActive = false
             print("VISIBILITY_MINIMIZE_REP rep=\(rep) " + traceLines.joined(separator: " | "))
         }
+        print("VISIBILITY_MINIMIZE_REPS total=12 misses=\(misses)")
     }
 
     func testStoppedObserverCannotDeliverQueuedState() {
