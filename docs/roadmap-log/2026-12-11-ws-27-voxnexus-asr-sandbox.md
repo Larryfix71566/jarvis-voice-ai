@@ -2,7 +2,7 @@
 date: 2026-12-11
 system: codex
 rows: [WS-27]
-prs: []
+prs: [511]
 ---
 
 # WS-27 — VoxNexus native-streaming ASR candidate intake
