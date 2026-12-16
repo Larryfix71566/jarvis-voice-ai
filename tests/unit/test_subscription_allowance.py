@@ -6,7 +6,13 @@ from threading import Barrier
 
 import pytest
 
-from jarvis.subscription_allowance import Observation, Pool, ShadowAllowance, Window
+from jarvis.subscription_allowance import (
+    ActivityEvidence,
+    Observation,
+    Pool,
+    ShadowAllowance,
+    Window,
+)
 
 POOL = Pool("acct1", "workspace1", "plus")
 BALANCES = {"five_hour": Window(800, 200), "weekly": Window(500, 800)}
@@ -200,3 +206,214 @@ def test_business_standard_requires_both_windows_and_no_refund_from_old_evidence
     assert not book.observe(reading(109, pool=pool), now=110, reconciled=("unit",))
     assert book.observe(reading(111, pool=pool), now=111)
     assert reserve(book, "two", pool=pool, now=130) == "reconcile"
+
+
+def evidence(**changes):
+    return replace(
+        ActivityEvidence(
+            pool=POOL,
+            task="unit",
+            observed_at=100,
+            requested="codex",
+            effective="codex",
+            privacy="public",
+            authentication="subscription",
+            billing="subscription",
+            speed="standard",
+            allowance="shared",
+            eligible=True,
+            credits_blocked=True,
+            auto_reload_blocked=True,
+            paid_resets_blocked=True,
+            separate_charges_blocked=True,
+            api_fallback_blocked=True,
+        ),
+        **changes,
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "effective"), [("instant", "instant_text"), ("dot", "independent_dot")]
+)
+def test_only_explicit_exclusions_avoid_a_hold_and_escalation_still_counts(requested, effective):
+    book = session()
+    assert book.observe(reading(), now=100)
+    item = evidence(requested=requested, effective=effective, allowance="excluded")
+    assert book.reserve_activity("unit", item, {}, now=100) == "outside_shared"
+    assert book.reserve_activity("unit", replace(item, allowance="shared"), {}, now=100) == "ineligible"
+    assert book.reserve_activity("unit", item, COST, now=100) == "invalid_estimate"
+    resolved = "chatgpt_reasoning" if requested == "instant" else "codex"
+    escalated = replace(item, effective=resolved)
+    assert book.reserve_activity("unit", escalated, COST, now=100) == "ineligible"
+    full = {"five_hour": 700, "weekly": 400}
+    assert (
+        book.reserve_activity("unit", replace(escalated, allowance="shared"), full, now=100)
+        == "shadow_reserved"
+    )
+    assert book.reserve_activity("unit", item, {}, now=100) == "duplicate"
+    assert reserve(book, "next") == "insufficient"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pool": replace(POOL, account="other")},
+        {"pool": replace(POOL, workspace="other")},
+        {"pool": replace(POOL, plan="pro")},
+        {"pool": replace(POOL, provider="other")},
+        {"task": "other"},
+        {"observed_at": 101},
+        {"observed_at": 40},
+        {"observed_at": True},
+        {"privacy": "local_only"},
+        {"privacy": "confidential"},
+        {"privacy": None},
+        {"authentication": "api_key"},
+        {"authentication": None},
+        {"speed": "fast"},
+        {"speed": None},
+        {"billing": "purchased_credits"},
+        {"billing": "paid_reset"},
+        {"billing": "paid_feature"},
+        {"billing": "direct_api"},
+        {"billing": "indirect_api"},
+        {"billing": None},
+        {"allowance": None},
+        {"allowance": "excluded"},
+        {"requested": "unknown"},
+        {"effective": None},
+        {"requested": "instant", "effective": "codex"},
+        {"requested": "dot", "effective": "unknown"},
+        {"requested": "codex", "effective": "independent_dot", "allowance": "excluded"},
+        {"effective": []},
+        {"requested": {}},
+    ],
+)
+def test_uncertain_or_mismatched_evidence_never_reserves_or_reveals_inputs(change):
+    book = session()
+    assert book.observe(reading(), now=100)
+    assert book.reserve_activity("unit", evidence(**change), COST, now=100) == "ineligible"
+    assert book.reserve_activity("unit", evidence(), COST, now=100) == "shadow_reserved"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "eligible",
+        "credits_blocked",
+        "auto_reload_blocked",
+        "paid_resets_blocked",
+        "separate_charges_blocked",
+        "api_fallback_blocked",
+    ],
+)
+@pytest.mark.parametrize("value", [False, None, 1])
+def test_exclusions_and_metered_work_both_require_verified_billing_controls(field, value):
+    book = session()
+    assert book.observe(reading(), now=100)
+    flags = {field: value}
+    assert book.reserve_activity("unit", evidence(**flags), COST, now=100) == "ineligible"
+    item = evidence(requested="dot", effective="independent_dot", allowance="excluded", **flags)
+    assert book.reserve_activity("unit", item, {}, now=100) == "ineligible"
+
+
+def test_exclusion_cannot_bypass_rollout_staleness_or_clock_checks():
+    book = session()
+    item = evidence(requested="instant", effective="instant_text", allowance="excluded")
+    assert book.reserve_activity("unit", item, {}, now=100) == "refresh"
+    assert not book.observe(reading(101, rollout_confirmed=False), now=101)
+    assert book.reserve_activity("unit", replace(item, observed_at=101), {}, now=101) == "refresh"
+    assert book.observe(reading(102), now=102)
+    assert book.reserve_activity("unit", item, {}, now=102) == "ineligible"
+    assert book.reserve_activity("unit", replace(item, observed_at=102), {}, now=103) == "outside_shared"
+    assert book.reserve_activity("unit", replace(item, observed_at=102), {}, now=102) == "refresh"
+    assert book.reserve_activity("unit", replace(item, observed_at=162), {}, now=162) == "refresh"
+
+
+@pytest.mark.parametrize("feature", ["voice", "image"])
+def test_feature_requires_its_own_limit_in_addition_to_shared_windows(feature):
+    item = evidence(requested=feature, effective=feature)
+    book = session()
+    assert book.observe(reading(), now=100)
+    assert book.reserve_activity("unit", item, COST, now=100) == "ineligible"
+    book = session(extra_limits=("voice", "image"))
+    windows = {**BALANCES, "voice": Window(150, 190), "image": Window(150, 190)}
+    assert book.observe(reading(windows=windows), now=100)
+    assert book.reserve_activity("unit", item, COST, now=100) == "invalid_estimate"
+    assert book.reserve_activity("unit", item, {**COST, feature: 51}, now=100) == "insufficient"
+    assert book.reserve_activity("unit", item, {**COST, feature: 50}, now=100) == "shadow_reserved"
+    other = "image" if feature == "voice" else "voice"
+    next_item = evidence(task="other", requested=other, effective=other)
+    assert book.reserve_activity("other", next_item, {**COST, other: 50}, now=100) == "shadow_reserved"
+    assert (
+        book.reserve_activity("text", evidence(task="text"), {**COST, "weekly": 201}, now=100)
+        == "insufficient"
+    )
+
+
+def test_delegation_and_direct_clients_share_one_atomic_reservation_path():
+    book = session()
+    assert book.observe(reading(), now=100)
+    gate = Barrier(12)
+    pairs = [
+        ("dot", "chatgpt"),
+        ("dot", "codex"),
+        ("instant", "chatgpt_reasoning"),
+        ("codex", "codex"),
+        ("chatgpt_reasoning", "chatgpt_reasoning"),
+    ]
+
+    def run(i):
+        requested, effective = pairs[i % len(pairs)]
+        task = str(i)
+        item = evidence(task=task, requested=requested, effective=effective)
+        gate.wait(timeout=5)
+        return book.reserve_activity(task, item, COST, now=100)
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(run, range(12)))
+    assert results.count("shadow_reserved") == 4
+    assert results.count("insufficient") == 8
+
+
+@pytest.mark.parametrize(
+    ("requested", "effective"),
+    [
+        ("dot", "chatgpt"),
+        ("dot", "codex"),
+        ("instant", "chatgpt_reasoning"),
+        ("codex", "codex"),
+        ("chatgpt_reasoning", "chatgpt_reasoning"),
+    ],
+)
+def test_metered_outcomes_share_duplicate_and_reconciliation_state(requested, effective):
+    book = session()
+    assert book.observe(reading(), now=100)
+    item = evidence(requested=requested, effective=effective)
+    assert book.reserve_activity("unit", item, COST, now=100) == "shadow_reserved"
+    assert reserve(book) == "duplicate"
+    assert book.observe(reading(101), now=101, reconciled=("unit",))
+    assert book.reserve_activity("unit", replace(item, observed_at=101), COST, now=101) == "duplicate"
+    assert reserve(book, "other", cost={"weekly": 400, "five_hour": 700}, now=101) == "shadow_reserved"
+
+
+def test_feature_work_still_requires_all_general_limits_and_fresh_evidence():
+    book = session(extra_limits=("model", "voice"))
+    windows = {**BALANCES, "model": Window(130, 200), "voice": Window(500, 200)}
+    assert book.observe(reading(windows=windows), now=100)
+    item = evidence(requested="voice", effective="voice")
+    cost = {**COST, "voice": 5}
+    assert book.reserve_activity("unit", item, cost, now=100) == "invalid_estimate"
+    assert book.reserve_activity("unit", item, {**cost, "model": 31}, now=100) == "insufficient"
+    assert book.reserve_activity("unit", item, {**cost, "model": 30}, now=100) == "shadow_reserved"
+    assert (
+        book.reserve_activity("text", evidence(task="text"), {**COST, "model": 1}, now=100)
+        == "insufficient"
+    )
+    assert book.observe(None, now=101) is False
+    assert (
+        book.reserve_activity(
+            "text", evidence(task="text", observed_at=101), {**COST, "model": 1}, now=101
+        )
+        == "refresh"
+    )

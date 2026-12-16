@@ -55,6 +55,72 @@ class Observation:
     paid_extras_blocked: bool = False
 
 
+@dataclass(frozen=True, kw_only=True)
+class ActivityEvidence:
+    """Synthetic facts supplied together for one task, never provider credentials.
+
+    The caller must establish the effective operation after any delegation or
+    escalation. An exclusion requires positive evidence for this exact outcome.
+    These fields cannot verify a real subscription or prevent a charge.
+    """
+
+    pool: Pool
+    task: str
+    observed_at: int
+    requested: str
+    effective: str
+    privacy: str
+    authentication: str
+    billing: str
+    speed: str
+    allowance: str
+    eligible: bool = False
+    credits_blocked: bool = False
+    auto_reload_blocked: bool = False
+    paid_resets_blocked: bool = False
+    separate_charges_blocked: bool = False
+    api_fallback_blocked: bool = False
+
+
+# Only explicitly recognized transitions have a classification. Never infer
+# an exclusion from a requested mode, an estimate of zero, or a missing field.
+_ACTIVITY = {
+    ("instant", "instant_text"): "outside_shared",
+    ("instant", "chatgpt_reasoning"): "chatgpt_reasoning",
+    ("dot", "independent_dot"): "outside_shared",
+    ("dot", "chatgpt"): "delegated_chatgpt",
+    ("dot", "codex"): "delegated_codex",
+    ("codex", "codex"): "codex",
+    ("chatgpt_reasoning", "chatgpt_reasoning"): "chatgpt_reasoning",
+    ("voice", "voice"): "voice",
+    ("image", "image"): "image",
+}
+_FEATURES = frozenset({"voice", "image"})
+
+
+def _classify(item: ActivityEvidence) -> str:
+    if (
+        item.privacy != "public"
+        or item.authentication != "subscription"
+        or item.billing != "subscription"
+        or item.speed != "standard"
+        or item.eligible is not True
+        or item.credits_blocked is not True
+        or item.auto_reload_blocked is not True
+        or item.paid_resets_blocked is not True
+        or item.separate_charges_blocked is not True
+        or item.api_fallback_blocked is not True
+        or type(item.requested) is not str
+        or type(item.effective) is not str
+    ):
+        return "ineligible"
+    kind = _ACTIVITY.get((item.requested, item.effective))
+    if kind is None:
+        return "ineligible"
+    expected = "excluded" if kind == "outside_shared" else "shared"
+    return kind if item.allowance == expected else "ineligible"
+
+
 @dataclass(frozen=True)
 class _Hold:
     issued_at: int
@@ -184,6 +250,40 @@ class ShadowAllowance:
             self._as_of, self._windows, self._blocked = at, windows, False
             return True
 
+    def reserve_activity(
+        self, task: str, evidence: ActivityEvidence, amounts_bp: dict[str, int], *, now: int
+    ) -> str:
+        """Classify and simulate a hold against the current pool snapshot.
+
+        An outside_shared result only describes the shared allowance. It gives
+        no permission to execute. Pass an empty estimate for such a finding.
+        Recheck the same task with new evidence if its effective mode changes.
+        Voice and image each require a matching extra limit. Other declared
+        limits apply to every metered operation.
+        """
+        if (
+            type(evidence) is not ActivityEvidence
+            or evidence.pool != self._pool
+            or not _id(task)
+            or evidence.task != task
+            or not _positive(now)
+            or not _positive(evidence.observed_at)
+            or not 0 <= now - evidence.observed_at < self._freshness
+        ):
+            return "ineligible"
+        kind = _classify(evidence)
+        if kind == "ineligible" or (kind in _FEATURES and kind not in self._limits):
+            return "ineligible"
+        limits = self._limits - (_FEATURES - {kind})
+        return self._reserve(
+            task,
+            amounts_bp,
+            now,
+            limits,
+            observed_at=evidence.observed_at,
+            excluded=kind == "outside_shared",
+        )
+
     def reserve(
         self,
         pool: Pool,
@@ -195,18 +295,33 @@ class ShadowAllowance:
         billing: str,
         now: int,
     ) -> str:
-        """Return a fixed shadow decision, never an execution capability."""
+        """Simulate a preclassified estimate against all declared windows."""
+        if (
+            pool != self._pool
+            or not _id(task)
+            or activity not in _METERED
+            or privacy != "public"
+            or billing != "subscription_standard"
+        ):
+            return "ineligible"
+        return self._reserve(task, amounts_bp, now, self._limits)
+
+    def _reserve(
+        self,
+        task: str,
+        amounts_bp: dict[str, int],
+        now: int,
+        limits: frozenset[str],
+        *,
+        observed_at: int | None = None,
+        excluded: bool = False,
+    ) -> str:
         with self._lock:
-            if (
-                pool != self._pool
-                or not _id(task)
-                or activity not in _METERED
-                or privacy != "public"
-                or billing != "subscription_standard"
-            ):
-                return "ineligible"
             if not self._tick(now) or self._blocked or now - self._as_of >= self._freshness:
                 return "refresh"
+            # A concurrent refresh can invalidate evidence before lock acquisition.
+            if observed_at is not None and observed_at < self._as_of:
+                return "ineligible"
             if task in self._seen:
                 return "duplicate"
             if any(now >= w.resets_at for w in self._windows.values()):
@@ -215,14 +330,16 @@ class ShadowAllowance:
                 return "reconcile"
             if type(amounts_bp) is not dict:
                 return "invalid_estimate"
+            if excluded:
+                return "invalid_estimate" if amounts_bp else "outside_shared"
             amounts = amounts_bp.copy()
-            if amounts.keys() != self._limits or not all(
+            if amounts.keys() != limits or not all(
                 _positive(cost) and cost <= 10_000 for cost in amounts.values()
             ):
                 return "invalid_estimate"
-            for name, window in self._windows.items():
-                held = sum(h.amounts[name] for h in self._holds.values())
-                if held + amounts[name] + self._floor > window.remaining_bp:
+            for name, cost in amounts.items():
+                held = sum(h.amounts.get(name, 0) for h in self._holds.values())
+                if held + cost + self._floor > self._windows[name].remaining_bp:
                     return "insufficient"
             self._holds[task] = _Hold(now, amounts)
             self._seen.add(task)
