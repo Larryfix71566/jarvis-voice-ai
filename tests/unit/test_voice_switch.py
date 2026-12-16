@@ -353,6 +353,41 @@ class TestSerialisation:
         assert (await asyncio.wait_for(switcher.switch("rachel"), 2)).ok
         assert switcher.active_voice == pushed[-1] == "af_rachel"
 
+    async def test_repeated_cancel_keeps_queued_switch_behind_pending_push(self):
+        from pipecat.frames.frames import TTSUpdateSettingsFrame
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        pushed = []
+
+        async def push(frame):
+            assert isinstance(frame, TTSUpdateSettingsFrame)
+            pushed.append(frame.delta.voice)
+            if len(pushed) == 1:
+                entered.set()
+                await release.wait()
+
+        async def fetch(base_url, designed=True):
+            return OFFERED
+
+        switcher = VoiceSwitcher(CATALOG, push_frame=push, active_voice="af_rachel",
+                                 fetch=fetch)
+        first = asyncio.create_task(switcher.switch("george"))
+        await asyncio.wait_for(entered.wait(), 2)
+        second = asyncio.create_task(switcher.switch("eric"))
+        try:
+            for _ in range(3):
+                first.cancel()
+                await asyncio.sleep(0)  # Deliver each cancellation separately.
+            blocked = not first.done() and pushed == ["bm_george"]
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 2)
+        assert (await asyncio.wait_for(second, 2)).ok
+        assert blocked
+        assert pushed == ["bm_george", "designed:eric"]
+        assert switcher.active_voice == pushed[-1]
+
     async def test_a_push_that_fails_after_the_caller_is_cancelled_is_logged_by_type(
             self, caplog):
         """Review of PR #507: once the caller is cancelled nothing else awaits
