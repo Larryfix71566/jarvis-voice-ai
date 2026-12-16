@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-13]
-prs: []
+prs: [521]
 ---
 # WS-13 · Daily Brief recommendation intake
 
