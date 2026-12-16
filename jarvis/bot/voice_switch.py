@@ -270,8 +270,13 @@ class VoiceSwitcher:
         try:
             await asyncio.shield(apply)
         except asyncio.CancelledError:
-            if not apply.done():
-                await asyncio.wait([apply])
+            # A second cancellation can interrupt the wait itself. Keep the
+            # lock until the submitted frame and the voice state agree.
+            while not apply.done():
+                try:
+                    await asyncio.wait([apply])
+                except asyncio.CancelledError:
+                    continue
             # Once the caller is cancelled nothing else awaits the step, so
             # its outcome is read here; otherwise a failed push would be
             # reported later as "Task exception was never retrieved", with
