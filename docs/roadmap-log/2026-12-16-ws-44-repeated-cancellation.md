@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-44]
-prs: []
+prs: [516]
 ---
 
 # WS-44 · Keep a pending voice change ordered through repeated cancellation
