@@ -569,6 +569,8 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
     """
     if not runtime.alive:
         return False
+    if getattr(runtime, "local_hearing", None) is not None:
+        runtime.local_hearing.invalidate()
     interruption = InterruptionFrame()
     passed = runtime.interruption_passed.watch(interruption.id)
     await pusher.push(interruption)
@@ -878,6 +880,7 @@ class Runtime:
     # local/cloud ring). build_pipeline sets it from the services it built;
     # run_session sends it on connect.
     voice_routes: dict | None = None
+    local_hearing: Any = None
     # The one voice-switch path (jarvis/bot/voice_switch.py): build_pipeline
     # creates it for the set_voice tool; run_session's voice/set handler and
     # the voice/catalog message use the same object.
@@ -1965,27 +1968,38 @@ def build_pipeline(
 
     _logger.info("public_voice_prompt chars=%d", len(system_prompt))
 
-    stt = DeepgramFluxSTTService(
-        api_key=settings.deepgram_api_key,
-        settings=DeepgramFluxSTTSettings(
-            model="flux-general-en", keyterm=list(STT_KEYTERMS),
-        ),
-        # was True (plan Phase 5, D-004) until 2026-08-22. With
-        # should_interrupt=True, Flux broadcasts an interruption on EVERY
-        # StartOfTurn — at VAD level, before any transcript or speaker
-        # score exists — so the speaker gate's verification never saw it:
-        # the TV kept killing in-flight replies "before any audio played"
-        # (26 broadcasts in one 19-minute session, 2026-08-21 logs) even
-        # while every TV transcript was being correctly dropped. False
-        # hands interruption duty to the ONE gated path that already
-        # exists: the user-turn-start strategy below (speaker-verified
-        # min-words while the bot is speaking), whose trigger makes the
-        # LLMUserAggregator broadcast the interruption. Cost: barge-in now
-        # fires at first transcript (~0.5s after speech starts) instead of
-        # at VAD onset — an unverified interruption a TV can fire is worse
-        # than a verified one that arrives half a second later.
-        should_interrupt=False,
-    )
+    from jarvis.bot.local_hearing import LocalFinalStop, LocalHearing
+    hearing = getattr(client_messages, "local_hearing", None)
+    runtime.local_hearing = hearing if isinstance(hearing, LocalHearing) else None
+    if getattr(settings, "jarvis_stt_provider", None) == "local" and runtime.local_hearing is None:
+        raise RuntimeError("Local hearing requires native loopback audio")
+    if runtime.local_hearing is not None:
+        if (getattr(settings, "jarvis_stt_provider", None) != "local"
+                or hearing.directory != settings.jarvis_local_asr_dir):
+            hearing.paired = False
+        stt = hearing
+    else:
+        stt = DeepgramFluxSTTService(
+            api_key=settings.deepgram_api_key,
+            settings=DeepgramFluxSTTSettings(
+                model="flux-general-en", keyterm=list(STT_KEYTERMS),
+            ),
+            # was True (plan Phase 5, D-004) until 2026-08-22. With
+            # should_interrupt=True, Flux broadcasts an interruption on EVERY
+            # StartOfTurn — at VAD level, before any transcript or speaker
+            # score exists — so the speaker gate's verification never saw it:
+            # the TV kept killing in-flight replies "before any audio played"
+            # (26 broadcasts in one 19-minute session, 2026-08-21 logs) even
+            # while every TV transcript was being correctly dropped. False
+            # hands interruption duty to the ONE gated path that already
+            # exists: the user-turn-start strategy below (speaker-verified
+            # min-words while the bot is speaking), whose trigger makes the
+            # LLMUserAggregator broadcast the interruption. Cost: barge-in now
+            # fires at first transcript (~0.5s after speech starts) instead of
+            # at VAD onset — an unverified interruption a TV can fire is worse
+            # than a verified one that arrives half a second later.
+            should_interrupt=False,
+        )
     # Larry 2026-11-23: the Supervisor runs ONLY on the Claude subscription
     # (native tool route through the claude CLI). The OpenAI-compatible,
     # Google and native-Anthropic API voice services are gone, and with them
@@ -2073,7 +2087,15 @@ def build_pipeline(
     )
     # Described from the objects built above, so the app's local/cloud ring
     # shows what this session runs on rather than what .env asked for.
-    runtime.voice_routes = voice_routes_message(stt=stt, voice_route=voice_route, tts=tts)
+    def current_routes():
+        return voice_routes_message(stt=stt, voice_route=voice_route, tts=tts)
+
+    runtime.voice_routes = current_routes()
+    if runtime.local_hearing is not None:
+        async def notify():
+            runtime.voice_routes = current_routes()
+            await send_app_message(transport, runtime.voice_routes)
+        hearing.notify = notify
     _logger.info("voice_routes hearing=%s thinking=%s voice=%s",
                  *(runtime.voice_routes[part]["where"] for part in ("hearing", "thinking", "voice")))
 
@@ -2172,11 +2194,23 @@ def build_pipeline(
     async def refuse_private_turn():
         await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
 
+    if runtime.local_hearing is not None:
+        hearing.holder = runtime.sensitive_turn
+        hearing.refuse = refuse_private_turn
+        if isinstance(llm, FrameProcessor) and isinstance(tts, FrameProcessor):
+            hearing.timing.install(llm, tts, runtime.foreground_requests, _foreground_request.get)
+        if speaker_gate_state is not None:
+            hearing.verifier = (speaker_gate_state, encoder, profile)
+        elif speaker.enabled():
+            hearing.paired = False
+            hearing.unavailable = "Local speaker verification unavailable"
+
     aggregators = OrdinaryAggregators(
         context, requests=runtime.foreground_requests, holder=runtime.sensitive_turn, refuse=refuse_private_turn,
         user_params=LLMUserAggregatorParams(
             user_turn_strategies=UserTurnStrategies(
                 start=[turn_start_strategy],
+                stop=[LocalFinalStop()] if runtime.local_hearing is not None else None,
             ),
         ),
     )
@@ -2260,20 +2294,21 @@ def build_pipeline(
     ]
     if client_messages is not None:
         pipeline_steps.append(client_messages)
-    pipeline_steps += [
-        # stop_secs 2.5 (default 0.2): wiring tuning so a mid-sentence pause
-        # (~2 s) does not trigger the local smart-turn analyzer to close the
-        # turn early (Phase 4 acceptance item 11; recorded in DEVIATIONS.md
-        # D-010). Turn end is decided by pipecat's TurnAnalyzer on VAD stop,
-        # so the VAD stop window is the lever — Flux EOT only finalizes
-        # transcripts, which accumulate harmlessly mid-turn.
-        # WS-44 item F: the 2.5 default is now JARVIS_VAD_STOP_SECS
-        # (jarvis/config.py validates 0.3-5.0; 0.2 and below split turns).
-        VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(
-            stop_secs=vad_stop_secs(settings)))),
-    ]
-    if speaker_tap is not None:
-        pipeline_steps.append(speaker_tap)
+    if runtime.local_hearing is None:
+        pipeline_steps += [
+            # stop_secs 2.5 (default 0.2): wiring tuning so a mid-sentence pause
+            # (~2 s) does not trigger the local smart-turn analyzer to close the
+            # turn early (Phase 4 acceptance item 11; recorded in DEVIATIONS.md
+            # D-010). Turn end is decided by pipecat's TurnAnalyzer on VAD stop,
+            # so the VAD stop window is the lever — Flux EOT only finalizes
+            # transcripts, which accumulate harmlessly mid-turn.
+            # WS-44 item F: the 2.5 default is now JARVIS_VAD_STOP_SECS
+            # (jarvis/config.py validates 0.3-5.0; 0.2 and below split turns).
+            VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(
+                stop_secs=vad_stop_secs(settings)))),
+        ]
+        if speaker_tap is not None:
+            pipeline_steps.append(speaker_tap)
     pipeline_steps.append(stt)
     if speaker_transcript_gate is not None:
         pipeline_steps.append(speaker_transcript_gate)
@@ -2729,6 +2764,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             })
             if runtime.voice_routes:
                 await send_app_message(transport, runtime.voice_routes)
+            if runtime.local_hearing is not None:
+                runtime.local_hearing.start_listening(runtime.local_hearing.notify)
             if command_console_enabled:
                 await send_app_message(transport, console_hello(
                     session_id=runtime.session_id,
@@ -2746,6 +2783,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             # Review finding 5(a): first, before anything can await — a late
             # result landing from here on must not reach this pipeline.
             runtime.alive = False
+            if runtime.local_hearing is not None:
+                await runtime.local_hearing.close()
             notices.clear_live_session(runtime.session_id)
             print("[session] client disconnected", flush=True)
             # Status spec P7: reconnect-churn data, no behaviour change.
@@ -3311,6 +3350,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             # landing from here on goes to the notice outbox. (Also set at
             # the top of on_client_disconnected; this covers every other end.)
             runtime.alive = False
+            if runtime.local_hearing is not None:
+                await runtime.local_hearing.close()
             notices.clear_live_session(runtime.session_id)
             if runtime.approvals is not None:
                 runtime.approvals.close()
@@ -3430,14 +3471,15 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             # session's wall-clock as streamed audio. Never raises
             # (record_call catches internally); never delays shutdown.
             try:
-                record_call(
-                    rung="stt",
-                    provider="deepgram",
-                    model="flux-general-en",
-                    session_id=runtime.session_id,
-                    quantity=max(0.0, time.monotonic() - session_started),
-                    unit="seconds",
-                )
+                if runtime.local_hearing is None:
+                    record_call(
+                        rung="stt",
+                        provider="deepgram",
+                        model="flux-general-en",
+                        session_id=runtime.session_id,
+                        quantity=max(0.0, time.monotonic() - session_started),
+                        unit="seconds",
+                    )
             except Exception as exc:  # noqa: BLE001
                 _log_best_effort_failure(
                     "stt_ledger_row_failed", exc, session_id=runtime.session_id,

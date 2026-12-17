@@ -98,22 +98,23 @@ async def send_frame_checked(transport: Any, frame: Frame) -> None:
         raise CheckedSendError("send_failed") from None
 
 
-def websocket_params(audio_filter: Any = None) -> FastAPIWebsocketParams:
+def websocket_params(audio_filter: Any = None, hearing=None) -> FastAPIWebsocketParams:
     """The loopback transport's parameters: audio both ways, the same
     ``audio_in_filter`` seam as the SmallWebRTC case, and the protobuf
     serializer with RTVI-labelled messages let through."""
+    from jarvis.bot.local_hearing import LocalSerializer
     return FastAPIWebsocketParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
         audio_in_filter=audio_filter,
-        serializer=ProtobufFrameSerializer(
+        serializer=LocalSerializer(hearing) if hearing is not None else ProtobufFrameSerializer(
             params=FrameSerializer.InputParams(ignore_rtvi_messages=False)),
     )
 
 
-def build_websocket_transport(websocket: Any, audio_filter: Any = None) -> FastAPIWebsocketTransport:
+def build_websocket_transport(websocket: Any, audio_filter: Any = None, hearing=None) -> FastAPIWebsocketTransport:
     """``FastAPIWebsocketTransport`` for one accepted ``/ws-client`` socket."""
-    return FastAPIWebsocketTransport(websocket=websocket, params=websocket_params(audio_filter))
+    return FastAPIWebsocketTransport(websocket=websocket, params=websocket_params(audio_filter, hearing))
 
 
 class ClientMessageProcessor(FrameProcessor):

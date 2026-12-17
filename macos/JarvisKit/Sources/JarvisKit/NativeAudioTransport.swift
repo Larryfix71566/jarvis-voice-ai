@@ -130,6 +130,11 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
     private var isOpen = false
     private var audioStarting = false
     private var micEnabled = true
+    private var localReady = false
+    private var sequence: UInt64 = 0
+    private var captureFloor: TimeInterval = 0
+    private var nextCapture: TimeInterval?
+
     private var outboundQueue: [Data] = []
     private var openDeadlineTimer: DispatchSourceTimer?
     private var keepAliveTimer: DispatchSourceTimer?
@@ -217,11 +222,15 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
 
     func connect(config: JarvisConfig) async throws {
         await disconnect()
+        if config.hearingProvider != "deepgram" { try config.validate() }
         guard let url = Self.socketURL(for: config.botURL) else {
             throw JarvisError.transport("no WebSocket URL for \(config.botURL)")
         }
         nativeLog.notice("dialing \(url.absoluteString, privacy: .public)")
         var request = URLRequest(url: url)
+        if config.hearingProvider == "local" {
+            request.setValue("local-v1", forHTTPHeaderField: "X-Mortimer-Hearing")
+        }
         request.setValue(JarvisHTTP.clientHeaderValue, forHTTPHeaderField: JarvisHTTP.clientHeaderName)
         if let token = config.token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         var startedSession = 0
@@ -229,6 +238,9 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
         var micEnabledAtStart = true
         queue.sync {
             self.config = config
+            localReady = false
+            sequence = 0
+            nextCapture = nil
             sessionCount += 1
             let session = sessionCount
             let audio = makeAudio()
@@ -236,9 +248,9 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
             // for that reason) and hop onto `queue` weakly — the
             // DirectWebRTCTransport shape; `session` orphans anything from
             // a torn-down session.
-            audio.onCapturedPCM = { [weak self] pcm, _ in
+            audio.onCapturedPCM = { [weak self] pcm, level in
                 guard let self else { return }
-                self.queue.async { [weak self] in self?.captured(pcm, session: session) }
+                self.queue.async { [weak self] in self?.captured(pcm, seconds: level.seconds, session: session) }
             }
             audio.onPlayoutChanged = { [weak self] playing in
                 guard let self else { return }
@@ -405,7 +417,16 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
 
     /// D6: muting stops feeding capture frames; the engine keeps running.
     func setMicEnabled(_ enabled: Bool) {
+        changeMic(enabled, finishing: false)
+    }
+
+    func changeMic(_ enabled: Bool, finishing: Bool) {
         queue.sync {
+            if localReady && micEnabled != enabled {
+                if !enabled { sendLocal(finishing ? 2 : 1) }
+                nextCapture = nil
+                captureFloor = ProcessInfo.processInfo.systemUptime
+            }
             micEnabled = enabled
             audio?.setCaptureEnabled(enabled)
         }
@@ -528,6 +549,22 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
         case .audio(let pcm, let sampleRate, let channels):
             audio?.play(pcm: pcm, sampleRate: Double(sampleRate), channels: channels)
         case .message(let json):
+            if config?.hearingProvider == "local",
+               let envelope = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any],
+               envelope["label"] as? String == "rtvi-ai",
+               envelope["type"] as? String == "server-message",
+               let route = envelope["data"] as? [String: Any],
+               route["type"] as? String == "voice/routes" {
+                let hearing = route["hearing"] as? [String: Any]
+                let ready = route["capture"] as? String == "local-v1"
+                    && hearing?["where"] as? String == "local"
+                    && hearing?["on_this_mac"] as? Bool == true
+                if ready != localReady {
+                    localReady = ready
+                    nextCapture = nil
+                    captureFloor = ProcessInfo.processInfo.systemUptime
+                }
+            }
             delegate?.transport(didReceiveFrame: json)
         case .interruption:
             audio?.flushPlayout()
@@ -538,8 +575,30 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
         }
     }
 
-    private func captured(_ pcm: Data, session: Int) {
+    // MH1, event kind, big-endian session sequence, optional signed 16 kHz mono PCM.
+    private func sendLocal(_ kind: UInt8, pcm: Data = Data()) {
+        var packet = Data([0x4d, 0x48, 0x31, kind])
+        withUnsafeBytes(of: sequence.bigEndian) { packet.append(contentsOf: $0) }
+        sequence &+= 1
+        packet.append(pcm)
+        let session = sessionCount
+        socket?.send(packet) { [weak self] error in
+            guard let error else { return }
+            self?.queue.async { [weak self] in self?.audioFailed(error, session: session) }
+        }
+    }
+
+    private func captured(_ pcm: Data, seconds: TimeInterval, session: Int) {
         guard session == sessionCount, isOpen, micEnabled, let socket else { return }
+        if config?.hearingProvider == "local" {
+            guard localReady, seconds >= captureFloor, !pcm.isEmpty else { return }
+            if let expected = nextCapture, abs(seconds - expected) > JarvisTuning.localCaptureTolerance {
+                sendLocal(1)
+            }
+            nextCapture = seconds + Double(pcm.count) / (CaptureConverter.wireSampleRate * Double(MemoryLayout<Int16>.size))
+            sendLocal(0, pcm: pcm)
+            return
+        }
         let frame = PipecatFrameCodec.encodeAudio(pcm: pcm, sampleRate: Int(CaptureConverter.wireSampleRate), channels: 1)
         audioFramesSent += 1
         audioBytesSent += frame.count
@@ -553,7 +612,7 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
     /// wake audio goes to the sidecar, not to the bot.
     private func monitored(_ pcm: Data, session: Int) {
         guard session == sessionCount else { return }
-        captureMonitor?(pcm)
+        if config?.hearingProvider != "local" { captureMonitor?(pcm) }
     }
 
     private func armOpenDeadline(session: Int) {
@@ -644,6 +703,8 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
         socket = nil
         audio = nil
         config = nil
+        localReady = false
+        nextCapture = nil
         isOpen = false
         isEstablished = false
         outboundQueue.removeAll()
@@ -678,6 +739,9 @@ final class URLSessionSocket: NSObject, NativeSocket, URLSessionWebSocketDelegat
 
     func open() {
         let configuration = URLSessionConfiguration.ephemeral
+        if request.value(forHTTPHeaderField: "X-Mortimer-Hearing") != nil {
+            configuration.connectionProxyDictionary = [:]
+        }
         configuration.waitsForConnectivity = false
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         let task = session.webSocketTask(with: request)
@@ -731,6 +795,12 @@ final class URLSessionSocket: NSObject, NativeSocket, URLSessionWebSocketDelegat
         guard !closed else { return }
         closed = true
         onClose?(error)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest next: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.value(forHTTPHeaderField: "X-Mortimer-Hearing") == nil ? next : nil)
     }
 
     // URLSessionWebSocketDelegate
