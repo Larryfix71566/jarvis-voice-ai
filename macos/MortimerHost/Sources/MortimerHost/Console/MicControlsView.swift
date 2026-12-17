@@ -53,7 +53,7 @@ struct PushToTalkKeysModifier: ViewModifier {
                 return nil
             case .stopTalking:
                 PushToTalkOwnership.release(.space)
-                client.setMicEnabled(false)
+                client.finishPushToTalk()
                 return nil
             }
         }

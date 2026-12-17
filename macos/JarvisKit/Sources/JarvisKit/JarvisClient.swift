@@ -121,6 +121,7 @@ public final class JarvisClient: ObservableObject {
     /// remote/T2 path — keeps WebRTC. `JarvisFlags.forceWebRTC` is the
     /// rollback lever (§9): on, loopback uses WebRTC exactly as before.
     static func usesNativeAudio(for config: JarvisConfig) -> Bool {
+        if config.hearingProvider == "local" { return true }
         guard let host = config.botURL.host, JarvisConfig.loopbackHosts.contains(host) else { return false }
         return !JarvisFlags.forceWebRTC
     }
@@ -293,7 +294,7 @@ public final class JarvisClient: ObservableObject {
             // under a stub transport (tests) the probe's real socket to
             // 127.0.0.1:7862 would race the tests' manual
             // wakeWordAvailable setup.
-            if transport is DirectWebRTCTransport || transport is NativeAudioTransport {
+            if config.hearingProvider != "local", transport is DirectWebRTCTransport || transport is NativeAudioTransport {
                 Task { await wakeListener.probeAvailability() }
             }
         } catch JarvisError.unauthorized {
@@ -427,14 +428,27 @@ public final class JarvisClient: ObservableObject {
     }
 
     public func setMicEnabled(_ on: Bool) {
+        changeMic(on, finishing: false)
+    }
+
+    public func finishPushToTalk() {
+        changeMic(false, finishing: true)
+    }
+
+    private func changeMic(_ on: Bool, finishing: Bool) {
         micEnabled = on
-        transport.setMicEnabled(on)
+        if finishing, let native = transport as? NativeAudioTransport {
+            native.changeMic(on, finishing: true)
+        } else {
+            transport.setMicEnabled(on)
+        }
         audioMeter.setMicrophoneEnabled(on)
         debugAudioStats.micTrackEnabled = on
         updateWakeListenerRunState()
     }
 
     public func setWakeWord(_ on: Bool) async {
+        if on && config.hearingProvider == "local" { return }
         wakeWordOn = on
         if on {
             await wakeListener.start()
@@ -451,7 +465,7 @@ public final class JarvisClient: ObservableObject {
     /// stopping the session stops it. Called on every state change that
     /// could flip that condition.
     private func updateWakeListenerRunState() {
-        let shouldRun = wakeWordOn && state == .connected && !micEnabled
+        let shouldRun = config.hearingProvider != "local" && wakeWordOn && state == .connected && !micEnabled
         #if os(macOS)
         // Native path (§3.5, measured 2026-09-13): the listener must NOT
         // open its own AVAudioEngine on top of the transport's. A second

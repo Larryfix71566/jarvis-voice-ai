@@ -5,7 +5,7 @@ variable from §6.1, plus the `${VAR}` expansion helper used by
 `SkillRegistry` when loading config/mcp_servers.yaml (§6.3).
 
 Validation rules (locked by the plan):
-- Missing DEEPGRAM_API_KEY -> startup error naming it. (OPENAI_API_KEY is
+- Cloud hearing without DEEPGRAM_API_KEY -> startup error naming it. (OPENAI_API_KEY is
   retired, 2026-11-23. Text-to-speech is local and needs no key, 2026-12.)
 - Missing TAVILY_API_KEY -> warning only (mcp-web degraded mode).
 - JARVIS_TIMEZONE must be a valid IANA name.
@@ -53,7 +53,7 @@ def expand_env_vars(value: str) -> str:
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
     )
 
     # LLM. Larry 2026-11-23: models run only on the Claude/ChatGPT
@@ -70,7 +70,18 @@ class Settings(BaseSettings):
         return self
 
     # Speech
-    deepgram_api_key: str
+    deepgram_api_key: str = ""
+    jarvis_stt_provider: str = "deepgram"
+    jarvis_local_asr_dir: str | None = None
+
+    @model_validator(mode="after")
+    def validate_hearing(self):
+        if self.jarvis_stt_provider not in ("deepgram", "local"):
+            raise ValueError("invalid JARVIS_STT_PROVIDER")
+        if self.jarvis_stt_provider == "deepgram" and not self.deepgram_api_key:
+            raise ValueError("DEEPGRAM_API_KEY required for cloud hearing")
+        return self
+
     # WS-44: text-to-speech is the local speech service; there is no TTS
     # credential. jarvis/bot/providers.py decides, these are raw values
     # (provider: kokoro or designed). An old .env line for the removed cloud
@@ -333,7 +344,7 @@ def load_settings(env_file: str | None = ".env") -> Settings:
     try:
         settings = Settings(**kwargs)
     except Exception as exc:
-        missing = [name for name in _required_env_vars() if not os.environ.get(name)]
+        missing = [name for name in _required_env_vars() if name in str(exc)]
         hint = (
             f" Missing required environment variables: {', '.join(missing)}."
             if missing

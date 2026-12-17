@@ -99,6 +99,8 @@ def place_for_url(url: Any) -> tuple[str, bool]:
 def speech_part(service: Any) -> dict:
     """Describe a built speech-to-text or text-to-speech service."""
     name = type(service).__name__
+    if name == "LocalHearing" and service.ready:
+        return _part(LOCAL, "Cohere Nano", "On-device transcription", on_this_mac=True)
     if name in _CLOUD_SERVICES:
         return _part(CLOUD, _CLOUD_SERVICES[name])
     if name in _URL_SERVICES:
@@ -197,5 +199,12 @@ def voice_routes_message(*, stt: Any, voice_route: Any, tts: Any) -> dict:
             parts[name] = describe(subject)
         except Exception:
             parts[name] = unknown_part()
-    return {"type": MESSAGE_TYPE, **parts, "summary": summary(parts),
-            "providers": providers(parts), "detail": detail(parts)}
+    message = {"type": MESSAGE_TYPE, **parts, "summary": summary(parts),
+               "providers": providers(parts), "detail": detail(parts)}
+    if type(stt).__name__ == "LocalHearing":
+        if stt.ready:
+            message["capture"] = "local-v1"
+        else:
+            for key in ("summary", "providers", "detail"):
+                message[key] = f"{stt.reason}. Type or reconnect. · " + message[key]
+    return message
