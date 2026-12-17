@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-05, WS-06]
-prs: []
+prs: [528]
 ---
 # Portable registry and developer pilot regressions
 
