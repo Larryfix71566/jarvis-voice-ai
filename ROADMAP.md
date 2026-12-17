@@ -1991,6 +1991,10 @@ records existing release/acceptance status, which is preserved here.
 - **Fixture branch (Where):** `codex/ws27-asr-fixtures-20261216` into `next`. Larry authorized publishing this dependent draft alongside the claim. Merge the claim first.
 - **Fixture scope:** Prepare synthetic development cases and offline inventory, split, pairing and cap checks for the existing ASR evaluation protocol. Keep held-out contents out of source. No model or audio acquisition, inference, credentials, runtime changes or benchmark execution. Only `tests/evals/asr_fixtures.py`, `tests/unit/test_asr_fixtures.py` and `docs/roadmap-log/2026-12-16-ws-27-asr-fixtures.md`.
 
+**On-device transcription on the chosen Mac.** [WS-27 implementation sequence and acceptance gates](docs/plans/MORTIMER_ENHANCEMENT_IMPLEMENTATION_PLAN_2026-10-18.md#35-on-device-transcription-on-the-chosen-mac). Qualify local recognition and turn detection together. Require offline transcription and evidence that microphone audio stays on the Mac across startup, normal use, failure and reconnect. WS-01/05 retain authority over transcript disclosure. WS-43/44 integrate the selected recognizer after the sandbox decision. Larry decides activation on the identified build. This work proceeds under the existing voice workstreams independently of WS-29.
+
+- **Planning owner and branch:** Codex, `codex/ws27-mac-local-transcription-plan` into `main`. Scope is this WS-27 roadmap entry, enhancement plan §3.5 and its roadmap log. Runtime ownership follows the implementation sequence.
+
 ### Model Watch sandbox test coverage
 
 Larry requested this testing in the roadmap on 2026-12-07. Extend existing
