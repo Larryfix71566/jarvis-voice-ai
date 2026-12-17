@@ -1,6 +1,7 @@
 """Orchestrator: the Supervisor brain (plan Phase 2 step 2.3, Phase 3 step 3.3).
 
-Text-level LLM conversation loop with OpenAI-style function calling.
+Text-level conversation loop. The opt-in native subscription path requires
+a host-approved direct tool context. It does not consume persistent memory.
 Two modes (constructor param ``mode``):
 - "direct" (Phase 2): the Supervisor calls MCP tools itself.
 - "delegating" (Phase 3, default): the Supervisor's only tool is
@@ -23,18 +24,43 @@ import inspect
 import json
 import logging
 import time
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Literal
 
-
-from jarvis.agents.base import SubAgent, load_sub_agents
+from jarvis.agents.base import (
+    SubAgent,
+    _execution_message,
+    _model_context_messages,
+    load_sub_agents,
+)
 from jarvis.agents.base import _assistant_message as _base_assistant_message
 from jarvis.agents.delegate import build_delegate_tool
 from jarvis.bot.sensitive_turn import arm_from_text, holds_account_info, is_sensitive
 from jarvis.db import get_conn, now_iso
 from jarvis.memory import render_memory_context
 from jarvis.model_catalog import render_model_catalog
+from jarvis.model_execution import (
+    ModelExecutionRequest,
+    ModelToolReference,
+    close_model_request,
+    execute_chat,
+)
+from jarvis.model_routing import (
+    ModelRouteError,
+    make_route_client,
+    resolve_model_route,
+    resolve_policy,
+)
+from jarvis.privacy_policy import DataPolicy
 from jarvis.prompts import build_supervisor_prompt, render_agent_catalog
+from jarvis.subscription_tools import record_tool_menu
+from jarvis.usage_ledger import (
+    provider_from_base_url,
+    record_completion,
+    record_execution_result,
+)
 from jarvis.voice_workflows import (
     TOMBSTONE,
     correction_note,
@@ -47,7 +73,6 @@ from jarvis.voice_workflows import (
     reply_violations,
     wrap_delegate_handler,
 )
-from jarvis.usage_ledger import provider_from_base_url, record_completion
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +104,8 @@ class Orchestrator:
         progress: bool = False,
         follow_up: bool = False,
         weather: bool = False,
+        *,
+        subscription_policy: DataPolicy | None = None,
     ):
         self._settings = settings
         self._registry = registry
@@ -111,17 +138,25 @@ class Orchestrator:
             if tool_name in self._extra_handlers:
                 raise ValueError(f"duplicate tool in extra_tools: {tool_name!r}")
             self._extra_handlers[tool_name] = handler
-        if client_factory is not None:
+        self._subscription_policy = subscription_policy
+        if subscription_policy is not None:
+            # The host must explicitly classify the isolated input and its tool menu.
+            # Never infer permission from an environment flag or a subscription login.
+            if (type(subscription_policy) is not DataPolicy
+                    or subscription_policy.level != "approved_external"
+                    or mode != "direct" or not allowed_servers or voice
+                    or not callable(getattr(registry, "call_for_subscription", None))
+                    or client_factory is not None or temperature is not None
+                    or getattr(settings, "jarvis_llm_access_mode", None) != "subscription_only"):
+                raise ModelRouteError("direct subscription context is not eligible")
+            self._client = None
+        elif client_factory is not None:
             self._client = client_factory(settings)
         else:
-            # Larry 2026-11-23: this text-mode Orchestrator used the paid
-            # OpenAI-compatible API (OPENAI_BASE_URL), which is retired. The
-            # voice path runs on the Claude subscription; the text CLI has no
-            # subscription client yet, so it refuses rather than buy tokens.
             from jarvis.provider_access import ProviderAccessError
             raise ProviderAccessError(
-                "the text Orchestrator has no subscription model client yet; the paid "
-                "Anthropic/OpenAI APIs are retired. No paid API call was made."
+                "text orchestration requires an explicit subscription context. "
+                "No paid API call was made."
             )
         if mode == "delegating":
             if sub_agents is None:
@@ -158,7 +193,7 @@ class Orchestrator:
             model_catalog=render_model_catalog(),
             voice_catalog=(voice_catalog if voice_catalog is not None
                            else "(none configured yet)"),
-            memory_context=render_memory_context(),  # U2.5 persistent memory
+            memory_context=render_memory_context() if subscription_policy is None else "",
             personality=getattr(settings, "jarvis_personality", "playful"),
             voice=voice,
             ui_control=ui_control,
@@ -206,8 +241,11 @@ class Orchestrator:
         start = time.perf_counter()
         tool_calls_total = 0
         seen_tool_call_ids: set[str] = set()
-        self._history.append({"role": "user", "content": user_text})
         arm_from_text(user_text, credentials=True)  # T4a K3 (P4)
+        if self._subscription_policy is not None and (is_sensitive() or holds_account_info()):
+            # Refuse before appending. A subsequent turn may clear its sensitive flag.
+            raise ModelRouteError("protected context cannot start a subscription turn")
+        self._history.append({"role": "user", "content": user_text})
         if not is_sensitive():
             self._persist("user", user_text)
 
@@ -259,8 +297,9 @@ class Orchestrator:
                         sensitive=is_sensitive(),
                     )
 
-        self._history.append({"role": "assistant", "content": reply})
         arm_from_text(reply)                    # T4a K3 (P5), review F2
+        if self._subscription_policy is None or not (is_sensitive() or holds_account_info()):
+            self._history.append({"role": "assistant", "content": reply})
         if not is_sensitive():
             self._persist("assistant", reply)
         self._trim_history()
@@ -272,43 +311,60 @@ class Orchestrator:
         return reply
 
     async def _tool_loop(self, seen_tool_call_ids: set[str]) -> tuple[str, int]:
-        """One completion/tool loop — moved verbatim out of chat()
-        (MORTIMER_VOICE_WORKFLOWS_PLAN.md D15) so the reply guard can
-        run it a second time. Shares the per-turn identity set across both
-        loops so a reply-guard retry cannot replay an already-dispatched tool.
-        Returns (reply, tool calls made)."""
+        if self._subscription_policy is None:
+            return await self._run_loop(seen_tool_call_ids, self._injected_round)
+        # Use the existing supervisor workload and exact native tool receipt.
+        # Do not select a gateway, check an API catalog or retry on another route.
+        policy = resolve_policy("voice_supervisor")
+        if policy.route != "subscription" or policy.fallback_routes:
+            raise ModelRouteError("direct supervisor requires a single subscription route")
+        resolved = resolve_model_route("voice_supervisor")
+        route = resolved.route
+        if (resolved.provider != "subscription" or route.name != "subscription" or route.adapter != "subscription_runtime"
+                or route.billing != "subscription" or route.credential_env or route.base_url
+                or resolved.api_key_env or "tools" not in route.capabilities):
+            raise ModelRouteError("native subscription tools required")
+        functions = (t["function"] for t in self._tools_kwarg().get("tools", ()))
+        tools = tuple(
+            ModelToolReference(f["name"], f["parameters"], f.get("description", ""))
+            for f in functions
+        )
+        if not tools:
+            raise ModelRouteError("empty direct tool menu")
+        record_tool_menu(resolved.workload, resolved.model, tools)
+        client = make_route_client(resolved)
+        parent = str(uuid.uuid4())
+        # A new native session cannot replay another session's tool protocol.
+        # Preserve ordinary dialogue, then keep this turn's complete tool history.
+        start = len(self._history)
+        dialogue = [m for m in self._messages() if m["role"] != "tool" and not m.get("tool_calls")]
+
+        async def subscription_round():
+            if is_sensitive() or holds_account_info():
+                raise ModelRouteError("protected context cannot continue a subscription turn")
+            request = ModelExecutionRequest(
+                workload=resolved.workload, task_id=str(uuid.uuid4()), parent_request_id=parent,
+                instructions="", tools=tools, data_policy=self._subscription_policy,
+                context=_model_context_messages(dialogue + self._history[start:], self._subscription_policy),
+            )
+            result = await execute_chat(request, resolved, client_factory=lambda _: client)
+            self._raise_if_cancelled()
+            record_execution_result("supervisor", result, session_id=self.session_id)
+            return _execution_message(result)
+
+        try:
+            return await self._run_loop(seen_tool_call_ids, subscription_round)
+        finally:
+            await close_model_request(client, parent)
+
+    async def _run_loop(
+        self, seen_tool_call_ids: set[str], next_message: Callable[[], Awaitable[Any]]
+    ) -> tuple[str, int]:
+        """Both clients share the dispatch, replay, cancellation and privacy checks."""
         tool_calls_total = 0
         reply = STUCK_MESSAGE
         for _ in range(MAX_TOOL_ITERATIONS):
-            from jarvis.provider_access import require_api_access
-            require_api_access(getattr(self._settings, "jarvis_llm_access_mode", None))
-            extra: dict[str, Any] = {}
-            if self._temperature is not None:
-                extra["temperature"] = self._temperature
-            response = await self._client.chat.completions.create(
-                model=self._settings.openai_model,
-                messages=self._messages(),
-                **extra,
-                **self._tools_kwarg(),
-            )
-            self._raise_if_cancelled()
-            # 2026-09-01 (MORTIMER_OPTIMIZATION_PLAN.md Phase 0, step 1 of
-            # the readiness checklist — supervisor-only first, before the
-            # other 12 sites). Inside the tool-iteration loop deliberately:
-            # every round is a real billed completion, not just the final
-            # one that breaks the loop. Never raises — cost logging must
-            # never break a live voice turn.
-            try:
-                record_completion(
-                    rung="supervisor",
-                    provider=provider_from_base_url(str(self._client.base_url)),
-                    model=self._settings.openai_model,
-                    response=response,
-                    session_id=self.session_id,
-                )
-            except Exception:
-                pass
-            message = response.choices[0].message
+            message = await next_message()
             tool_calls = list(getattr(message, "tool_calls", None) or [])
             if not tool_calls:
                 reply = message.content or ""
@@ -353,12 +409,15 @@ class Orchestrator:
                     tool_call.function.name, arguments
                 )
                 arm_from_text(result)
-                if holds_account_info():
+                if holds_account_info() or (self._subscription_policy is not None and is_sensitive()):
+                    # The opt-in direct path also withholds other sensitive results.
                     # Larry, 2026-11-24: only account or password details
                     # stay on the Mac. Never send such a tool result back on
                     # the next provider round, and remove this round's raw
                     # tool arguments/results from retained history as well.
                     del self._history[tool_history_start:]
+                    if self._subscription_policy is not None:
+                        raise ModelRouteError("protected tool result cannot leave the Mac")
                     reply = (
                         "Account or password details were detected during this task. "
                         "I stopped before sending them to the voice model."
@@ -374,6 +433,37 @@ class Orchestrator:
                 break
 
         return reply, tool_calls_total
+
+    async def _injected_round(self):
+        from jarvis.provider_access import require_api_access
+        require_api_access(getattr(self._settings, "jarvis_llm_access_mode", None))
+        extra: dict[str, Any] = {}
+        if self._temperature is not None:
+            extra["temperature"] = self._temperature
+        response = await self._client.chat.completions.create(
+            model=self._settings.openai_model,
+            messages=self._messages(),
+            **extra,
+            **self._tools_kwarg(),
+        )
+        self._raise_if_cancelled()
+        # 2026-09-01 (MORTIMER_OPTIMIZATION_PLAN.md Phase 0, step 1 of
+        # the readiness checklist — supervisor-only first, before the
+        # other 12 sites). Inside the tool-iteration loop deliberately:
+        # every round is a real billed completion, not just the final
+        # one that breaks the loop. Never raises — cost logging must
+        # never break a live voice turn.
+        try:
+            record_completion(
+                rung="supervisor",
+                provider=provider_from_base_url(str(self._client.base_url)),
+                model=self._settings.openai_model,
+                response=response,
+                session_id=self.session_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - an accounting error cannot retry the call
+            logger.warning("supervisor_accounting_failed error_type=%s", type(exc).__name__)
+        return response.choices[0].message
 
     @staticmethod
     def _raise_if_cancelled() -> None:
@@ -413,6 +503,14 @@ class Orchestrator:
                     result = await result
                 return result
             return f"Unknown tool '{name}'. Use delegate_task."
+        if self._subscription_policy is not None:
+            # A public prompt cannot label an arbitrary note or other tool result
+            # public. Only an explicitly scoped host can approve its own results.
+            result, policy = await self._registry.call_for_subscription(name, arguments, self._allowed_servers)
+            if (type(policy) is not DataPolicy or policy.level != "approved_external"
+                    or not isinstance(result, str)):
+                raise ModelRouteError("unapproved subscription tool result")
+            return result
         return await self._registry.call(name, arguments, self._allowed_servers)
 
     def _tools_kwarg(self) -> dict:
