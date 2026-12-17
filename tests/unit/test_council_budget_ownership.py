@@ -23,14 +23,14 @@ from jarvis.tenant import current_user_id, user_id_scope
 async def transport_env(fresh_db, tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "0")
-    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-unused-key")
+    monkeypatch.setenv("FIXTURE_API_KEY", "synthetic-unused-key")
     monkeypatch.setattr(usage_ledger, "DB_PATH", tmp_path / "costs.db")
     monkeypatch.setattr(council, "COUNCIL_LOG_DIR", tmp_path / "council")
     monkeypatch.setattr(council.council_config, "COUNCIL_SHADOW_RATE", 0)
     monkeypatch.setattr(council.council_config, "COUNCIL_JUDGE_TARGET", 1)
-    profiles = [{"name": name, "model": name, "identity": f"openai/{name}",
-                 "provider": "openai", "api_key_env": "OPENAI_API_KEY",
-                 "base_url": "https://api.openai.com/v1", "tier": tier,
+    profiles = [{"name": name, "model": name, "identity": f"fixture_gateway/{name}",
+                 "provider": "fixture_gateway", "api_key_env": "FIXTURE_API_KEY",
+                 "base_url": "https://fixture.invalid/v1", "tier": tier,
                  "temperature": .2 if name == "economy-one" else None}
                 for name, tier in [("economy-one", "economy"), ("economy-two", "economy"),
                                    ("mid-one", "mid"), ("frontier-one", "frontier"),
@@ -48,7 +48,7 @@ async def transport_env(fresh_db, tmp_path, monkeypatch):
     monkeypatch.setattr(model_routing, "resolve_policy", policy)
     monkeypatch.setattr(council, "resolve_policy", policy)
     monkeypatch.setattr(usage_ledger, "load_price_map", lambda: {"models": {
-        f"openai/{profile['model']}": {"input_per_m": 1, "output_per_m": 1,
+        f"fixture_gateway/{profile['model']}": {"input_per_m": 1, "output_per_m": 1,
             "cache_write_mult": 1, "cache_read_mult": 1} for profile in profiles}})
 
     async def handler(request):

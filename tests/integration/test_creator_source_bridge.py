@@ -30,10 +30,10 @@ def isolated_authority(monkeypatch):
 
 def enable_route(subject):
     subject._resolved_route = ResolvedModelRoute(
-        "developer", "fixture", "fixture", "openai", "",
+        "developer", "fixture", "fixture", "fixture_gateway", "",
         AccessRoute("direct_api", "openai_compatible", "provider_api", None,
                     "approved_external", capabilities=("text", "tools")),
-        None, "openai/fixture", "interactive",
+        None, "fixture_gateway/fixture", "interactive",
     )
 
 

@@ -74,11 +74,11 @@ def tool(name="file_read", args=None, identity="fixture-call"):
 
 def route(*, privacy="approved_external", limits=WorkloadLimits(), native=False):
     return ResolvedModelRoute("developer", "claude-opus", "fixture-model",
-        "subscription" if native else "openai", "",
+        "subscription" if native else "fixture_gateway", "",
         AccessRoute("subscription" if native else "direct_api",
                     "subscription_runtime" if native else "openai_compatible",
                     "subscription" if native else "provider_api", None, privacy,
-                    capabilities=("text", "tools")), None, "openai/fixture-model",
+                    capabilities=("text", "tools")), None, "fixture_gateway/fixture-model",
         "interactive", limits=limits)
 
 
@@ -237,13 +237,13 @@ def test_checked_saygm_proof_is_required_again_for_reused_agent(monkeypatch, fix
     access["workloads"]["developer"]["capabilities"] = ["text"]
     monkeypatch.setattr(model_routing, "load_access_config", lambda *args, **kwargs: access)
     monkeypatch.setenv("SAYGM_API_KEY", "synthetic-unused-key")
-    prefer("developer", "claude-opus", "saygm")
+    prefer("developer", "or-grok-4.6", "saygm")
     calls = []
     def catalog(**kwargs):
         calls.append(kwargs)
         if len(calls) > 1:
             raise ModelRouteError("PRIVATE_CATALOG_FAILURE_88fa")
-        return parse_catalog({"data": [{"id": "claude-opus-5", "tier": "public",
+        return parse_catalog({"data": [{"id": "x-ai/grok-4.6", "tier": "public",
                                         "api_shapes": ["chat.completions"]}]})
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", catalog)
     workspace = WorkspaceFixture()

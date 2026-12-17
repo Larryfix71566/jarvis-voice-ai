@@ -161,20 +161,22 @@ async def test_execution_preserves_parent_request_and_route_metadata():
 
 
 @pytest.mark.asyncio
-async def test_execution_forwards_only_approved_anthropic_effort_parameter():
+async def test_approved_effort_cannot_authorize_a_retired_anthropic_api():
+    from jarvis.model_execution import _validated_inputs
+    from jarvis.provider_access import ProviderAccessError
+
     route = replace(resolved_route(), provider="anthropic")
-    client = FakeClient()
-    await execute_chat(
-        ModelExecutionRequest(
-            "developer", "task-effort", "parent-effort", "hello",
-            extra_body={"output_config": {"effort": "medium"}},
-        ),
-        route, client_factory=lambda _: client,
-        admission=ModelAdmissionController(),
+    request = ModelExecutionRequest(
+        "developer", "task-effort", "parent-effort", "hello",
+        extra_body={"output_config": {"effort": "medium"}},
     )
-    assert client.completions.kwargs["extra_body"] == {
-        "output_config": {"effort": "medium"}
-    }
+    # Even a correctly shaped effort request cannot buy Anthropic inference.
+    _validated_inputs(request, route)
+    client = FakeClient()
+    with pytest.raises(ProviderAccessError, match="retired"):
+        await execute_chat(request, route, client_factory=lambda _: client,
+                           admission=ModelAdmissionController())
+    assert client.completions.kwargs is None
 
 
 @pytest.mark.asyncio

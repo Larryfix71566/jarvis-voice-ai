@@ -53,9 +53,9 @@ def test_actual_app_worker_preserves_stable_host_parent(bridge,monkeypatch):
     monkeypatch.setenv('JARVIS_MODEL_ROUTING_ENABLED','1')
     monkeypatch.setenv('ANTHROPIC_API_KEY','synthetic-unused-key')
     monkeypatch.setenv('JARVIS_MODEL_PREFERENCES_ENABLED','0')
-    selected=ResolvedModelRoute('app_builder','claude-opus','fixture-model','openai','',
+    selected=ResolvedModelRoute('app_builder','claude-opus','fixture-model','fixture_gateway','',
         AccessRoute('direct_api','openai_compatible','provider_api',None,'approved_external',capabilities=('text','tools')),
-        None,'openai/fixture-model','interactive')
+        None,'fixture_gateway/fixture-model','interactive')
     monkeypatch.setattr(ua,'resolve_model_route_checked',lambda *args,**kwargs:selected)
     workspace=AppWorkspace('public-fixture',github_client=SimpleNamespace(token='synthetic-unused'))
     monkeypatch.setattr(bridge.admin,'AppWorkspace',lambda app:workspace)

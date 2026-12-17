@@ -1,11 +1,13 @@
 """Saved selections are live per-run snapshots, with no provider calls."""
 import asyncio
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from jarvis.agents.base import SubAgent
 from jarvis.bot.sensitive_turn import SensitiveTurn, current_sensitive_turn
+from jarvis.db import get_conn, run_migrations
 from jarvis.model_preferences import confirm_preference, stage_preference
 from jarvis.model_routing import AccessRoute, ResolvedModelRoute, WorkloadLimits
 
@@ -26,7 +28,12 @@ class Recorder:
 
 @pytest.fixture
 def setup_routes(tmp_path, monkeypatch):
-    monkeypatch.setenv("JARVIS_DB_PATH", str(tmp_path / "preferences.db"))
+    # A background reader can open the process-wide path as soon as it
+    # becomes visible. Finish WAL setup and migrations before publishing it.
+    preferences = tmp_path / "preferences.db"
+    with closing(get_conn(preferences)) as db:
+        run_migrations(db)
+    monkeypatch.setenv("JARVIS_DB_PATH", str(preferences))
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "1")
     monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-key-before")
