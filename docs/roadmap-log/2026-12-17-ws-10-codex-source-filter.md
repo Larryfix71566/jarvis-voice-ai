@@ -2,7 +2,7 @@
 date: 2026-12-17
 system: codex
 rows: [WS-10]
-prs: []
+prs: [549]
 ---
 
 # WS-10 · Offline privacy and source trial
