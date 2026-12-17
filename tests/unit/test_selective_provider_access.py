@@ -246,9 +246,9 @@ def test_saygm_confidential_catalog_route_retains_source_floor(monkeypatch):
     from jarvis.model_routing import resolve_model_route
     from jarvis.saygm import parse_catalog
     monkeypatch.setenv('SAYGM_API_KEY','synthetic')
-    catalog = parse_catalog({'data':[{'id':'claude-sonnet-5-TEE','tier':'confidential',
+    catalog = parse_catalog({'data':[{'id':'x-ai/grok-4.6-TEE','tier':'confidential',
         'api_shapes':['chat.completions']}]})
-    r = resolve_model_route('memory',explicit_route='saygm',saygm_model=catalog[0])
+    r = resolve_model_route('memory',explicit_profile='or-grok-4.6',explicit_route='saygm',saygm_model=catalog[0])
     require_route_access('saygm',provider=r.provider,base_url=r.base_url,resolved=True)
     args = {'model':r.model,'messages':[]}
     with validated_api_request(r,DataPolicy('confidential','synthetic'),args):
@@ -257,10 +257,10 @@ def test_saygm_confidential_catalog_route_retains_source_floor(monkeypatch):
         with validated_api_request(r,DataPolicy('local_only','synthetic'),args):
             pytest.fail('local-only source admitted')
     with pytest.raises(ModelRouteError):
-        resolve_model_route('memory',explicit_route='saygm')
+        resolve_model_route('memory',explicit_profile='or-grok-4.6',explicit_route='saygm')
     monkeypatch.delenv('SAYGM_API_KEY')
     with pytest.raises(ModelRouteError,match='requires SAYGM_API_KEY'):
-        resolve_model_route('memory',explicit_route='saygm',saygm_model=catalog[0])
+        resolve_model_route('memory',explicit_profile='or-grok-4.6',explicit_route='saygm',saygm_model=catalog[0])
 
 
 @pytest.mark.parametrize('provider,url', [

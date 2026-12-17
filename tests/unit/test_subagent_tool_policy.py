@@ -29,7 +29,7 @@ def routed(registry, *, private=False, limits=WorkloadLimits()):
         [("tool", "fake_tool", {}), ("text", "completed")], registry=registry,
     )
     subject._resolved_route = ResolvedModelRoute(
-        "scheduler", "fixture", "fixture", "local" if private else "openai", "",
+        "scheduler", "fixture", "fixture", "local" if private else "fixture_gateway", "",
         AccessRoute("local" if private else "direct_api", "openai_compatible",
                     "local" if private else "provider_api", None,
                     "confidential" if private else "approved_external"),

@@ -22,9 +22,9 @@ def test_saygm_route_uses_saygm_credential_and_endpoint(monkeypatch):
     from jarvis.saygm import parse_catalog
     monkeypatch.setenv("SAYGM_API_KEY", "gm-key")
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: parse_catalog({"data": [{
-        "id": "claude-fable-5", "tier": "frontier", "api_shapes": ["chat.completions"],
+        "id": "x-ai/grok-4.6", "tier": "frontier", "api_shapes": ["chat.completions"],
     }]}))
-    route = resolve_model_route_checked("planning", explicit_route="saygm")
+    route = resolve_model_route_checked("planning", explicit_profile="or-grok-4.6", explicit_route="saygm")
     assert route.base_url == "https://api.saygm.com/v1"
     assert route.api_key_env == "SAYGM_API_KEY"
     assert route.route.adapter == "saygm_gateway"

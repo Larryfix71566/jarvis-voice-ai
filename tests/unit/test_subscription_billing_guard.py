@@ -1,0 +1,135 @@
+"""Offline refusal checks. All credentials and transports are synthetic."""
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from jarvis import llm_client, model_routing as routing
+from jarvis.model_execution import execute_chat
+from jarvis.provider_access import ProviderAccessError
+
+URL = "https://openrouter.ai/api/v1"
+
+
+@pytest.fixture(autouse=True)
+def legacy(monkeypatch):
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "legacy")
+    monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "0")
+
+
+@pytest.mark.parametrize("route", ["saygm", "direct_api"])
+def test_legacy_rejects_paid_fallback(route):
+    config = routing.load_access_config()
+    config["workloads"]["planning"]["fallback_routes"] = [route]
+    with pytest.raises(routing.ModelRouteError, match="fallback"):
+        routing.resolve_policy("planning", access_config=config)
+
+
+@pytest.mark.parametrize("vendor", [" KIMI ", "moonshotai", "claude", "codex", "openai "])
+@pytest.mark.parametrize("field", ["model", "provider"])
+def test_vendor_aliases_rejected_before_construction(monkeypatch, vendor, field):
+    constructor = Mock(side_effect=AssertionError("unexpected SDK construction"))
+    monkeypatch.setattr(llm_client.openai, "OpenAI", constructor)
+    value = vendor + "/example" if field == "model" else vendor
+    with pytest.raises(ProviderAccessError, match="retired"):
+        llm_client.make_sync_client(api_key="fixture", base_url=URL, **{field: value})
+    constructor.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [
+    {"model": "anthropic/other"}, {"models": ["openai/o3"]},
+    {"route": "fallback"}, {"provider": {"allow_fallbacks": True}},
+])
+def test_extra_body_cannot_override_checked_destination(monkeypatch, extra):
+    create = Mock(side_effect=AssertionError("unexpected transport"))
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(llm_client.openai, "OpenAI", lambda **_: sdk)
+    client = llm_client.make_sync_client(api_key="fixture", base_url=URL)
+    with pytest.raises(ProviderAccessError):
+        client.chat.completions.create(model="x-ai/fixture", messages=[], extra_body=extra)
+    create.assert_not_called()
+
+
+def test_legacy_redirect_disabled_and_rechecked():
+    client = llm_client.make_sync_client(api_key="fixture", base_url=URL)
+    try:
+        assert not client._client.follow_redirects
+        client._client.follow_redirects = True
+        with pytest.raises(ProviderAccessError, match="redirect"):
+            llm_client._require_safe_api_transport(client)
+    finally:
+        client.close()
+
+
+def paid():
+    return routing.resolve_model_route(
+        "developer", explicit_profile="or-grok-4.6", explicit_route="direct_api",
+        environ={"OPENROUTER_API_KEY": "synthetic"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [
+    {"model": "openai/retired"}, {"identity": "anthropic/retired"},
+    {"provider": "moonshot"}, {"base_url": "https://api.deepseek.com/v1"},
+])
+async def test_injected_transport_rechecked_before_admission(changes):
+    factory = Mock(side_effect=AssertionError("unexpected injected client"))
+    with pytest.raises(ProviderAccessError, match="retired"):
+        await execute_chat(None, replace(paid(), **changes), client_factory=factory)
+    factory.assert_not_called()
+
+
+def test_resolved_profile_is_refused_before_api_key_lookup(monkeypatch):
+    profile = dict(routing._load_model_registry()["profiles"]["or-grok-4.6"])
+    profile.update(identity="moonshotai/test", model="alias")
+    route = routing._route_for_profile(profile, "direct_api")
+    policy = routing.resolve_policy("developer", explicit_profile="or-grok-4.6",
+                                    explicit_route="direct_api")
+    with pytest.raises(routing.ModelRouteError, match="retired"):
+        routing._resolved_route(policy, profile, route, {})
+
+
+def test_unavailable_subscription_cannot_become_paid_member(monkeypatch):
+    config = routing.load_access_config()
+    profile = dict(routing._load_model_registry()["profiles"]["claude-sonnet-5-5"])
+    profile.update(api_key_env="FAKE_KEY", base_url=URL)
+    monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "0")
+    assert routing.preferred_member_route(profile, config["routes"]) is None
+    monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "1")
+    assert routing.preferred_member_route(profile, config["routes"]) == "subscription"
+
+
+@pytest.mark.parametrize("profile", ["claude-sonnet-5", "claude-opus", "codex-subscription"])
+def test_retired_gateway_model_refused_before_catalog_and_key(monkeypatch, profile):
+    fetch = Mock(side_effect=AssertionError("unexpected catalog request"))
+    monkeypatch.setattr("jarvis.saygm.fetch_catalog", fetch)
+    with pytest.raises(routing.ModelRouteError, match="retired"):
+        routing.resolve_model_route_checked("memory", explicit_route="saygm",
+                                            explicit_profile=profile, environ={})
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["legacy", "direct_apis_disabled", "subscription_only"])
+@pytest.mark.parametrize("model", ["claude-sonnet-5-TEE", "gpt-5", "deepseek-v3", "kimi-k2"])
+def test_no_bare_vendor_models_on_gateways(monkeypatch, mode, model):
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+    ctor = Mock(side_effect=AssertionError("unexpected constructor"))
+    monkeypatch.setattr(llm_client.openai, "AsyncOpenAI", ctor)
+    with pytest.raises(ProviderAccessError):
+        llm_client.make_async_client(api_key="fixture", base_url=URL, model=model)
+    ctor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_catalog_cannot_route_unrelated_slug_to_retired_upstream():
+    selected = paid()
+    rewritten = replace(selected, route=replace(selected.route, upstream_provider="anthropic"))
+    with pytest.raises(ProviderAccessError, match="retired"):
+        await execute_chat(None, rewritten, client_factory=Mock(side_effect=AssertionError))
+
+
+def test_automatic_gateway_selection_refused():
+    with pytest.raises(ProviderAccessError):
+        llm_client.make_sync_client(api_key="fixture", base_url=URL, model="openrouter/auto")

@@ -889,7 +889,8 @@ async def execute_chat(request: ModelExecutionRequest,
     # policy, even if the route was resolved before retirement was selected.
     from jarvis.provider_access import require_route_access, validated_api_request
     require_route_access(resolved.route.name, provider=resolved.provider,
-                         base_url=resolved.base_url, resolved=True)
+                         base_url=resolved.base_url, model=resolved.model,
+                         identity=resolved.identity, upstream=resolved.route.upstream_provider, resolved=True)
     started_at = time.monotonic()
     budget_started_at = time.time()
     if task_budget is not None and child_budget is not None:

@@ -154,7 +154,7 @@ def test_catalog_wait_releases_writer_and_rechecks_afterward(monkeypatch,during_
     import sqlite3,os
     monkeypatch.setenv("SAYGM_API_KEY","synthetic-key")
     monkeypatch.setattr("jarvis.saygm.fetch_catalog",lambda **kw:_confidential_catalog())
-    d=P.stage_preference("memory","claude-sonnet-5","saygm","confidential")
+    d=P.stage_preference("memory","or-grok-4.6","saygm","confidential")
     checks=[]; original=P.inspect_route_choice
     def catalog(**kwargs):
         # Real independent SQLite writer succeeds while fake network validation
