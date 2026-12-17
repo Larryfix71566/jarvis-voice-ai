@@ -198,6 +198,8 @@ class TestPlannerFailover:
             service, config_path=service.repo_root / "config/upgrade_agent.yaml",
             client_factory=lambda: object(),
         )
+        # Exercise the timeout on an eligible synthetic gateway.
+        monkeypatch.setitem(agent.cfg, "model", "fixture/alpha")
         import openai
         original = openai.OpenAI
         openai.OpenAI = FakeOpenAI
