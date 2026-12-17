@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-05]
-prs: []
+prs: [547]
 ---
 
 # WS-05 · Isolate the non-live test process from reminder polling
