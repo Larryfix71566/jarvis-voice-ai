@@ -922,7 +922,7 @@ Sources: [subscription-isolation plan SR-1…SR-6 and completion criteria](docs/
 - **Implemented by:** Codex
 - **Remaining work / acceptance:** Codex; live account checks as required
 - **Model version:** not recorded; do not infer from system name.
-- **Where:** main (`539f8f6`)
+- **Where:** main (`539f8f6`). P0 remote development qualification evidence only (Larry, 2026-12-15): `codex/ws02-p0-qualification-20261215` into `main` under §0 rules 13 and 16. No runtime or activation scope.
 - **Plan:** `docs/plans/MORTIMER_SUBSCRIPTION_RUNTIME_ISOLATION_PLAN_2026-09-25.md`
 - **Scope:** `jarvis/subscription.py`
 - **Next step:** Run the installed-runtime capability, provider, billing and isolation checks in the WS-02 plan; an authenticated text probe alone does not close them.
