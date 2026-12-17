@@ -239,6 +239,7 @@ alter the routing candidate shortlist or WS-44 speech ownership.
 | Parakeet Ultra | Fast local comparator, subject to verified local artifact and license. |
 | `CohereLabs/cohere-transcribe-2.0-nano` (450M) | Priority low-latency candidate; start with a reviewed 4-bit MLX conversion. |
 | `CohereLabs/cohere-transcribe-2.0` (2B, benchmark label Large) | Noise/accuracy challenger; start with a reviewed 4-bit MLX conversion. |
+| `voxnexusai/VoxNexus-ASR-en-24M-v1` (24M) | High-priority native-streaming challenger to Nano; reviewed INT8 ONNX export, sherpa-onnx CPU path initially. |
 
 **Evidence for intake, not adoption:** [Cohere's December 7 release](https://docs.cohere.com/v2/changelog/transcribe-2),
 [Nano model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
@@ -271,8 +272,9 @@ evaluation protocol, with the proposed final inventory of 100 synthetic cases
 (20 routine, 20 names/numbers/arguments, 20 noise/accent, 15 pauses/corrections/
 multi-intent, 10 silence/clarification, 10 interruption/failure, 5 private-route
 cases). Five paired repetitions across at least three windows yield at most
-2,500 final case trials if all five variants qualify; screening may eliminate
-variants and extra safety stress is separate. Freeze exact artifacts, settings,
+3,000 final case trials if all six variants qualify (expanded by Larry's
+December 11 VoxNexus intake below); screening may eliminate variants and extra
+safety stress is separate. Freeze exact artifacts, settings,
 oracles, split and resource caps before runs. Record WER, false activations,
 critical slot/tool/argument errors, abstention, endpoint and ASR timings,
 first useful audible playback p50/p95, interruption stop, cold/warm memory,
@@ -287,6 +289,72 @@ no new paid routes. Retain raw traces and distinguish failure from unavailable
 or inconclusive. Report qualifying evidence through WS-13; adoption requires
 Larry's separate decision. No test execution, setup or deployment authorized
 by this amendment.
+
+#### ASR candidate intake: VoxNexus native streaming (2026-12-11)
+
+Larry requested adding the December 11 Model Watch candidate to existing testing.
+The sixth comparator above is a high-priority challenger to the segmented
+Cohere Nano path, not an approved replacement or a second harness. Keep the
+other five comparator roles and all existing gates; the expanded trial ceiling
+above supersedes only the previous five-variant count.
+
+**Evidence for intake, not adoption.** The [December 9 technical report](https://arxiv.org/abs/2612.14803)
+and [Open VN benchmark code and results](https://github.com/VoxNexusAI/voxnexus-asr-bench)
+describe a 24M English Zipformer transducer with streaming and offline modes.
+The first-party Open VN English macro WER across 27 components is 13.09% in
+0.96-second streaming mode and 11.81% offline. These are different decoding
+conditions; neither is a measured comparison with Cohere on Mortimer. The
+published ONNX exports are approximately 91 MB-class FP32 and 26 MB-class INT8;
+confirm exact bytes and hashes at acquisition. File size is not resident or
+peak combined memory. Phone throughput, including the open-runtime results,
+does not establish Mac speech-end-to-playback latency. Do not attribute the
+unreleased proprietary engine's performance to the ONNX export. The
+[model card](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1)
+was not accessible during this amendment's source recheck; confirm the actual
+model-weight license, access terms, revision and artifact manifest before any
+separately authorized acquisition. Benchmark code licensing does not establish
+model-weight licensing.
+
+**Bounded variant design.** Evaluate the released INT8 streaming export through
+a reviewed local sherpa-onnx build, using the watch's reported 2.0.2 reference
+and 2.0.4 compatibility candidate only if their exact macOS ARM64 builds and
+model compatibility are verified. Select and freeze one eligible runtime in
+development before screening/held-out runs; any further runtime or offline
+FP32/INT8 ablation is separately labeled and budgeted, not silently counted as
+a seventh finalist. Record the encoder/decoder/joiner and token artifacts,
+hashes, CPU thread count, audio rate, chunk/lookahead, endpoint policy and
+runtime dependencies. Require offline inference after acquisition and local
+network/sink isolation. Model-card terms or compatibility unresolved means
+blocked, not permission to bypass access restrictions.
+
+Test the released 960 ms chunk configuration first. Measure first partial,
+last revision, endpoint-to-final and acoustic-end-to-final delay, including
+the reference adapter's reported trailing-silence flush (verify the actual
+implementation; distinguish synthetic padding from real waiting), lost final
+words, premature endpoint, false activation, pauses, corrections, reconnect,
+barge-in, cancellation, stale callbacks and any transcript-driven duplicate
+or early tool action. No action from provisional text. Smaller chunks or
+altered endpointing are development-only ablations where supported; freeze
+settings before held-out tests and preserve hands-free behavior.
+
+Reuse the preceding 100-case held-out corpus and existing separate development
+and screening sets; include noisy/far-field speech, accents, names, numbers,
+negation, corrections, ambiguous/multi-intent requests, malformed arguments,
+silence and synthetic private-route/failure tests. Keep the selected local
+Jarvis TTS, router, decision interface, fixture state and initial turn policy
+fixed. Compare the paired exact intent/tool/argument and final-state oracles
+as well as WER. Measure p50/p95 useful audible playback, legacy backend
+latency separately, interruption stop, CPU/GPU utilization, combined peak
+memory/cache/swap/thermal and sustained concurrent local ASR/router/TTS load.
+The CPU-headroom advantage is a hypothesis, not a measured result. Use the
+same existing approved backend targets and separately proposed playback
+targets, material-gain and non-inferiority criteria, and applicable three-day
+observation. Stop for private egress, unauthorized/critical misroutes,
+premature actions, unsupported runtime or unacceptable resource pressure.
+Retain raw paired timing/error traces and uncertainty; report retain/incumbent,
+inconclusive, blocked or candidate for separately approved adoption honestly.
+No model download, installation, benchmark run, configuration change or
+deployment is authorized by this documentation amendment.
 
 ### 3.3 Jev — ON HOLD
 
@@ -1056,6 +1124,23 @@ check only. This block is not spoken; changing that needs its own plan change.
   block equals the same fix's figure in the lines under it; the block is
   readable at the narrowest supported Mac window and at large text; and
   card, brief, dashboard and replay still agree on one fix.
+
+### 3.5 On-device transcription on the chosen Mac
+
+**Outcome.** In local listening mode the microphone feeds a recognizer on the Mac. Mortimer finalizes each utterance locally, classifies its transcript, then admits eligible text to the existing reasoning route. Private or unknown text follows the existing local handling or refusal. The user can see where hearing, thinking and speaking each run. Local hearing can ship with the current reasoning route and local voice on a qualified Mac.
+
+**Starting point.** On installed `next` commit `0d8449b6`, `jarvis/bot/pipeline.py` constructs Deepgram Flux directly. Local Kokoro already speaks the reply. WS-27 fixture preparation in [#522](https://github.com/Larryfix71566/jarvis-voice-ai/pull/522) provides development prompts and a paired trial schedule. A later implementer should pin the current commit and inspect the live audio transport, provider construction, settings, turn strategies and route labels before editing. The [T3 local voice plan](MORTIMER_LOCAL_VOICE_AND_MINI_PLAN.md) supplies the turn-order, pause and latency criteria; [release closure §10](MORTIMER_RELEASE_CLOSURE_PLAN.md#10-program-sequence-from-2026-11-29-ws-44) supplies the current speech architecture. Apply the chosen-host qualification in roadmap §5.1.
+
+| Order and owner | Implementation and handoff | Evidence needed to advance |
+|---|---|---|
+| 1. Establish the baseline · WS-27 and WS-41 | Record the Mac, OS, app and backend identities, actual speech input and output routes, model versions and selected voice. Identify every recipient of audio before transcription, including WebRTC peers, signal/relay paths, diagnostics and any subprocess. Agree the comparison set, asset access, trial cap and budget with Larry. | A reproducible baseline, synthetic inputs, expected intents and arguments, and an inventory of which processes can receive audio. Use an eligible cloud baseline only with approved synthetic audio. |
+| 2. Select the recognizer · WS-27 | Start with pinned local Whisper as the reference and Cohere Transcribe 2 Nano as the first challenger. Apply the existing screening and finalist procedure in §3.2.1, including its remaining comparators. Use the approved variants and cap at dispatch. Keep the router, local TTS voice and corpus fixed. Record acquisition source, license, artifact digests and offline loading procedure. | Paired dev, screening and held-out results, with errors on names, numbers, negation and corrections; latency from end of speech to useful audible playback; memory, swap and thermal load. Return a qualifying model and exact settings, or record why none qualified. |
+| 3. Integrate local capture and turn detection · WS-43/44 with WS-01 | Put the cloud/local choice before the first microphone frame can leave the native app or trusted local backend. Constrain the local audio hop to the chosen Mac, including reconnects. Load the selected model and endpoint detector from pinned assets. Keep incompatible inference dependencies out of the bot environment. Bind interim and final events to the active session and turn; only the final can advance a request. Cancel pending recognition and discard late finals on interruption, disconnect or mode change. | Replay the same turn through the normal app entry point. Verify a pause within a sentence, correction, silence, echo, fast successive turns, mute, push-to-talk and interruption. One final per completed turn; cancelled or interim text triggers zero tools. |
+| 4. Enforce privacy and truthful status · WS-01/05 with WS-42/44 | Classify the final text before any provider call. Keep existing source, approval and private-context rules. Surface the effective recognizer and locality separately from reasoning and TTS. A missing or corrupt model, startup race, overload or worker crash must stop local listening, show the reason and offer typing. Restoring service requires a fresh session binding. | Tests observe zero attempts to open a cloud speech connection during local mode, including failure and recovery. A synthetic private canary stays out of provider payloads, logs and telemetry; an eligible public control may use the authorized text route. A model failure cannot silently activate Deepgram. |
+| 5. Qualify the installed Mac · WS-27 and WS-43/44 | Preinstall verified assets. With external networking blocked and loopback available, speak a novel phrase and verify the transcript locally. Repeat with networking available and observe outbound traffic from the app, bot, recognizer and descendants, including DNS and relay use. Isolate the hearing-only test from the permitted cloud-text control. Exercise wake, restart, reconnect, unavailable assets and combined ASR/router/TTS load. | Save content-free network evidence, negative controls that demonstrate observation works, exact source/configuration/model and installed app hashes, and route labels. Meet the existing T3 median VAD-stop to first-audio bound (baseline + 150 ms), WS-27 quality/load criteria, and spoken harness interruption limit (≤1.5 s **and** a completed interrupting turn). Repeat the chosen-host three-day reliability observation. |
+| 6. Pilot and roll back · release owner and Larry | Package the approved model, validated settings and user-facing hearing status with the candidate. Reserve any new shared configuration in roadmap §3 before implementation. Record the exact installed artifact and settings used for acceptance. Pilot with the current Mac microphone and playback devices. | Larry reviews the results and decides rollout. Rehearse recovery with a missing asset and a failed upgrade. Restore the last verified local package or offer typing. Any return to cloud listening requires an explicit, disclosed operator choice before capture resumes. |
+
+**Handoff after each phase.** Record the exact revision, settings, checks run, measurements, failures and next owner in the existing workstream evidence. For a failed privacy or turn-order check, stop promotion at that phase and retain the failing fixture. Setup, model acquisition, paid evaluation and activation follow the existing dispatch and spend decisions. WS-29 keeps its own release-acceptance and dispatch gate.
 
 ## 4. Durable task, evidence and proactive follow-through contract
 
