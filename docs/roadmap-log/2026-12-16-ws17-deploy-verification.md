@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-17]
-prs: []
+prs: [535]
 ---
 
 # Isolated release verification
