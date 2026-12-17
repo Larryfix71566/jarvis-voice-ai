@@ -210,7 +210,7 @@ def test_route_aware_classifier_uses_shared_execution_boundary_and_confidential_
 
 def test_route_aware_classifier_rejects_approved_external_for_confidential_memory():
     route = ResolvedModelRoute(
-        workload="memory", profile_name="test", model="test-model", provider="anthropic",
+        workload="memory", profile_name="test", model="test-model", provider="fixture_gateway",
         base_url="https://example.invalid", route=AccessRoute(
             name="direct_api", adapter="openai_compatible", billing="test",
             credential_env=None, privacy="approved_external", capabilities=("text",),

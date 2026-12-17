@@ -83,7 +83,8 @@ private struct VoiceWaveClientBridge: View {
         VoiceWaveAnimation(voiceState: voiceState, stageCenterX: stageCenterX,
             wakePulse: wakePulse, needsYou: needsYou, presentation: presentation,
             reduceMotion: reduceMotion, reduceTransparency: reduceTransparency,
-            micEnabled: { client.micEnabled }, setMicEnabled: { client.setMicEnabled($0) })
+            micEnabled: { client.micEnabled }, setMicEnabled: { client.setMicEnabled($0) },
+            finishHold: { client.finishPushToTalk() })
             // One element that names the mic action; the outer ignore would
             // otherwise hide the button trait and action set inside.
             .accessibilityElement(children: .ignore)
@@ -113,6 +114,7 @@ struct VoiceWaveAnimation: View {
     @State private var holdTask: Task<Void, Never>?
     var micEnabled: (() -> Bool)?
     var setMicEnabled: ((Bool) -> Void)?
+    var finishHold: (() -> Void)? = nil
 
     var body: some View {
         Group {
@@ -170,7 +172,7 @@ struct VoiceWaveAnimation: View {
         holdTask?.cancel()
         holdTask = nil
         if let restore = pushToTalk.finish() {
-            setMicEnabled?(restore)
+            if !restore, let finishHold { finishHold() } else { setMicEnabled?(restore) }
         } else {
             toggleMic()
         }

@@ -25,7 +25,6 @@ import httpx
 from jarvis.usage_ledger import ApiCompletionMetadata, provider_from_base_url
 from jarvis.provider_access import (
     ProviderAccessError, require_api_access, require_api_request, require_not_retired,
-    selective_api_policy,
 )
 
 
@@ -40,7 +39,7 @@ def _instrument_completion(client: Any, provider: str, *, asynchronous: bool, ba
     """
     completions = getattr(getattr(client, "chat", None), "completions", None)
     create = getattr(completions, "create", None)
-    if not callable(create) or getattr(create, "_mortimer_measured", False):
+    if not callable(create) or getattr(create, "_mortimer_measured", False) is True:
         return client
     route = "saygm" if provider == "saygm" else "direct_api"
     billing = "saygm_credit" if provider == "saygm" else "provider_api"
@@ -84,23 +83,21 @@ def _instrument_completion(client: Any, provider: str, *, asynchronous: bool, ba
     try:
         completions.create = measured
     except (AttributeError, TypeError):
-        pass
+        raise ProviderAccessError("API client cannot enforce the request policy") from None
     return client
 
 
 def _require_safe_api_transport(client: Any) -> None:
-    if not selective_api_policy():
-        return
     transport = getattr(client, "_client", None)
     if isinstance(transport, (httpx.Client, httpx.AsyncClient)) and transport.follow_redirects:
-        raise ProviderAccessError("API transport must not follow redirects under selective retirement")
+        raise ProviderAccessError("API transport must not follow redirects")
 
 
 def _pin_api_transport(client: Any) -> None:
     # The SDK defaults to following redirects. A known gateway must never
     # redirect a credential-bearing request to a retired or unknown provider.
     transport = getattr(client, "_client", None)
-    if selective_api_policy() and isinstance(transport, (httpx.Client, httpx.AsyncClient)):
+    if isinstance(transport, (httpx.Client, httpx.AsyncClient)):
         transport.follow_redirects = False
 
 

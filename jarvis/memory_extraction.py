@@ -78,7 +78,7 @@ from jarvis.memory import (
     scan_memory_content,
     upsert_fact,
 )
-from jarvis.memory_model import make_memory_async_client
+from jarvis.memory_model import MemoryModelUnavailable, make_memory_async_client
 from jarvis.model_execution import (
     ModelContextMessage,
     ModelExecutionRequest,
@@ -703,7 +703,8 @@ async def extract_from_exchange(
             logger.warning(
                 "memory_extraction_unparseable",
             )
-            return {"facts": 0, "observations": 0, "outcomes": [], "promoted": []}
+            return {"facts": 0, "observations": 0, "outcomes": [], "promoted": [],
+                    "error": True, "error_code": "invalid_response"}
 
         outcomes: list[tuple[str, str, str]] = []
         conn = get_conn()
@@ -748,4 +749,6 @@ async def extract_from_exchange(
             "memory_extraction_failed error_type=%s",
             type(exc).__name__,
         )
-        return {"facts": 0, "observations": 0, "outcomes": [], "promoted": [], "error": True}
+        code = "route_unavailable" if isinstance(exc, MemoryModelUnavailable) else "extraction_failed"
+        return {"facts": 0, "observations": 0, "outcomes": [], "promoted": [],
+                "error": True, "error_code": code}

@@ -762,3 +762,51 @@ private extension Data {
         while i < hexString.endIndex { let j = hexString.index(i, offsetBy: 2); append(UInt8(hexString[i..<j], radix: 16)!); i = j }
     }
 }
+
+extension NativeAudioTransportTests {
+    func testLocalHearingRequiresLoopbackAndFreshReadinessBeforeCapture() async throws {
+        var local = config
+        local.hearingProvider = "local"
+        local.botURL = URL(string: "http://example.com:7860")!
+        local.token = "test"
+        XCTAssertThrowsError(try local.validate())
+        local.botURL = config.botURL
+        let transport = makeTransport()
+        try await transport.connect(config: local)
+        let socket = sockets[0]
+        XCTAssertEqual(socket.request.value(forHTTPHeaderField: "X-Mortimer-Hearing"), "local-v1")
+        func speak(_ index: Int) {
+            audios[index].onCapturedPCM?(Data([1, 2]), AudioLevelSample(rms: 0.1, hostTime: mach_absolute_time()))
+        }
+        speak(0)
+        transport.setMicEnabled(true)
+        XCTAssertTrue(socket.sent.isEmpty)
+        let json = Data(#"{"type":"server-message","label":"rtvi-ai","data":{"type":"voice/routes","capture":"local-v1","hearing":{"where":"local","on_this_mac":true}}}"#.utf8)
+        socket.onMessage?(PipecatFrameCodec.encodeMessage(json: json))
+        transport.setMicEnabled(true)
+        speak(0)
+        transport.changeMic(false, finishing: true)
+        XCTAssertEqual(socket.sent, [Data(hexString: "4d48310000000000000000000102"),
+                                     Data(hexString: "4d4831020000000000000001")])
+        transport.setMicEnabled(true)
+        transport.setMicEnabled(false)
+        XCTAssertEqual(socket.sent.last, Data(hexString: "4d4831010000000000000002"))
+        transport.setMicEnabled(true)
+        speak(0)
+        audios[0].onCapturedPCM?(Data([1, 2]), AudioLevelSample(rms: 0.1, hostTime: mach_absolute_time() + 1_000_000_000))
+        transport.setMicEnabled(true)
+        XCTAssertEqual(socket.sent.suffix(2).map { $0[3] }, [1, 0], "gap cancels the partial turn")
+        let lost = Data(#"{"type":"server-message","label":"rtvi-ai","data":{"type":"voice/routes"}}"#.utf8)
+        socket.onMessage?(PipecatFrameCodec.encodeMessage(json: lost))
+        let count = socket.sent.count
+        speak(0)
+        transport.setMicEnabled(false)
+        XCTAssertEqual(socket.sent.count, count)
+        try await transport.connect(config: local)
+        transport.setMicEnabled(true)
+        speak(1)
+        transport.setMicEnabled(false)
+        XCTAssertTrue(sockets[1].sent.isEmpty)
+        await transport.disconnect()
+    }
+}

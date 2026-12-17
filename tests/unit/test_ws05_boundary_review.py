@@ -32,7 +32,7 @@ def isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "0")
     monkeypatch.setenv("JARVIS_WORKFLOWS_ENABLED", "0")
     monkeypatch.setattr(usage_ledger, "load_price_map", lambda: {"models": {
-        "openai/review-model": {"input_per_m": 1, "output_per_m": 1,
+        "fixture_gateway/review-model": {"input_per_m": 1, "output_per_m": 1,
                                 "cache_write_mult": 1, "cache_read_mult": 1},
         "anthropic/claude-review-model": {"input_per_m": 1, "output_per_m": 1,
                                            "cache_write_mult": 1.25, "cache_read_mult": .1},
@@ -46,7 +46,7 @@ def isolation(tmp_path, monkeypatch):
 
 def route(limits=WorkloadLimits(), *, native=False, anthropic=False):
     model = "claude-review-model" if anthropic else "review-model"
-    provider = "subscription" if native else "anthropic" if anthropic else "openai"
+    provider = "subscription" if native else "anthropic" if anthropic else "fixture_gateway"
     access = AccessRoute(
         "subscription" if native else "direct_api",
         "subscription_runtime" if native else "openai_compatible",

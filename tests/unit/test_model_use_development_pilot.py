@@ -1052,7 +1052,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
             path = Path(os.environ['JARVIS_UPGRADE_MODELS'])
             registry = json.loads(path.read_bytes())
             selected = next(row for row in registry['profiles'] if row['name'] == 'frontier-one')
-            selected.update(model='causally-substituted-model', identity='openai/causally-substituted-model')
+            selected.update(model='causally-substituted-model', identity='fixture_gateway/causally-substituted-model')
             path.write_text(json.dumps(registry))
             return await original_owned_upgrade(*args, **kwargs)
         monkeypatch.setattr(pilot, 'run_owned_upgrade', replace_registry_and_run)
@@ -1061,11 +1061,11 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
         async def unavailable_preparation(*args, **kwargs):
             # Real checked route preparation fails before assigning a run
             # snapshot; successful preflight must not become a verified flag.
-            key = os.environ.pop('OPENAI_API_KEY')
+            key = os.environ.pop('FIXTURE_API_KEY')
             try:
                 return await original_owned_upgrade(*args, **kwargs)
             finally:
-                os.environ['OPENAI_API_KEY'] = key
+                os.environ['FIXTURE_API_KEY'] = key
         monkeypatch.setattr(pilot, 'run_owned_upgrade', unavailable_preparation)
     if scenario == 'cleanup_false':
         original_cleanup = pilot._cleanup
@@ -1086,7 +1086,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
     if scenario == 'registry_model_drift':
         assert clients == [] and requests == []
         assert report['reason'] == 'pilot_model_contract_changed' and not report['substrate_passed']
-        assert report['selection']['model'] == 'frontier-one' and report['selection']['identity'] == 'openai/frontier-one'
+        assert report['selection']['model'] == 'frontier-one' and report['selection']['identity'] == 'fixture_gateway/frontier-one'
         assert 'actual_selection_verified' not in report
         assert report['cleanup'] == {'verified': True, 'owned_tasks': []}
         # The public fresh entry must also preserve the honest failed inner
@@ -1094,7 +1094,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
         path = Path(os.environ['JARVIS_UPGRADE_MODELS'])
         registry = json.loads(path.read_bytes())
         selected = next(row for row in registry['profiles'] if row['name'] == 'frontier-one')
-        selected.update(model='frontier-one', identity='openai/frontier-one')
+        selected.update(model='frontier-one', identity='fixture_gateway/frontier-one')
         path.write_text(json.dumps(registry))
         original_subprocess = pilot.subprocess.run
         def deliver_inner_receipt(command, **kwargs):

@@ -6,6 +6,7 @@ private let configLog = Logger(subsystem: "com.mortimer.jarviskit", category: "c
 /// K5: one base URL per service, resolved in ONE place. Also the home for
 /// K1's client-side bearer token.
 public struct JarvisConfig: Sendable, Equatable {
+    public var hearingProvider = "deepgram"
     public var botURL: URL        // default http://127.0.0.1:7860   (JARVIS_BOT_URL)
     public var adminURL: URL      // default http://127.0.0.1:7861   (JARVIS_ADMIN_URL)
     public var wakeWordURL: URL   // default ws://127.0.0.1:7862/ws  (JARVIS_WAKEWORD_URL)
@@ -62,13 +63,16 @@ public struct JarvisConfig: Sendable, Equatable {
         let defForce = UserDefaults.standard.object(forKey: "JARVIS_FORCE_WEBRTC") == nil
             ? "absent" : String(UserDefaults.standard.bool(forKey: "JARVIS_FORCE_WEBRTC"))
         configLog.notice("JARVIS_FORCE_WEBRTC: environment \(rawForce, privacy: .public), UserDefaults \(defForce, privacy: .public) -> resolved \(JarvisFlags.forceWebRTC, privacy: .public)")
-        return JarvisConfig(
+        var result = JarvisConfig(
             botURL: bot,
             adminURL: url("JARVIS_ADMIN_URL", "http://127.0.0.1:7861"),
             wakeWordURL: url("JARVIS_WAKEWORD_URL", "ws://127.0.0.1:7862/ws"),
             costsURL: url("JARVIS_COSTS_URL", "http://127.0.0.1:8487"),
             token: JarvisFlags.authEnabled ? KeychainStore.token(for: bot) : nil
         )
+        result.hearingProvider = ProcessInfo.processInfo.environment["JARVIS_STT_PROVIDER"]
+            ?? UserDefaults.standard.string(forKey: "JARVIS_STT_PROVIDER") ?? "deepgram"
+        return result
     }
 
     /// C2 / review F6 / F19. Called by JarvisClient.connect() BEFORE the
@@ -79,6 +83,10 @@ public struct JarvisConfig: Sendable, Equatable {
     /// no route today, so the refusal keys off token/flag state, not a probe.
     static let loopbackHosts: Set<String> = ["127.0.0.1", "::1", "localhost"]
     public func validate() throws {
+        guard hearingProvider == "deepgram" || (hearingProvider == "local"
+            && botURL.scheme == "http" && botURL.host == "127.0.0.1"
+            && botURL.user == nil && botURL.password == nil && !JarvisFlags.forceWebRTC)
+        else { throw JarvisError.transport("Local hearing requires native audio on 127.0.0.1") }
         func loopback(_ u: URL) -> Bool { (u.host).map(JarvisConfig.loopbackHosts.contains) ?? false }
         for u in [botURL, adminURL, costsURL] where !loopback(u) {
             if token == nil { throw JarvisError.insecureHost(u.absoluteString) }
@@ -165,6 +173,9 @@ public enum JarvisFlags {
 /// UserDefaults-overridable client state is the three URLs and three
 /// flags above.
 public enum JarvisTuning {
+    /// Allow resampler priming jitter but discard a turn on a capture gap.
+    static let localCaptureTolerance: TimeInterval = 0.006
+
     /// Must be well under the server's 3 s staleness window
     /// (connection.py:672); 1 s gives two missed pings of slack.
     public static let keepAliveInterval: TimeInterval = 1.0

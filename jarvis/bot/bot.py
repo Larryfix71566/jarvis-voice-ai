@@ -39,6 +39,8 @@ async def bot(runner_args: RunnerArguments):
             # will attach behind this same audio_in_filter seam when its
             # activation triggers fire (plan §5.0).
             settings = load_settings()
+            if getattr(settings, "jarvis_stt_provider", None) == "local":
+                raise RuntimeError("Local hearing requires native loopback audio")
             audio_filter = build_audio_filter(settings)
             transport = SmallWebRTCTransport(
                 webrtc_connection=runner_args.webrtc_connection,
@@ -52,15 +54,25 @@ async def bot(runner_args: RunnerArguments):
             # MORTIMER_NATIVE_AUDIO_TRANSPORT_PLAN.md D7: the loopback
             # client (MortimerHost on the same Mac) arrives on the runner's
             # /ws-client route with PCM both ways and the app messages on
-            # one socket. Same audio_in_filter seam; the pipeline below the
-            # transport is untouched. SmallWebRTC stays for /api/offer (the
-            # remote/T2 path and JARVIS_FORCE_WEBRTC rollback).
+            # one socket. Local mode accepts only explicitly paired capture.
             settings = load_settings()
-            transport = build_websocket_transport(
-                runner_args.websocket, build_audio_filter(settings))
+            ws = runner_args.websocket
+            hearing = None
+            requested = getattr(ws, "headers", {}).get("x-mortimer-hearing")
+            local = getattr(settings, "jarvis_stt_provider", None) == "local"
+            if local or requested:
+                from jarvis.bot.local_hearing import LocalHearing
+                paired = (local and requested == "local-v1"
+                          and getattr(ws.client, "host", None) == "127.0.0.1")
+                hearing = LocalHearing(settings.jarvis_local_asr_dir, paired,
+                                       getattr(settings, "jarvis_vad_stop_secs", 2.5))
+                transport = build_websocket_transport(ws, hearing=hearing)
+            else:
+                transport = build_websocket_transport(ws, build_audio_filter(settings))
             # No connection object on this transport: client app messages
             # reach the session through this pipeline processor instead.
             client_messages = ClientMessageProcessor()
+            client_messages.local_hearing = hearing
         case _:
             raise RuntimeError("Jarvis supports SmallWebRTC and the plain WebSocket transport only")
     await run_session(

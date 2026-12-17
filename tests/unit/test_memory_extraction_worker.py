@@ -561,7 +561,8 @@ class TestAdmissionApplyRollback:
         assert result["failed"] == 1
         assert "memory_admission_stage_failed stage=apply error_type=RuntimeError" in caplog.text
         assert "injected apply interruption" not in caplog.text
-        assert str(job_id) not in caplog.text
+        # The formatter includes the source line number, which can contain the ID.
+        assert all(str(job_id) not in record.getMessage() for record in caplog.records)
         assert conn.execute(
             "SELECT COUNT(*) FROM memories WHERE key='user.preference.response_style'"
         ).fetchone()[0] == 0

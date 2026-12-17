@@ -38,7 +38,7 @@ async def test_real_loop_forwards_original_host_budget_without_provider_metadata
 
     subject, provider = make_agent([('tool', tool, {}), ('text', 'completed')], name=agent, registry=Registry())
     subject.mcp_servers = [server]
-    subject._resolved_route = ResolvedModelRoute(agent, 'fixture', 'fixture-model', 'openai', '',
+    subject._resolved_route = ResolvedModelRoute(agent, 'fixture', 'fixture-model', 'fixture_gateway', '',
         AccessRoute('direct_api', 'openai_compatible', 'provider_api', None, 'approved_external'),
         None, 'fixture/model', 'interactive', limits=WorkloadLimits(deadline_seconds=30))
     before = time.time()
@@ -60,7 +60,7 @@ async def test_ordinary_classified_tools_keep_their_existing_call_contract():
             return issue_tool_result(execution_scope, '{"ok":true}',
                 DataPolicy('approved_external', 'host-generated-fixture-status'), 'fixture')
     subject, provider = make_agent([('tool', 'fake_tool', {}), ('text', 'completed')], registry=Registry())
-    subject._resolved_route = ResolvedModelRoute('scheduler', 'fixture', 'fixture-model', 'openai', '',
+    subject._resolved_route = ResolvedModelRoute('scheduler', 'fixture', 'fixture-model', 'fixture_gateway', '',
         AccessRoute('direct_api', 'openai_compatible', 'provider_api', None, 'approved_external'),
         None, 'fixture/model', 'interactive')
     token = current_sensitive_turn.set(SensitiveTurn())

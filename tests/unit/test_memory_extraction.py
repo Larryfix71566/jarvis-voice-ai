@@ -479,7 +479,8 @@ class TestExtractFromExchange:
             1,
             client_factory=_factory("not json"),
         )
-        assert result == {"facts": 0, "observations": 0, "outcomes": [], "promoted": []}
+        assert result == {"facts": 0, "observations": 0, "outcomes": [], "promoted": [],
+                          "error": True, "error_code": "invalid_response"}
         assert conn.execute("SELECT COUNT(*) AS n FROM memories").fetchone()["n"] == 0
         assert (
             conn.execute("SELECT COUNT(*) AS n FROM observations").fetchone()["n"]
