@@ -47,16 +47,26 @@ def _encode_json(value: Any, *, label: str, required_type: type) -> str:
     return encoded
 
 
+def exchange_recorded(conn: sqlite3.Connection, **identity: Any) -> bool:
+    """Include terminal jobs. A cursor replay must never resurrect a cancellation."""
+    return conn.execute(
+        "SELECT 1 FROM memory_admission_jobs WHERE idempotency_key=?",
+        (_digest_exchange(**identity),),
+    ).fetchone() is not None
+
+
 def enqueue_exchange(conn: sqlite3.Connection, *, user_id: str,
                      session_id: str, user_turn_id: int,
                      assistant_turn_id: int, policy_version: str,
-                     now_iso: str) -> tuple[int, bool]:
+                     now_iso: str, failure: str | None = None) -> tuple[int, bool]:
     """Persist a finished exchange before a caller advances its cursor.
 
     The source transcript remains canonical; only its IDs are placed in the
     initial job. Both turns must exist, have the expected roles, belong to the
     same session and user, and be in chronological order.
     """
+    if failure not in (None, "route_unavailable", "extraction_failed", "invalid_response", "owner_unavailable"):
+        raise AdmissionJobError("unknown extraction failure")
     if not user_id or not session_id or not policy_version:
         raise AdmissionJobError("user, session and policy identities are required")
     if (isinstance(user_turn_id, bool) or not isinstance(user_turn_id, int)
@@ -84,10 +94,10 @@ def enqueue_exchange(conn: sqlite3.Connection, *, user_id: str,
     cur = conn.execute(
         "INSERT OR IGNORE INTO memory_admission_jobs "
         "(idempotency_key,user_id,session_id,user_turn_id,assistant_turn_id,"
-        "policy_version,stage,status,next_attempt_at,created_at,updated_at) "
-        "VALUES (?,?,?,?,?,?,'extract','pending',?,?,?)",
+        "policy_version,stage,status,next_attempt_at,created_at,updated_at,last_error_code) "
+        "VALUES (?,?,?,?,?,?,'extract','pending',?,?,?,?)",
         (key, user_id, session_id, user_turn_id, assistant_turn_id,
-         policy_version, now_iso, now_iso, now_iso),
+         policy_version, now_iso, now_iso, now_iso, failure),
     )
     row = conn.execute(
         "SELECT id FROM memory_admission_jobs WHERE idempotency_key=?", (key,)
@@ -125,7 +135,7 @@ def enqueue_finished_session_exchanges(conn: sqlite3.Connection, *, session_id: 
 
 
 def claim_due_jobs(conn: sqlite3.Connection, *, now_iso: str,
-                   limit: int = 20) -> list[sqlite3.Row]:
+                   limit: int = 20, user_id: str | None = None) -> list[sqlite3.Row]:
     """Claim due jobs and commit the claim before returning to provider code."""
     if not 1 <= limit <= 20:
         raise ValueError("limit must be between 1 and 20")
@@ -135,7 +145,8 @@ def claim_due_jobs(conn: sqlite3.Connection, *, now_iso: str,
     try:
         rows = conn.execute(
             "SELECT id FROM memory_admission_jobs WHERE status='pending' "
-            "AND next_attempt_at<=? ORDER BY id LIMIT ?", (now_iso, limit),
+            "AND next_attempt_at<=? AND (? IS NULL OR user_id=?) ORDER BY id LIMIT ?",
+            (now_iso, user_id, user_id, limit),
         ).fetchall()
         ids = [int(row["id"]) for row in rows]
         for job_id in ids:
