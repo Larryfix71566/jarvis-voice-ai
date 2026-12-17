@@ -2018,6 +2018,12 @@ records existing release/acceptance status, which is preserved here.
 - **Next step:** larry: review decisions and the sandbox-only test design; existing owners: complete release/acceptance first. Later assigned implementer: refresh main/claims, establish a safe non-destructive sandbox and obtain a bounded implementation/run dispatch. Do not invoke Tart pruning/reclaim while the recorded cleanup race/fingerprint blockers remain unresolved. Bitcoin track (plan §3.4): implementation needs fresh scoped dispatches and the plan's gates ([log](docs/roadmap-log/2026-11-23-ws-27-bitcoin-research-enhancement-design.md)). First Bitcoin build step: check the Coin Metrics community API from Larry's Mac and both venues' terms at claim time ([log](docs/roadmap-log/2026-11-26-ws-27-bitcoin-backtest-live-price-brief.md)); the dashboard depends on Option 3's versioned series payload, and the brief's Bitcoin section needs a joint WS-27/WS-13 claim ([log](docs/roadmap-log/2026-11-27-ws-27-bitcoin-dashboard-bands.md)). Option 2: the claimed delivery slice, then a Mac check that the chart renders without Inspect, with VoiceOver and the text fallback ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-12-01-ws27-bitcoin-chart-adapter.md)). Model Watch testing: a later scoped implementer reconciles current claims, the actual Mac and runtime identity and approved run resources, then runs the applicable P1/P2/P5 tests and keeps matched evidence ([log](docs/roadmap-log/2026-12-07-ws-27-model-watch-testing.md)).
 - **Updated:** 12-07 (daily batch 2). Previous: 12-07 (daily batch). Previous: 12-02 (daily batch). Previous: 11-30 (daily batch). Previous: 11-24 (daily batch). Previous: 10-18 (new documentation request and sandbox optimization/testing constraints; no gate closed)
 
+**Local ASR implementation dispatch (2026-12-16)**
+
+- **Owner:** `codex`, for the first local-transcription development slice.
+- **Where:** `codex/ws27-local-asr-dev` into `next`; planning PR #532 tracks the full sequence.
+- **Scope:** A runnable local Whisper development probe consuming the existing WS-27 synthetic development inventory, focused tests and the required roadmap log. Capture the current installed baseline separately. Use a pinned local model and an isolated evaluation environment. Held-out trials, paid routes, model adoption, bot configuration and rollout keep their existing decision gates.
+
 **Bounded ASR fixture assignment (2026-12-16)**
 
 - **Fixture owner:** `codex`
@@ -2027,6 +2033,9 @@ records existing release/acceptance status, which is preserved here.
 **On-device transcription on the chosen Mac.** [WS-27 implementation sequence and acceptance gates](docs/plans/MORTIMER_ENHANCEMENT_IMPLEMENTATION_PLAN_2026-10-18.md#35-on-device-transcription-on-the-chosen-mac). Qualify local recognition and turn detection together. Require offline transcription and evidence that microphone audio stays on the Mac across startup, normal use, failure and reconnect. WS-01/05 retain authority over transcript disclosure. WS-43/44 integrate the selected recognizer after the sandbox decision. Larry decides activation on the identified build. This work proceeds under the existing voice workstreams independently of WS-29.
 
 - **Planning owner and branch:** Codex, `codex/ws27-mac-local-transcription-plan` into `main`. Scope is this WS-27 roadmap entry, enhancement plan §3.5 and its roadmap log. Runtime ownership follows the implementation sequence.
+
+- **Local transcription qualification owner and branch:** Codex, `codex/ws27-local-asr-qualification` into `next`. Larry approved completing §3.5. Implement and run the offline paired recognizer and local speech-boundary checks in `tests/evals/` with dedicated unit coverage and a WS-27 roadmap log. Use isolated, verified model assets on the chosen Mac and synthetic audio. Phase 2 selection evidence governs handoff to the native/runtime owners under §3.5. No new port or production configuration for qualification.
+
 
 ### Model Watch sandbox test coverage
 
