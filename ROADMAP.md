@@ -2017,6 +2017,12 @@ records existing release/acceptance status, which is preserved here.
 - **Next step:** larry: review decisions and the sandbox-only test design; existing owners: complete release/acceptance first. Later assigned implementer: refresh main/claims, establish a safe non-destructive sandbox and obtain a bounded implementation/run dispatch. Do not invoke Tart pruning/reclaim while the recorded cleanup race/fingerprint blockers remain unresolved. Bitcoin track (plan §3.4): implementation needs fresh scoped dispatches and the plan's gates ([log](docs/roadmap-log/2026-11-23-ws-27-bitcoin-research-enhancement-design.md)). First Bitcoin build step: check the Coin Metrics community API from Larry's Mac and both venues' terms at claim time ([log](docs/roadmap-log/2026-11-26-ws-27-bitcoin-backtest-live-price-brief.md)); the dashboard depends on Option 3's versioned series payload, and the brief's Bitcoin section needs a joint WS-27/WS-13 claim ([log](docs/roadmap-log/2026-11-27-ws-27-bitcoin-dashboard-bands.md)). Option 2: the claimed delivery slice, then a Mac check that the chart renders without Inspect, with VoiceOver and the text fallback ([log](https://github.com/Larryfix71566/jarvis-voice-ai/blob/next/docs/roadmap-log/2026-12-01-ws27-bitcoin-chart-adapter.md)). Model Watch testing: a later scoped implementer reconciles current claims, the actual Mac and runtime identity and approved run resources, then runs the applicable P1/P2/P5 tests and keeps matched evidence ([log](docs/roadmap-log/2026-12-07-ws-27-model-watch-testing.md)).
 - **Updated:** 12-07 (daily batch 2). Previous: 12-07 (daily batch). Previous: 12-02 (daily batch). Previous: 11-30 (daily batch). Previous: 11-24 (daily batch). Previous: 10-18 (new documentation request and sandbox optimization/testing constraints; no gate closed)
 
+**Local ASR implementation dispatch (2026-12-16)**
+
+- **Owner:** `codex`, for the first local-transcription development slice.
+- **Where:** `codex/ws27-local-asr-dev` into `next`; planning PR #532 tracks the full sequence.
+- **Scope:** A runnable local Whisper development probe consuming the existing WS-27 synthetic development inventory, focused tests and the required roadmap log. Capture the current installed baseline separately. Use a pinned local model and an isolated evaluation environment. Held-out trials, paid routes, model adoption, bot configuration and rollout keep their existing decision gates.
+
 **Bounded ASR fixture assignment (2026-12-16)**
 
 - **Fixture owner:** `codex`
