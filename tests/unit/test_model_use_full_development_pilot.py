@@ -505,6 +505,7 @@ def _public_parent(monkeypatch, capsys, request, expected, child, *, refusal=Fal
     the committed support files and generates its own request and policy.
     """
     import subprocess
+    from contextlib import ExitStack, contextmanager
     from unittest.mock import Mock
 
     directory = Path(request['directory'])
@@ -527,17 +528,32 @@ def _public_parent(monkeypatch, capsys, request, expected, child, *, refusal=Fal
     monkeypatch.setattr(pilot, 'subprocess', SimpleNamespace(
         run=run, check_output=subprocess.check_output, PIPE=subprocess.PIPE,
         DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
-    # Use a new private folder under an allowed root, including on Linux
-    # where /private/tmp is absent. The publication guard remains intact.
-    anchor = Path('/private/tmp') if os.access('/private/tmp', os.W_OK) else _RECEIPTS
+    # The session fixture redirects both pilots to an immutable source tree.
+    # Open the real publisher under a separate owned root, then restore the
+    # source binding before main inspects the pilot or validates any artifacts.
+    helper = pilot.support()
+    original_publication = helper._receipt_publication
+
+    @contextmanager
+    def publish_in_workspace(path):
+        with ExitStack() as stack:
+            with monkeypatch.context() as publication:
+                publication.setattr(helper, 'ROOT', output_root)
+                publish = stack.enter_context(original_publication(path))
+            assert helper.ROOT == pilot.ROOT
+            yield publish
+
+    monkeypatch.setattr(helper, '_receipt_publication', publish_in_workspace)
     args = [arg for key in ('source_ref', 'image_id', 'image_home', 'service_auth_db',
                             'external_holdout', 'external_holdout_sha256', 'capability_receipt')
             if key in request for arg in ('--' + key.replace('_', '-'), str(request[key]))]
-    with tempfile.TemporaryDirectory(dir=anchor) as owned:
-        output = Path(owned) / 'unit-result.json'
+    with tempfile.TemporaryDirectory() as owned:
+        output_root = Path(owned).resolve()
+        output = output_root / 'docs/acceptance/model-use-enhancements/receipts/unit-result.json'
         rc = pilot.main(['--live', '--source-branch', 'fixture', '--profile', 'claude-opus',
                          '--route', 'subscription', '--output', str(output), *args])
         run.assert_called_once()
+        assert output.stat().st_mode & 0o777 == 0o600
         report = json.loads(output.read_bytes())
         summary = json.loads(capsys.readouterr().out.splitlines()[-1])
         assert summary['output'] == str(output)
