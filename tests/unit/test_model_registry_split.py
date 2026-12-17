@@ -16,15 +16,10 @@ The frozen inputs live in ``tests/unit/fixtures/model_registry/``:
 ``registry.pre_split.json`` and ``available_models.pre_split.json`` are what
 the pre-split code returned for it.
 
-Those two real-config comparisons pin the MIGRATION: they hold while
-``config/model_endpoints.yaml`` and ``config/model_profiles.yaml`` are
-byte-for-byte what the migration commit wrote (``MIGRATED_SHA256``). The
-first routine pool change (split plan §6 step 7 adds a profile) is by
-definition no longer the pre-split registry, so from then on they skip,
-saying why, and the permanent proofs are the two that do not depend on the
-pool's contents: the split script re-run over the frozen pre-split file is
-lossless (D6), and the committed files concatenated back into one file
-load identically (§9 rollback).
+The exact split pair from 1b5cf34c lives under fixtures/model_registry/migrated.
+The historical checks always use that hash-pinned pair. The live pool can
+evolve independently and is still tested for lossless rollback, endpoint
+resolution, catalogue and planner invariants below.
 """
 
 from __future__ import annotations
@@ -71,14 +66,11 @@ def _pre_split_registry() -> dict:
 
 @pytest.fixture
 def as_migrated():
-    """Skip (never pass vacuously) once the pool has legitimately changed."""
-    changed = [name for name, digest in MIGRATED_SHA256.items()
-               if hashlib.sha256((ROOT / "config" / name).read_bytes()).hexdigest() != digest]
-    if changed:
-        pytest.skip(f"{', '.join(changed)} changed since the migration commit, so the "
-                    "registry is no longer the pre-split one; D6 is carried by "
-                    "test_split_script_is_lossless_on_the_pre_split_registry and "
-                    "test_concatenated_rollback_loads_identically")
+    """Verify both original migration outputs before loading either one."""
+    frozen = FIXTURES / "migrated"
+    for name, digest in MIGRATED_SHA256.items():
+        assert hashlib.sha256((frozen / name).read_bytes()).hexdigest() == digest, name
+    return frozen
 
 
 def _split_script():
@@ -91,18 +83,18 @@ def _split_script():
 
 def test_available_models_is_byte_identical(snapshot_env, as_migrated):
     """§7: the console contract. Serialised exactly as the snapshot was."""
-    rendered = json.dumps(ua.available_models(), indent=2) + "\n"
+    rendered = json.dumps(ua.available_models(as_migrated / ua.PROFILES_FILENAME), indent=2) + "\n"
     assert rendered == PRE_SPLIT_AVAILABLE.read_text(encoding="utf-8")
 
 
 def test_joined_registry_equals_the_pre_split_registry(snapshot_env, as_migrated):
-    """D6, on the real config: profile-for-profile, key-for-key, same order.
+    """D6, on the original split pair: profile-for-profile, key-for-key, same order.
 
     Includes ``codex-subscription``, which must come back with NO
     ``base_url`` and NO ``api_key_env`` key (A1) — not keys set to None.
     """
     expected = _pre_split_registry()
-    joined = ua.load_model_registry()
+    joined = ua.load_model_registry(config_dir=as_migrated)
     assert joined["default"] == expected["default"]
     assert list(joined["profiles"]) == list(expected["profiles"])
     for name, profile in expected["profiles"].items():
@@ -138,10 +130,17 @@ def test_split_script_is_lossless_on_the_pre_split_registry(snapshot_env, tmp_pa
 
 
 def test_committed_split_files_are_what_the_script_renders(as_migrated):
-    """The committed pair is the script's output, not a hand edit."""
-    endpoints_text, profiles_text = _split_script().render(PRE_SPLIT_YAML)
-    assert (ROOT / "config" / ua.ENDPOINTS_FILENAME).read_text(encoding="utf-8") == endpoints_text
-    assert (ROOT / "config" / ua.PROFILES_FILENAME).read_text(encoding="utf-8") == profiles_text
+    """Check exact output, including the header revision in 725d2084."""
+    split = _split_script()
+    endpoints, profiles = split.render(PRE_SPLIT_YAML)
+    assert endpoints.encode() == (as_migrated / ua.ENDPOINTS_FILENAME).read_bytes()
+    original = (as_migrated / ua.PROFILES_FILENAME).read_bytes()
+    # Paid API retirement revised only the introductory comment block.
+    # Pin today's full output too, then compare every byte after that block.
+    assert hashlib.sha256(profiles.encode()).hexdigest() == (
+        "7bbe180316714891dd8b8d2f5345f5e0b1fc74e101677bbe3cc31a9c5e20644b"
+    )
+    assert profiles.encode() == split.PROFILES_HEADER.encode() + b"\n" + original.split(b"\n\n", 1)[1]
 
 
 def test_concatenated_rollback_loads_identically(snapshot_env, tmp_path):
