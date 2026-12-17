@@ -447,6 +447,8 @@ def resolve_policy(workload: str, *, explicit_profile: str | None = None,
             )
         if "text" not in policy.required_capabilities:
             raise ModelRouteError("skill evaluation requires text capability")
+    if {"direct_api", "saygm"}.intersection(policy.fallback_routes):
+        raise ModelRouteError("paid API routes cannot be used as a fallback")
     return policy
 
 
@@ -586,6 +588,20 @@ def _bind_saygm_model(profile: dict[str, Any], route: AccessRoute,
     return bound, catalog_model.model
 
 
+def _check_api_profile(profile: dict[str, Any], route: AccessRoute,
+                       model: str | None = None) -> None:
+    """Check provider and both model names before catalog or credential access."""
+    if route.name in {"direct_api", "saygm"}:
+        from jarvis.provider_access import ProviderAccessError, require_route_access
+        try:
+            require_route_access(route.name, resolved=True, base_url=route.base_url,
+                                 provider="saygm" if route.name == "saygm" else profile.get("provider"),
+                                 model=model or profile.get("model"), identity=profile.get("identity"),
+                                 upstream=route.upstream_provider)
+        except ProviderAccessError as exc:
+            raise ModelRouteError(str(exc)) from None
+
+
 def verify_saygm_route_choice(profile: dict[str, Any], route: AccessRoute, *,
                               environ: dict[str, str] | None = None,
                               privacy: str = "confidential",
@@ -611,6 +627,7 @@ def verify_saygm_route_choice(profile: dict[str, Any], route: AccessRoute, *,
         base_url = validate_endpoint(str(route.base_url or ""), route.credential_env)
     except SayGMError as exc:
         raise ModelRouteError(str(exc)) from exc
+    _check_api_profile(profile, route)
     env = environ if environ is not None else os.environ
     if not route.credential_env or not env.get(route.credential_env):
         raise ModelRouteError(
@@ -770,6 +787,7 @@ def _resolved_route(policy: WorkloadPolicy, profile: dict[str, Any], route: Acce
             if voice_streaming_enabled():
                 route = replace(route, capabilities=route.capabilities + ("streaming",))
     _assert_policy_route(policy, route)
+    _check_api_profile(profile, route, model)
     if route.credential_env and not env.get(route.credential_env):
         raise ModelRouteError(
             f"route {route.name!r} for workload {policy.workload!r} requires {route.credential_env}")
@@ -870,7 +888,7 @@ def _member_runtime_ready(route_name: str) -> bool:
 def preferred_member_route(profile: dict[str, Any],
                            route_catalog: dict[str, Any] | None = None) -> str | None:
     """The route a council/planning member uses: its provider's subscription
-    when that runtime is on, else its registry API endpoint, else None.
+    when available. Only profiles without a subscription may use a registry API.
 
     The protected route contracts in _route_for_profile decide which routes a
     profile can take at all (the Claude subscription only for Anthropic
@@ -880,11 +898,16 @@ def preferred_member_route(profile: dict[str, Any],
     and jarvis.provider_access refuses their pay-per-token APIs, so a switched
     off subscription leaves them with no route rather than a paid one.
     """
+    subscription_offered = False
     for name in MEMBER_ROUTE_PREFERENCE:
+        if name == "direct_api" and subscription_offered:
+            return None
         try:
             _route_for_profile(profile, name, route_catalog)
         except ModelRouteError:
             continue
+        if name != "direct_api":
+            subscription_offered = True
         if _member_runtime_ready(name):
             return name
     return None
@@ -991,7 +1014,8 @@ def _validate_client_endpoint(resolved: ResolvedModelRoute) -> None:
     from jarvis.provider_access import ProviderAccessError, require_route_access
     try:
         require_route_access(route.name, provider=resolved.provider,
-                             base_url=resolved.base_url, resolved=True)
+                             base_url=resolved.base_url, model=resolved.model,
+                             identity=resolved.identity, upstream=route.upstream_provider, resolved=True)
     except ProviderAccessError as exc:
         raise ModelRouteError(str(exc)) from None
 

@@ -32,7 +32,7 @@ RETIRED_API_DOMAINS = ("anthropic.com", "openai.com", "moonshot.ai", "moonshot.c
                        "kimi.com", "kimi.ai", "deepseek.com")
 # OpenRouter (and any gateway) slugs are vendor/model. A retired vendor's
 # model is refused even through a gateway that is otherwise allowed.
-RETIRED_MODEL_VENDORS = frozenset({"anthropic", "openai", "moonshotai", "deepseek"})
+RETIRED_MODEL_VENDORS = RETIRED_API_PROVIDERS | {"moonshotai", "kimi", "claude", "codex"}
 
 
 class ProviderAccessError(ValueError):
@@ -51,15 +51,20 @@ def _retired_host(base_url) -> bool:
 
 def retired_model(model) -> bool:
     """True for a gateway slug naming a retired vendor (anthropic/..., openai/...)."""
-    if not isinstance(model, str) or "/" not in model:
+    if not isinstance(model, str):
         return False
-    vendor = model.strip().split("/", 1)[0].lower().lstrip("~")
-    return vendor in RETIRED_MODEL_VENDORS
+    name = model.strip().casefold().lstrip("~")
+    vendor, sep, _ = name.partition("/")
+    if sep:
+        return vendor.strip() in RETIRED_MODEL_VENDORS or name == "openrouter/auto"
+    # Gateways and compatible endpoints also accept bare model IDs.
+    return name.startswith(("claude-", "gpt-", "chatgpt-", "codex-", "kimi-",
+                            "moonshot-", "deepseek-")) or name.split("-")[0] in {"o1", "o3", "o4"}
 
 
 def require_not_retired(*, provider=None, base_url=None, model=None) -> None:
     """Refuse a pay-per-token call to a subscription vendor, in every mode."""
-    if (isinstance(provider, str) and provider.lower() in RETIRED_API_PROVIDERS) \
+    if (isinstance(provider, str) and provider.strip().casefold() in RETIRED_MODEL_VENDORS) \
             or _retired_host(base_url) or retired_model(model):
         raise ProviderAccessError(
             "Anthropic, OpenAI, Kimi and DeepSeek APIs are retired; use the subscription "
@@ -159,11 +164,17 @@ def _request_digest(arguments):
 @contextmanager
 def validated_api_request(resolved, policy, arguments):
     """Scope one already privacy-validated payload; never a route/source grant."""
-    if not selective_api_policy() or resolved.route.name in SUBSCRIPTION_ROUTES:
+    if resolved.route.name in SUBSCRIPTION_ROUTES:
+        yield
+        return
+    # Recheck immediately before dispatch, including injected clients and
+    # access-mode changes while awaiting admission.
+    require_api_access(provider=resolved.provider, base_url=resolved.base_url)
+    require_not_retired(model=arguments.get("model"))
+    if not selective_api_policy():
         yield
         return
     from jarvis.privacy_policy import DataPolicy, assert_route_allowed
-    require_api_access(provider=resolved.provider, base_url=resolved.base_url)
     if type(policy) is not DataPolicy:
         raise ProviderAccessError("API request requires a validated source policy")
     assert_route_allowed(resolved.route, policy)
@@ -187,7 +198,14 @@ def validated_api_request(resolved, policy, arguments):
 
 def require_api_request(arguments, *, provider=None, base_url=None):
     require_api_access(provider=provider, base_url=base_url)
-    require_not_retired(model=arguments.get("model") if isinstance(arguments, dict) else None)
+    require_not_retired(model=arguments.get("model"))
+    # OpenAI-compatible SDKs merge extra_body after our model was selected.
+    # Never let a second selector or a gateway fallback escape that check.
+    extra = arguments.get("extra_body")
+    selectors = {"models", "route", "provider", "fallbacks"}
+    if selectors.intersection(arguments) or (extra is not None and (
+            not isinstance(extra, Mapping) or (selectors | {"model"}).intersection(extra))):
+        raise ProviderAccessError("API request cannot override routing or add a fallback")
     if selective_api_policy():
         admission = _api_request.get()
         if (admission is None or not admission["active"] or admission["used"]
@@ -198,7 +216,7 @@ def require_api_request(arguments, *, provider=None, base_url=None):
 
 
 def require_route_access(route: str, *, fallback_routes=(), provider=None,
-                         base_url=None, resolved=False) -> None:
+                         base_url=None, model=None, identity=None, upstream=None, resolved=False) -> None:
     if subscription_only() and (
         route not in SUBSCRIPTION_ROUTES or fallback_routes
     ):
@@ -208,8 +226,10 @@ def require_route_access(route: str, *, fallback_routes=(), provider=None,
     if selective_api_policy():
         if fallback_routes or route not in SUBSCRIPTION_ROUTES | {"direct_api", "saygm"}:
             raise ProviderAccessError("direct OpenAI/Anthropic APIs are disabled; implicit fallback is prohibited")
-        if resolved and route in {"direct_api", "saygm"}:
-            require_api_access(provider=provider, base_url=base_url)
+    if resolved and route in {"direct_api", "saygm"}:
+        require_api_access(provider=provider, base_url=base_url)
+        require_not_retired(model=model)
+        require_not_retired(provider=upstream, model=identity)
 
 
 def require_voice_readiness(mode: str | None = None) -> None:
