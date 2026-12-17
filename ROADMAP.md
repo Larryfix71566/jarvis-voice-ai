@@ -2033,6 +2033,9 @@ records existing release/acceptance status, which is preserved here.
 
 - **Planning owner and branch:** Codex, `codex/ws27-mac-local-transcription-plan` into `main`. Scope is this WS-27 roadmap entry, enhancement plan §3.5 and its roadmap log. Runtime ownership follows the implementation sequence.
 
+- **Local transcription qualification owner and branch:** Codex, `codex/ws27-local-asr-qualification` into `next`. Larry approved completing §3.5. Implement and run the offline paired recognizer and local speech-boundary checks in `tests/evals/` with dedicated unit coverage and a WS-27 roadmap log. Use isolated, verified model assets on the chosen Mac and synthetic audio. Phase 2 selection evidence governs handoff to the native/runtime owners under §3.5. No new port or production configuration for qualification.
+
+
 ### Model Watch sandbox test coverage
 
 Larry requested this testing in the roadmap on 2026-12-07. Extend existing
