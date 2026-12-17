@@ -1,9 +1,11 @@
 #!/bin/bash
 # DEPLOY-MAIN: deploy GitHub main to production (~/jarvis-voice-ai-clean).
 # Run it from any checkout of this repository, production included:
-#   bash scripts/deploy_main.sh                        full verification
-#   bash scripts/deploy_main.sh --reuse-verification   reuse an earlier passing run on the same commit
-#   bash scripts/deploy_main.sh --install-held --approval-receipt FILE [--reuse-verification]
+#   RUN_LIVE=1 bash scripts/deploy_main.sh             fresh verification
+# Read scripts/deploy_verify.py for live prerequisites. Confirm subscription
+# identity and disable overages first. No ambient credentials go to tests.
+# --reuse-verification is retired. Old logs do not prove complete coverage.
+#   bash scripts/deploy_main.sh --install-held --approval-receipt FILE
 #   bash scripts/deploy_main.sh --restore-local SNAPSHOT costs,vault
 #   bash scripts/deploy_main.sh --rollback-held SNAPSHOT
 # Held modes require bound review/CI receipts and preserve the direct-call shutdown.
@@ -357,9 +359,18 @@ PY_HELD
   HERE="$(cd "$(dirname "$0")/.." && pwd)"   # the checkout this script is in: production or any clone
   C="$HOME/jarvis-voice-ai-clean"
   PY="$C/.venv/bin/python"
+  if [ "$REUSE" = 1 ]; then
+    echo "Recorded logs cannot prove complete coverage. Run fresh verification." >&2
+    return 2
+  fi
+  # Serialize every path, including ordinary installs, before opening logs
+  # or touching checkouts. Only the owner token can release the lease.
+  HELD_LOCK_TOKEN=$(held_python lock "$C" "$SOURCE_PATH") || {
+    echo "Cannot acquire the deployment lease. Check for an active deployment." >&2
+    return 1
+  }
+  trap 'held_python unlock "$C" "$SOURCE_PATH" "$HELD_LOCK_TOKEN" >/dev/null 2>&1' EXIT
   if [ -n "$HELD_OP" ]; then
-    HELD_LOCK_TOKEN=$(held_python lock "$C" "$SOURCE_PATH") || return 1
-    trap 'held_python unlock "$C" "$SOURCE_PATH" "$HELD_LOCK_TOKEN" >/dev/null 2>&1' EXIT
     if [ "$HELD_OP" = restore ]; then
       held_python restore "$C" "$SOURCE_PATH" "$SNAPSHOT" "$LOCAL_SERVICES"
     else
@@ -372,6 +383,7 @@ PY_HELD
   # every checkout, so the script behaves the same wherever it is run from.
   RBROOT="$HOME/MortimerRollback"; LOGD="$RBROOT/logs"
   LOG="$LOGD/deploy-main-$TS.log"; mkdir -p "$LOGD" || { echo "cannot create $LOGD"; exit 1; }
+  (umask 077; set -C; : > "$LOG") || { echo "deployment log already exists or is inaccessible"; exit 1; }
   exec > >(tee -a "$LOG") 2>&1
   die() { echo; echo "STOPPED: $*"; echo "full log: $LOG"; exit 1; }
   say() { echo; echo "=== $* ==="; }
@@ -385,8 +397,6 @@ PY_HELD
   git -C "$HERE" merge-base --is-ancestor 88b206f "$TARGET" || die "origin/main does not contain #80 (88b206f)"
   [ -x "$PY" ] || die "production venv python missing: $PY"
   if [ "$HELD" = 1 ]; then
-    HELD_LOCK_TOKEN=$(held_python lock "$C" "$SOURCE_PATH") || die "another held deployment owns the lease"
-    trap 'held_python unlock "$C" "$SOURCE_PATH" "$HELD_LOCK_TOKEN" >/dev/null 2>&1' EXIT
     held_python preflight "$C" "$SOURCE_PATH" "$HERE" "$TARGET" "$APPROVAL" || die "held preflight refused"
   else
     held_python legacy "$C" "$SOURCE_PATH" || die "shutdown or disabled services require --install-held"
@@ -423,33 +433,30 @@ PY_HELD
   fi
 
   # ---------------------------------------------------------------- A. verify
-  # --reuse-verification: skip re-running the suites when an earlier run of THIS
-  # script already passed all three on the SAME commit. The evidence is that
-  # run's own log, named and quoted below, not a claim.
-  if [ "$REUSE" = 1 ]; then
-    PREV=$(grep -l "origin/main: $SHORT" "$LOGD"/deploy-main-*.log 2>/dev/null | while read f; do
-             grep -qE "Executed [0-9]+ tests, with 0 failures" "$f" \
-             && grep -qE "Executed [0-9]+ tests, with [0-9]+ tests skipped and 0 failures" "$f" \
-             && grep -qE "^[0-9]+ passed, [0-9]+ skipped" "$f" && ! grep -qE "^[0-9]+ failed|STOPPED: .*(suite|pytest)" "$f" && echo "$f"; done | tail -1)
-    [ -n "$PREV" ] || die "--reuse-verification: no earlier log shows all three suites passing on $SHORT"
-    say "A. verification reused from $(basename "$PREV")"
-    grep -E "^origin/main:|Executed [0-9]+ tests|^[0-9]+ passed" "$PREV" | sed 's/^[[:space:]]*/  /'
-  else
   say "A. verify $SHORT in a throwaway worktree (no production change)"
-  V="$(cd "$RBROOT" && pwd -P)/deploy-verify-$SHORT"      # absolute, no '..' (the first run compared the unnormalized path)
-  if [ -e "$V" ]; then
-    git -C "$HERE" worktree list --porcelain | grep -qx "worktree $V" || die "$V exists and is not a worktree of this repo -- move it aside"
-    # Reuse it only if it is exactly the target and clean; its build is the one the
-    # 23 Sep A/B and bisect runs passed on. Anything else is rebuilt from scratch.
-    if [ "$(git -C "$V" rev-parse HEAD)" = "$TARGET" ] && [ -z "$(git -C "$V" status --porcelain)" ]; then
-      echo "reusing verification worktree at $SHORT (clean)"
-    else
-      git -C "$HERE" worktree remove --force "$V" && echo "removed stale verification worktree"
-    fi
-  fi
-  [ -d "$V" ] || git -C "$HERE" worktree add -q --detach "$V" "$TARGET" || die "worktree add failed"
-  cd "$V"
-  IMP=$(cd "$V" && "$PY" -c 'import jarvis,os;print(os.path.realpath(os.path.dirname(jarvis.__file__)))')
+  # A unique directory also isolates retries from older, unlocked runners.
+  # Never remove an existing worktree as part of acquiring a new one.
+  ROOT=$(cd "$RBROOT" && pwd -P) || die "rollback root unavailable"
+  RUN=$(mktemp -d "$ROOT/verify-$SHORT.XXXXXXXX") || die "cannot create private run directory"
+  V="$RUN/source"
+  echo "Verification diagnostics: $RUN"
+  git -C "$HERE" worktree add -q --detach "$V" "$TARGET" || die "worktree add failed"
+  cd "$V" || die "verification checkout unavailable"
+  [ "$(git rev-parse HEAD)" = "$TARGET" ] || die "wrong verification revision"
+  [ ! -e .env ] && [ ! -e data/secrets.vault ] || die "verification checkout contains credentials"
+  CLEAN_ENV=(env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+             USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/zsh LANG=en_US.UTF-8
+             TMPDIR="${TMPDIR:-/tmp}" PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1)
+  OWNER="$V/macos/MortimerHost/.build/debug/PhoneRemoteAuthorityOwner"
+  # Build the real process fixture before either package tries to use it.
+  (cd macos/MortimerHost && "${CLEAN_ENV[@]}" swift build --product PhoneRemoteAuthorityOwner) \
+    >"$RUN/owner.log" 2>&1 || die "phone helper build failed"
+  [ -x "$OWNER" ] || die "missing phone helper"
+  swift() {
+    "${CLEAN_ENV[@]}" PHONE_REMOTE_AUTHORITY_PYTHON="$PY" PHONE_REMOTE_AUTHORITY_TEST_ROOT="$V" \
+      PHONE_REMOTE_AUTHORITY_OWNER_BIN="$OWNER" swift "$@"
+  }
+  IMP=$(cd "$V" && "${CLEAN_ENV[@]}" "$PY" -c 'import jarvis,os;print(os.path.realpath(os.path.dirname(jarvis.__file__)))')
   case "$IMP" in "$V"/*) echo "python imports jarvis from the worktree: ok ($IMP)";; *) die "python imported jarvis from $IMP, not $V";; esac
 
   swift_gate() {  # $1 package dir, $2 label -- capture once, judge the suite's own final tally
@@ -464,34 +471,40 @@ PY_HELD
     # writer can die of SIGPIPE, turning a match into a non-zero pipeline (23 Sep:
     # a 250-test pass was stopped twice). Here-strings and [[ =~ ]] have no writer.
     final=$(grep -E 'Executed [0-9]+ tests?,' <<< "$out" | tail -1); echo "$final"
-    if grep -qE "$ERR_RE" <<< "$out" || [[ "$final" =~ (with|and)\ [1-9][0-9]*\ failures? ]]; then
-      grep -E "^Test Case .* failed|$ERR_RE" <<< "$out" | head -15; die "$2 suite failed"
+    # MortimerHost also runs PhoneRemoteAuthorityTests. The last tally
+    # alone cannot prove that the first suite ran without skips.
+    if grep -qE "$ERR_RE|Test (Case|Suite) .* (skipped|failed)|[1-9][0-9]* tests? skipped|(with|and) [1-9][0-9]* failures?|[✘↷] .*([Ff]ailed|skipped)" <<< "$out"; then
+      die "$2 suite failed or skipped tests"
     fi
-    [[ "$final" =~ with\ ([0-9]+\ tests?\ skipped\ and\ )?0\ failures ]] || die "$2 suite produced no passing tally: $final"
+    [[ "$final" =~ Executed\ [1-9][0-9]*\ tests?,\ with\ 0\ failures ]] || die "$2 suite produced no complete passing tally: $final"
+    local suites suite
+    case "$2" in
+      jarviskit)    suites=JarvisKit;;
+      mortimerhost) suites="PhoneRemoteAuthority MortimerHost";;
+      phonecore)    suites=MortimerPhoneCore;;
+      orb)          suites=MortimerOrbRendering;;
+      *)            suites="";;
+    esac
+    for suite in $suites; do
+      grep -A1 -E "^Test Suite '$suite(Package)?Tests[.]xctest' passed" <<< "$out" \
+        | grep -E 'Executed [1-9][0-9]* tests?, with 0 failures' >/dev/null || die "$suite tally missing"
+    done
   }
   echo "JarvisKit:";    swift_gate macos/JarvisKit jarviskit
   echo "MortimerHost:"; swift_gate macos/MortimerHost mortimerhost
-  # tests/conftest.py isolates the vault so tests never see real credentials; a
-  # credential exported in this shell walks straight past that (23 Sep: an
-  # exported JARVIS_GITHUB_TOKEN made check_env probe GitHub, and an exported
-  # model key let the real council convene inside test_upgrade_agent). Run the
-  # suite with a minimal allowlisted environment instead. Pipecat's runner
-  # imports python-dotenv with override=True during test collection; without
-  # PYTHON_DOTENV_DISABLED it can reload production .env from this venv's
-  # parent directory and undo env -i before tests even begin.
-  # Names only are shown.
-  echo "credential-shaped variables in this shell (names only; NOT passed to pytest):"
-  echo "  $(env | grep -oE '^[A-Za-z0-9_]*(API_KEY|TOKEN|SECRET|PASSWORD|_KEY)[A-Za-z0-9_]*=' | tr -d = | sort | tr '\n' ' ')"
-  echo "JARVIS_* variables in this shell (names only; NOT passed): $(env | grep -oE '^JARVIS_[A-Z0-9_]*=' | tr -d = | sort | tr '\n' ' ')"
-  CLEAN_ENV=(env -i HOME="$HOME" PATH="$PATH" USER="${USER:-larryfix}" LOGNAME="${LOGNAME:-${USER:-larryfix}}"
-             SHELL="${SHELL:-/bin/zsh}" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-en_US.UTF-8}" TERM="${TERM:-xterm-256color}"
-             PYTHON_DOTENV_DISABLED=1)
-  echo "Python (clean environment, no .env sourced):"
-  OUT=$(cd "$V" && "${CLEAN_ENV[@]}" "$PY" -m pytest -q -p no:cacheprovider 2>&1); RC=$?
-  echo "$OUT" > "$LOGD/deploy-pytest-$TS.txt"; echo "$OUT" | tail -1
-  [ $RC -eq 0 ] || { echo "$OUT" | grep -E "^FAILED|^ERROR" | head -15; die "pytest failed (exit $RC)"; }
-  cd "$HERE"; git -C "$HERE" worktree remove --force "$V" && echo "verification worktree removed"
-  fi
+  echo "MortimerPhoneCore:"; swift_gate ios/MortimerPhoneCore phonecore
+  echo "MortimerOrbRendering:"; swift_gate shared/MortimerOrbRendering orb
+  # Only pass operator-selected paths to the verifier. It starts each
+  # test group with an independent allowlist, never the whole environment.
+  "${CLEAN_ENV[@]}" RUN_LIVE="${RUN_LIVE:-}" \
+    JARVIS_CLAUDE_SUBSCRIPTION_COMMAND="${JARVIS_CLAUDE_SUBSCRIPTION_COMMAND:-}" \
+    JARVIS_TOOL_MENU_DIR="${JARVIS_TOOL_MENU_DIR:-}" \
+    JARVIS_SUBSCRIPTION_TOOL_CAPABILITY_RECEIPT="${JARVIS_SUBSCRIPTION_TOOL_CAPABILITY_RECEIPT:-}" \
+    "$PY" -I -B "$V/scripts/deploy_verify.py" "$RUN" || die "incomplete Python verification (see $RUN)"
+  [ "$(git rev-parse HEAD)" = "$TARGET" ] && git diff --quiet HEAD -- || die "verification checkout changed"
+  cd "$HERE" || die "deployment checkout unavailable"
+  git -C "$HERE" worktree remove --force "$V" || die "cannot release verification worktree"
+  echo "verification worktree removed"
 
   # -------------------------------------------------------------- B. snapshot
   RB="$HOME/MortimerRollback/release-$SHORT-$TS"
