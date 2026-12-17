@@ -48,8 +48,10 @@ written (unbounded growth, and no clearer for it — you would still need
 to scan for "the most recent user row without a following assistant row"
 to recover pairing state after a restart).
 
-CRASH SAFETY / AT-LEAST-ONCE, NOT EXACTLY-ONCE: each tick's cursor advance
-and pending-table updates commit on ONE connection at the end of the tick,
+CRASH SAFETY / AT-LEAST-ONCE, NOT EXACTLY-ONCE: failed pairs commit as
+ID-only jobs before pending state and cursor advancement. Existing jobs,
+including cancellations, suppress legacy re-extraction on restart. Pending
+state commits per session and the cursor commits last on the same connection,
 but jarvis.memory_extraction.extract_from_exchange opens and commits on
 its OWN separate connection per exchange (matching jarvis.memory's own
 update_memory_from_session convention). If the process dies between an
@@ -89,6 +91,7 @@ from jarvis.memory_admission import (
     complete_job,
     defer_job_until,
     enqueue_exchange,
+    exchange_recorded,
     fail_or_retry_job,
     next_utc_day,
     reclaim_abandoned_jobs,
@@ -113,6 +116,7 @@ from jarvis.memory_extraction import (
     extract_from_exchange,
     filter_echo_candidates,
 )
+from jarvis.memory_model import MemoryModelUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -457,7 +461,7 @@ def process_admission_jobs(
     This synchronous owner is called from a worker thread. Model calls happen
     only after the claim is committed and are bounded by the shared durable
     classifier budget. Missing confidential routes fail closed and enter the
-    queue's bounded retry path.
+    queue again after a cooldown, without exhausting extraction retries.
     """
     if not _automation_admission_enabled(settings):
         return {"claimed": 0, "extracted": 0, "classified": 0,
@@ -468,7 +472,7 @@ def process_admission_jobs(
               "applied": 0, "failed": 0, "deferred": 0}
     try:
         counts["recovered"] = reclaim_abandoned_jobs(conn, now_iso=stamp)
-        jobs = claim_due_jobs(conn, now_iso=stamp, limit=limit)
+        jobs = claim_due_jobs(conn, now_iso=stamp, limit=limit, user_id=current_user_id())
         counts["claimed"] = len(jobs)
         configured_classifier = classifier or ConfiguredMemoryClassifier(settings)
         extract_fn = extractor or extract_candidates_from_exchange
@@ -557,6 +561,15 @@ def process_admission_jobs(
                 now_iso_value=stamp, expected_claimed_at=claim_stamp):
                         counts["applied"] += 1
             except Exception as exc:  # failures stay bounded and content-free
+                if job["stage"] == "extract" and isinstance(exc, MemoryModelUnavailable):
+                    retry_at = datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(minutes=5)
+                    if defer_job_until(
+                        conn, job_id=int(job["id"]), next_attempt_at=retry_at.isoformat(),
+                        now_iso=stamp, error_code="route_unavailable",
+                        expected_claimed_at=claim_stamp,
+                    ):
+                        counts["deferred"] += 1
+                    continue
                 logger.warning("memory_admission_stage_failed stage=%s error_type=%s",
                                job["stage"], type(exc).__name__[:80])
                 fail_or_retry_job(conn, job_id=int(job["id"]), now_iso=stamp,
@@ -629,25 +642,41 @@ async def tick_once(
                         pending_first_seen = now
                     elif role == "assistant":
                         if pending_content is not None:
-                            if admission_enabled:
-                                _, created = enqueue_exchange(
-                                    conn, user_id=str(row["user_id"] or "local"),
-                                    session_id=session_id,
-                                    user_turn_id=int(pending_turn_id),
-                                    assistant_turn_id=int(row["id"]),
-                                    policy_version="b1", now_iso=now,
-                                )
+                            identity = {
+                                "user_id": str(row["user_id"] or "local"),
+                                "session_id": session_id, "user_turn_id": int(pending_turn_id),
+                                "assistant_turn_id": int(row["id"]), "policy_version": "b1",
+                            }
+                            # Re-read canonical turns. A pending copy can outlive
+                            # deletion, or refer to a different user after a switch.
+                            source = _load_job_exchange(conn, identity)
+                            if source is None:
+                                logger.warning("memory_extraction_source_unavailable")
+                            elif admission_enabled:
+                                _, created = enqueue_exchange(conn, **identity, now_iso=now)
                                 exchange_count += int(created)
-                            else:
-                                await extract_from_exchange(
-                                    settings,
-                                    session_id,
-                                    pending_content,
-                                    row["content"],
-                                    row["id"],
-                                    client_factory=client_factory,
-                                    user_turn_id=pending_turn_id,
+                            elif identity["user_id"] != current_user_id():
+                                # Legacy writes use the active identity. Preserve a
+                                # different owner's pair without sending its text.
+                                enqueue_exchange(conn, **identity, now_iso=now,
+                                                 failure="owner_unavailable")
+                                conn.commit()
+                            elif not exchange_recorded(conn, **identity):
+                                outcome = await extract_from_exchange(
+                                    settings, session_id, source["user_content"],
+                                    source["assistant_content"], row["id"],
+                                    client_factory=client_factory, user_turn_id=pending_turn_id,
                                 )
+                                if outcome.get("error"):
+                                    # No retry here. Only the existing, separately
+                                    # gated admission worker may consume this job.
+                                    enqueue_exchange(
+                                        conn, **identity, now_iso=now,
+                                        failure=outcome.get("error_code", "extraction_failed"),
+                                    )
+                                    # Release SQLite before the next same-session
+                                    # extraction opens its own writer connection.
+                                    conn.commit()
                                 exchange_count += 1
                             pending_content = None
                             pending_turn_id = None
