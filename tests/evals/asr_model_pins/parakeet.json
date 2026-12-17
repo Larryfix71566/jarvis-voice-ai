@@ -1,0 +1,11 @@
+{
+  "model": "selcukkubur/parakeet-ultra-mlx",
+  "revision": "843a86eec74231585f784ae75c610b1884c47d9a",
+  "files": {
+    "config.json": "f320f1292511f34ec47f513755fe20fd01dbfc09a925d42730e66059a6e1ef4c",
+    "model.safetensors": "ee62d5a5f62f931b73ab000f07d864ee00b1e773205b1e666ff7990680c328b4",
+    "tokenizer.model": "eacec2b0a77f336d4a2ca4a25a7047575d3c2b74de47e997f4c205126ed3135e",
+    "tokenizer.vocab": "41130ff456706304a1adec782ccc9e003c4d417e8e324353d281be958cac4e17",
+    "vocab.txt": "3cde1409fd78783a79b29ed4d32da57c746993856f7c8263bcb905d2e5839db7"
+  }
+}
