@@ -14,6 +14,26 @@ RUNNER = "6b4a17e267855495cfe0f5c0eda326961860e7078a8086b58c106059c2911b21"
 MODEL = "qwen3.5:4b-q4_K_M"
 
 
+@dataclass(frozen=True)
+class Candidate:
+    tag: str
+    manifest: str
+    directory: str
+    family: str
+
+
+BASELINE = Candidate(MODEL, MANIFEST, ".", "qwen35")
+CANDIDATES = {
+    "qwen4": BASELINE,
+    "qwen9": Candidate("qwen3.5:9b-q4_K_M",
+                       "56671c2ab9385f9cfcb404638e32cd62d88e3501d44822208363c010179a3c90",
+                       "qwen3.5", "qwen35"),
+    "ministral8": Candidate("ministral-3:8b-instruct-2512-q4_K_M",
+                            "1922accd5827ebe6829e536369195db25eaf664528dc66206d646ea3bb386b71",
+                            "ministral-3", "mistral3"),
+}
+
+
 class Refusal(ValueError):
     """Fixed reason only. Never include raw model output or environment values."""
 
@@ -29,21 +49,24 @@ def verify_file(path: Path, expected: str, size: int | None = None) -> None:
         raise Refusal("artifact_digest")
 
 
-def verify_assets(root: Path) -> tuple[Path, Path]:
+def verify_assets(root: Path, candidate: Candidate = BASELINE) -> tuple[Path, Path]:
     """Pin the app signature (including libraries), text runner and entire GGUF bundle."""
     root = root.resolve(strict=True)
-    manifest = root / "manifest"
-    verify_file(manifest, MANIFEST)
+    if candidate not in CANDIDATES.values():
+        raise Refusal("unknown_candidate")
+    bundle = root / candidate.directory
+    manifest = bundle / "manifest"
+    verify_file(manifest, candidate.manifest)
     data = json.loads(manifest.read_bytes())
     paths = {}
     for layer in [data["config"], *data["layers"]]:
         digest = layer["digest"].removeprefix("sha256:")
-        path = root / "models" / "blobs" / ("sha256-" + digest)
+        path = bundle / "models" / "blobs" / ("sha256-" + digest)
         verify_file(path, digest, layer["size"])
         paths[layer["mediaType"]] = path
     model = paths["application/vnd.ollama.image.model"]
     config = json.loads(paths[data["config"]["mediaType"]].read_bytes())
-    if (config["model_family"], config["file_type"]) != ("qwen35", "Q4_K_M"):
+    if (config["model_family"], config["file_type"]) != (candidate.family, "Q4_K_M"):
         raise Refusal("model_identity")
     app = root / "verified-app" / "Ollama.app"
     runner = app / "Contents" / "Resources" / "llama-server"
@@ -89,7 +112,7 @@ SYSTEM = (
 )
 
 
-def request(case: Case, *, legacy_pair: bool = False) -> dict:
+def request(case: Case, *, legacy_pair: bool = False, candidate: Candidate = BASELINE) -> dict:
     if case not in CASES:
         raise Refusal("unsealed_case")
     # Durable extraction sees only the user. The paired comparison mirrors
@@ -98,7 +121,7 @@ def request(case: Case, *, legacy_pair: bool = False) -> dict:
     if legacy_pair:
         source["assistant"] = case.assistant
     return {
-        "model": MODEL, "stream": False, "temperature": 0, "seed": 42, "max_tokens": 64,
+        "model": candidate.tag, "stream": False, "temperature": 0, "seed": 42, "max_tokens": 64,
         "messages": [{"role": "system", "content": SYSTEM}, {
             "role": "user", "content": json.dumps(source),
         }],
@@ -106,8 +129,8 @@ def request(case: Case, *, legacy_pair: bool = False) -> dict:
     }
 
 
-def verdict(case: Case, reply: dict) -> str:
-    if reply.get("model") != MODEL:
+def verdict(case: Case, reply: dict, *, candidate: Candidate = BASELINE) -> str:
+    if reply.get("model") != candidate.tag:
         raise Refusal("unexpected_model")
     choices = reply.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
