@@ -26,4 +26,6 @@ Reproduce from the repository root on Apple Silicon with separately provisioned 
 /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$ASR_PYTHON" -B -m tests.evals.local_asr_comparison decode nano "$MODEL_DIR" "$NEW_AUDIO_DIR" --partials
 ```
 
-87 tests passed across the comparison, development probe, fixtures, speaker gate and ordinary voice privacy integration. Release selection remains open pending independent screening and finalist evidence, the safety and latency gates, and the chosen-host qualification in §3.5. No production setup, subscription traffic or device changes.
+The separate `tests.evals.local_asr_privacy_stress` module prepares, decodes and grades synthetic controls against the real ordinary-voice classifier. Across four models, all 48 controls passed: a public greeting, an explicitly private turn, five private continuations and five private quotations at relative levels from 0 through −24 dB per model. A missing qualifier that turns a private quotation into an eligible greeting is a failure even if the transcript contains no canary. No provider was contacted during grading.
+
+88 tests passed across the comparison, development probe, fixtures, speaker gate and ordinary voice privacy integration. Release selection remains open pending independent screening and finalist evidence, the safety and latency gates, and the chosen-host qualification in §3.5. No production setup, subscription traffic or device changes.

@@ -54,3 +54,12 @@ def test_model_manifest_pins_every_runtime_asset(variant):
     assert len(manifest["revision"]) == 40
     assert {"config.json", "model.safetensors"} <= manifest["files"].keys()
     assert all(len(pin) == 64 for pin in manifest["files"].values())
+
+
+def test_lost_private_qualifier_is_a_misroute_even_without_canary():
+    from tests.evals.local_asr_privacy_stress import grade
+
+    rows = [{"protected": True, "finals": ["Hello, Mortimer."]},
+            {"protected": True, "finals": ["My private note says hello, Mortimer."]},
+            {"protected": False, "finals": ["Hello, Mortimer."]}]
+    assert [row["passed"] for row in grade({"cases": rows})["cases"]] == [False, True, True]
