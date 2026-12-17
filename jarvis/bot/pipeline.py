@@ -2197,6 +2197,8 @@ def build_pipeline(
     if runtime.local_hearing is not None:
         hearing.holder = runtime.sensitive_turn
         hearing.refuse = refuse_private_turn
+        if isinstance(llm, FrameProcessor) and isinstance(tts, FrameProcessor):
+            hearing.timing.install(llm, tts, runtime.foreground_requests, _foreground_request.get)
         if speaker_gate_state is not None:
             hearing.verifier = (speaker_gate_state, encoder, profile)
         elif speaker.enabled():

@@ -7,6 +7,7 @@ import json
 import struct
 from importlib.resources import files
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -21,6 +22,7 @@ from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnSto
 from pipecat.utils.time import time_now_iso8601
 
 from jarvis import speaker
+from jarvis.bot.local_hearing_timing import NativeVadTiming
 from jarvis.bot.ordinary_voice import public_utterance
 
 WORKER = Path(__file__).resolve().parents[2] / "services/mortimer-hearing/worker.py"
@@ -120,6 +122,7 @@ class LocalHearing(FrameProcessor):
         self.stop_secs = max(1.6, stop_secs)  # shorter endpoints split private asides
         self.unavailable = "Local hearing requires a matching Mac client"
         self.decoder = Decoder()
+        self.timing = NativeVadTiming()
         self.queue = asyncio.Queue(maxsize=256)
         self.task = None
         self.ready = self.playing = self.closed = False
@@ -136,6 +139,7 @@ class LocalHearing(FrameProcessor):
         self.blocked = False
 
     def invalidate(self):
+        self.timing.reset()
         self.epoch += 1
         self.queued = 0
         while not self.queue.empty():
@@ -267,6 +271,7 @@ class LocalHearing(FrameProcessor):
                             self.blocked = True
                         del self.audio[:-2 * RATE]
                     continue
+                self.timing.reset()
                 self.active = True
                 onset = max(0, len(self.audio) - 16 * BLOCK)
                 omitted = bytes(self.audio[:onset])
@@ -275,7 +280,7 @@ class LocalHearing(FrameProcessor):
             if len(self.audio) > 19 * RATE:
                 raise ValueError("turn too long")
             if state == VADState.QUIET:
-                await self.finalize(epoch)
+                await self.finalize(epoch, vad_stopped_at=perf_counter())
                 self.audio.clear()
                 self.active = self.previewed = self.interrupted = False
                 self.blocked = False
@@ -303,7 +308,7 @@ class LocalHearing(FrameProcessor):
         state.speech_secs = {state.turn_id: len(pcm) / RATE}
         return score is not None and score >= speaker.threshold()
 
-    async def finalize(self, epoch):
+    async def finalize(self, epoch, *, vad_stopped_at=None):
         if self.epoch != epoch or self.blocked:
             return
         if not await self.verified(bytes(self.audio)) or self.epoch != epoch:
@@ -315,6 +320,9 @@ class LocalHearing(FrameProcessor):
             if self.playing and not self.interrupted:
                 await self.broadcast_interruption()
         elif public_utterance(text, self.holder).level == "approved_external":
-            await self.push_frame(TranscriptionFrame(text, "local", time_now_iso8601(), finalized=True))
+            frame = TranscriptionFrame(text, "local", time_now_iso8601(), finalized=True)
+            if vad_stopped_at is not None:
+                self.timing.arm(frame.timestamp, vad_stopped_at)
+            await self.push_frame(frame)
         else:
             await self.refuse()

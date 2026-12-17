@@ -232,3 +232,85 @@ def test_worker_rejects_unisolated_or_incomplete_model(tmp_path, monkeypatch):
     (tmp_path / "alias").symlink_to(tmp_path)
     with pytest.raises(ValueError, match="linked"):
         verify(tmp_path)
+
+
+@pytest.mark.parametrize("ack", [False, True])
+async def test_native_vad_matches_reply_with_real_sdk_context(hearing, monkeypatch, capsys, ack):
+    from pipecat.frames.frames import (
+        LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame,
+        TTSAudioRawFrame, TTSSpeakFrame,
+    )
+    from pipecat.processors.frame_processor import FrameProcessor
+    from jarvis.bot.local_tts import LocalSpeechTTSService
+    from scripts.latency_probe import parse_latencies
+
+    # Include speaker check and decode time. No model, service or device.
+    clock = [10.0]
+    monkeypatch.setattr("jarvis.bot.local_hearing.perf_counter", lambda: clock[0])
+    monkeypatch.setattr("jarvis.bot.local_hearing_timing.perf_counter", lambda: clock[0])
+
+    async def verify(_pcm):
+        clock[0] += 0.25
+        return True
+
+    async def decode(_pcm):
+        clock[0] += 0.5
+        return "Hello, Mortimer!"
+
+    hearing.verified, hearing.decoder.decode = verify, decode
+    vad = SimpleNamespace(analyze_audio=AsyncMock(side_effect=[
+        *([VADState.QUIET] * 16), VADState.SPEAKING, VADState.QUIET]))
+    await hearing.feed(vad, bytes(18 * BLOCK), 0)
+    final, = hearing.push_frame.await_args.args
+    request = pipeline.ForegroundRequest("id", 1, final.timestamp, final.user_id)
+    requests = SimpleNamespace(current=request, local_ack=object() if ack else None)
+
+    class Model(FrameProcessor):
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            await self.push_frame(frame, direction)
+
+    class Speech(LocalSpeechTTSService):
+        async def run_tts(self, text, context_id):
+            clock[0] += 0.125
+            for _ in range(2):
+                yield TTSAudioRawFrame(b"\1\0", 24000, 1, context_id=context_id)
+
+    llm, tts = Model(), Speech(base_url="", voice="fake")
+    hearing.timing.install(llm, tts, requests, lambda: request)
+    await run_test(Pipeline([llm, tts]), frames_to_send=[
+        TTSSpeakFrame("Unrelated."), LLMFullResponseStartFrame(),
+        LLMTextFrame("Response."), LLMFullResponseEndFrame(), SleepFrame(sleep=0.05)])
+    out = capsys.readouterr().out
+    metric = "response_audio" if ack else "first_audio"
+    assert [line for line in out.splitlines() if "TURN vad_stop" in line] == [
+        f"TURN vad_stop->{metric} = 1000ms"]
+    assert parse_latencies(out, "vad_stop")["non-delegated"] == ([] if ack else [1000])
+
+
+async def test_native_timing_excludes_unowned_and_revoked_audio(hearing, capsys):
+    from pipecat.frames.frames import LLMFullResponseStartFrame, TTSAudioRawFrame
+    from pipecat.processors.frame_processor import FrameProcessor
+
+    await hearing.finalize(0)  # PTT
+    assert hearing.timing.started is None
+    hearing.decoder.decode.return_value = "PRIVATE_LOCAL_CANARY"
+    await hearing.finalize(0, vad_stopped_at=1)
+    assert hearing.timing.started is None
+    llm, tts = FrameProcessor(), FrameProcessor()
+    current = pipeline.ForegroundRequest("id", 2, "stamp", "local")
+    requests = SimpleNamespace(current=current, local_ack=None)
+    hearing.timing.install(llm, tts, requests, lambda: request)
+    hearing.timing.arm("stamp", 1)
+    for request in (pipeline.ForegroundRequest("old", 1, "other", "local"),
+                    pipeline.ForegroundRequest("new", 3, "stamp", "typed:x"), current):
+        start = LLMFullResponseStartFrame()
+        await llm._call_event_handler("on_before_push_frame", start)
+        tts._turn_context_id = request.request_id
+        await tts._call_event_handler("on_after_process_frame", start)
+        if request is current:
+            assert request.request_id in hearing.timing.contexts
+            hearing.invalidate()
+        audio = TTSAudioRawFrame(b"\1\0", 24000, 1, context_id=request.request_id)
+        await tts._call_event_handler("on_before_push_frame", audio)
+    assert "TURN vad_stop" not in capsys.readouterr().out
