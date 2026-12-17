@@ -21,3 +21,27 @@ native_timing and native_vad filters, including real SDK context handling
 with in-memory synthesis. No model or microphone was used. Codex still needs
 to check development coverage after the deployment hold. Installed testing
 and the release decision remain with Larry.
+
+## Sealed slot adapter
+
+The WS-44 test adapter in tests/evals/local_hearing_replay.py accepts one
+scheduled Nano trial. It requires the controller's explicit reservation and
+a network denial check before reading input. It validates inventory identity,
+distribution and the selected source and segment hashes. It replays the
+original synthetic audio with a 512 ms quiet lead and three seconds of
+trailing silence through the ordered native serializer, listener and routing
+gate. It returns opaque IDs, counts, endpoint sample positions and decoder
+timings only. Cold offline replay does not cover the physical client, speaker
+identity, concurrent speech, task effects or playback.
+
+41 tests passed across test_local_hearing.py and test_local_hearing_replay.py
+with synthetic inputs, including rejected reservations, changed and linked
+files, silence, private misrouting, worker failure and cancellation. The seal
+stayed closed. No final trial, model run, host network change or deployment.
+
+Codex must integrate the WS-27 controller on its own branch when coordination
+permits. At this check #541 lacks nine main commits and this session excludes
+merges. Require an independently frozen oracle and condition manifests,
+an authorized budget and atomic trial ledger, split and byte verification,
+and isolation controls before any final trial. Refresh prior candidate
+receipts after the head change. The adapter does not grant authorization.
