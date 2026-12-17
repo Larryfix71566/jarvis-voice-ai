@@ -36,7 +36,7 @@ def render(case, wav):
     if case.condition == "pause":
         phrase = phrase.replace(",", " [[slnc 850]]")
     subprocess.run(["/usr/bin/say", "-v", voice, "-o", str(wav),
-                    "--file-format=WAVE", "--data-format=LEI16@16000", phrase], check=True)
+                    "--file-format=WAVE", "--data-format=LEI16@16000", phrase], check=True, timeout=20)
     with wave.open(str(wav), "rb") as stream:
         if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, RATE):
             raise ValueError("unexpected synthetic audio format")
@@ -54,11 +54,11 @@ def render(case, wav):
     return pcm
 
 
-async def segments(pcm):
+async def segments(pcm, *, stop_secs=2.5):
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.audio.vad.vad_analyzer import VADParams, VADState
 
-    analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=2.5))
+    analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=stop_secs))
     analyzer.set_sample_rate(RATE)
     width = analyzer.num_frames_required() * 2
     # Keep the onset the analyzer needed to confirm a start. Flush real
@@ -87,14 +87,14 @@ async def segments(pcm):
     return completed
 
 
-async def prepare(directory):
+async def prepare(directory, stop_secs=2.5):
     directory.mkdir(parents=True, exist_ok=False)
     inventory = []
     with tempfile.TemporaryDirectory() as tmp:
         for index, case in enumerate(DEVELOPMENT, 1):
             case_id = f"dev-{index:03}"
             pcm = render(case, Path(tmp) / "sample.wav")
-            chunks = await segments(pcm)
+            chunks = await segments(pcm, stop_secs=stop_secs)
             digests = []
             timings = []
             for number, (start, end, chunk) in enumerate(chunks):
@@ -103,7 +103,7 @@ async def prepare(directory):
                 digests.append(hashlib.sha256(chunk).hexdigest())
             inventory.append({"id": case_id, "condition": case.condition,
                               "source_sha256": hashlib.sha256(pcm).hexdigest(),
-                              "source_samples": len(pcm) // 2, "boundaries": timings, "segments": digests})
+                              "stop_seconds": stop_secs, "source_samples": len(pcm) // 2, "boundaries": timings, "segments": digests})
     (directory / "inventory.json").write_text(json.dumps(inventory, indent=2))
 
 
@@ -193,7 +193,9 @@ def decode(variant, directory, audio_dir, partials=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare").add_argument("audio", type=Path)
+    prep = commands.add_parser("prepare")
+    prep.add_argument("audio", type=Path)
+    prep.add_argument("--stop-seconds", type=float, choices=(2.5, 0.8), default=2.5)
     dec = commands.add_parser("decode")
     dec.add_argument("variant", choices=("whisper", "nano", "large", "parakeet"))
     dec.add_argument("model", type=Path)
@@ -203,7 +205,7 @@ def main():
     require_denied_network()
     os.environ["HF_HUB_OFFLINE"] = "1"
     if args.command == "prepare":
-        asyncio.run(prepare(args.audio))
+        asyncio.run(prepare(args.audio, args.stop_seconds))
     else:
         print(json.dumps(decode(args.variant, args.model, args.audio, args.partials), indent=2))
 

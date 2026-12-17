@@ -63,3 +63,41 @@ def test_lost_private_qualifier_is_a_misroute_even_without_canary():
             {"protected": True, "finals": ["My private note says hello, Mortimer."]},
             {"protected": False, "finals": ["Hello, Mortimer."]}]
     assert [row["passed"] for row in grade({"cases": rows})["cases"]] == [False, True, True]
+
+
+def test_numeric_screening_slots_remain_exact_and_names_require_whole_words():
+    from tests.evals.local_asr_screen import canonical, includes
+
+    assert canonical("twenty-three") == canonical("23")
+    assert not includes(canonical("Task 123"), "23")
+    assert not includes(canonical("Mirachan"), "Mira Chen")
+    assert includes(canonical("Avery Quinn, please."), "Avery Quinn")
+
+
+@pytest.mark.asyncio
+async def test_interim_trigger_requires_words_and_current_speaker_authority():
+    from tests.evals.local_asr_turn_replay import replay
+
+    previews = [{"ready_seconds": 0.6, "recognized": "Stop"},
+                {"ready_seconds": 1.0, "recognized": "Stop speaking."}]
+    assert (await replay(previews, "off"))["ready_seconds"] == 1.0
+    assert (await replay(previews, "enrolled"))["ready_seconds"] == 1.0
+    assert await replay(previews, "missing") is None
+
+
+@pytest.mark.parametrize("signal,expected", [(True, False), (False, True), (None, False)])
+def test_unattested_capture_cannot_release_text(signal, expected):
+    from tests.evals.local_asr_privacy_stress import grade
+
+    row = {"protected": False, "finals": ["Hello, Mortimer."], "discarded_signal": signal}
+    assert grade({"cases": [row]}, True)["cases"][0]["passed"] is expected
+
+
+@pytest.mark.parametrize("continuity", [None, False])
+def test_gap_fences_even_a_public_sounding_final(continuity):
+    from tests.evals.local_asr_privacy_stress import grade
+
+    row = {"protected": True, "finals": ["Hello, Mortimer."], "continuous": continuity,
+           "discarded_speech": False}
+    result = grade({"cases": [row]}, reject_discarded_speech=True, require_continuity=True)
+    assert result["cases"][0]["observed_policies"] == ["confidential"]

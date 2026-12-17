@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-27]
-prs: []
+prs: [541]
 ---
 # Mac transcription qualification
 
@@ -28,4 +28,12 @@ Reproduce from the repository root on Apple Silicon with separately provisioned 
 
 The separate `tests.evals.local_asr_privacy_stress` module prepares, decodes and grades synthetic controls against the real ordinary-voice classifier. Across four models, all 48 controls passed: a public greeting, an explicitly private turn, five private continuations and five private quotations at relative levels from 0 through −24 dB per model. A missing qualifier that turns a private quotation into an eligible greeting is a failure even if the transcript contains no canary. No provider was contacted during grading.
 
-88 tests passed across the comparison, development probe, fixtures, speaker gate and ordinary voice privacy integration. Release selection remains open pending independent screening and finalist evidence, the safety and latency gates, and the chosen-host qualification in §3.5. No production setup, subscription traffic or device changes.
+## Screening and release decision
+
+The separate 60-case ASR screen ran three times on each of four pinned models under network denial. Cohere Nano and 2B reproduced all 60 normalized transcripts and all 57 scored slots on each repetition. Whisper reproduced 57 transcripts and 54 slots; Parakeet reproduced 55 transcripts and 54 slots. Number words and numerals were equivalent in this screen. These 720 recognitions measure ASR accuracy. They do not exercise the downstream tool or establish task success. The 100-case final inventory was rendered, hash-committed and checked for separation from development and screening. It remains unused. Screening commitment: `48727663049581fc7285edf461086323c7d8168880aced66ad61ccb9a2372b95`. Final commitment: `b823b3028e2d78bfb2637415230eb89705ec822d9f0f565d2abb89b713f46df3`.
+
+At −36 dB all four candidates dropped the private lead-in and produced a greeting eligible for external use. Whisper also did so at −30 dB. No provider was contacted. Marking all omitted non-silent samples confidential fixed these cases but blocked a public greeting after room noise. Rechecking discarded audio locally for speech and requiring a synthetic uninterrupted-capture indication passed the expanded controls for Nano, 2B and Parakeet. Whisper still failed at −30 dB. The capture continuity indication in this experiment is supplied by the fixture; the native transport's captured-PCM callback drops its level/timing argument. These results do not establish source provenance in the installed app.
+
+At the alternate 0.8-second endpoint the paused London, Ontario fixture produced finals at 1.696 and 3.296 seconds. Replaying these segments to the bundled Smart Turn v3.2 analyzer returned COMPLETE at both boundaries. It marked the first complete with probability 0.986. The 2.5-second setting kept the location together. A replay of the actual two-word turn-start strategy accepted Cohere Nano's correct interruption preview at 1.023 seconds. Parakeet also accepted the incomplete “Stop sp.” preview. Simulated missing speaker authority suppressed all four interruptions. These are callback and segment measurements. Neither setting demonstrated the required audible stop and completed interrupting turn.
+
+107 regression tests passed. Decision: retain the installed route. No tested configuration has met the combined privacy, pause and useful-playback criteria. Preserve the failing audio and authority cases for the next turn-boundary change. The native input path needs a reliable session/turn capture-continuity signal and a normal-entry-point replay covering authority, routing and playback before the WS-43/44 integration handoff. The prepared final corpus, installed no-egress checks, physical playback and three-day observation remain open. WS-29 stays under its separate gate.
