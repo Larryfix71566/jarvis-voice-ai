@@ -486,21 +486,100 @@ async def test_owned_cli_holder_keeps_stricter_actual_developer_rejection(actual
         current_sensitive_turn.reset(token)
 
 
+_RECEIPTS = pilot.ROOT / 'docs/acceptance/model-use-enhancements/receipts'
+
+
+def _check_probe_record(path, expected_digest):
+    """Check the committed review record everywhere and the original bytes when present."""
+    record = json.loads((_RECEIPTS / 'mar-full-developer-harness-2026-10-06.json').read_bytes())
+    assert record['retained_probe_hashes'][str(path)] == expected_digest
+    if os.path.lexists(path):
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == expected_digest
+
+
+def _public_parent(monkeypatch, capsys, request, expected, child, *, refusal=False):
+    """Exercise main, control validation, host evidence and atomic publication.
+
+    No operator credentials or VM. Supply the inspection result and intercept
+    the worker subprocess on the pilot module alone. The parent still reads
+    the committed support files and generates its own request and policy.
+    """
+    import subprocess
+    from unittest.mock import Mock
+
+    directory = Path(request['directory'])
+    directory.parent.chmod(0o700)
+    # Bind the parent's two fresh IDs to the isolated artifacts prepared above.
+    ids = iter([uuid.UUID(directory.name), uuid.UUID(request['run_id'])])
+    monkeypatch.setattr(pilot, 'uuid', SimpleNamespace(uuid4=lambda: next(ids), UUID=uuid.UUID))
+    inspection = dict(expected, source_revision=request['source_ref'], image_id=request['image_id'])
+    monkeypatch.setattr(pilot.support(), 'inspect_development_pilot', lambda **kwargs: inspection)
+
+    def worker(command, *, cwd, **kwargs):
+        assert command[-2] == '--owned-worker' and cwd == directory
+        sent = json.loads(Path(command[-1]).read_bytes())
+        assert sent['run_id'] == request['run_id'] and sent['route'] == 'subscription'
+        assert sent['selection_contract_sha256'] == inspection['selection_contract_sha256']
+        result = {**inspection, **child, 'mode': 'live', 'parent_request_id': sent['run_id']}
+        return subprocess.CompletedProcess(command, 2 if refusal else 0, pilot.canonical(result))
+
+    run = Mock(side_effect=worker)
+    monkeypatch.setattr(pilot, 'subprocess', SimpleNamespace(
+        run=run, check_output=subprocess.check_output, PIPE=subprocess.PIPE,
+        DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
+    # Use a new private folder under an allowed root, including on Linux
+    # where /private/tmp is absent. The publication guard remains intact.
+    anchor = Path('/private/tmp') if os.access('/private/tmp', os.W_OK) else _RECEIPTS
+    args = [arg for key in ('source_ref', 'image_id', 'image_home', 'service_auth_db',
+                            'external_holdout', 'external_holdout_sha256', 'capability_receipt')
+            if key in request for arg in ('--' + key.replace('_', '-'), str(request[key]))]
+    with tempfile.TemporaryDirectory(dir=anchor) as owned:
+        output = Path(owned) / 'unit-result.json'
+        rc = pilot.main(['--live', '--source-branch', 'fixture', '--profile', 'claude-opus',
+                         '--route', 'subscription', '--output', str(output), *args])
+        run.assert_called_once()
+        report = json.loads(output.read_bytes())
+        summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert summary['output'] == str(output)
+        assert summary['status'] == report['status']
+        for key in ('developer_accepted', 'mar_i_complete'):
+            assert summary[key] is False and report[key] is False
+        assert report['parent_request_id'] == request['run_id']
+        assert summary['full_developer_passed'] is report['full_developer_passed']
+        return rc, report
+
+
+def _check_minimal_receipt(tmp_path, monkeypatch, capsys, value):
+    home = tmp_path / 'home'
+    (home / 'pilots').mkdir(parents=True)
+    request = dict(directory=str(home / 'pilots' / uuid.uuid4().hex), image_home=str(home),
+                   run_id=str(uuid.uuid4()), source_ref='c' * 40, image_id='d' * 64,
+                   service_auth_db=str(tmp_path / 'no-service'), external_holdout=str(tmp_path / 'no-holdout'))
+    refusal = value is not True
+    child = dict(full_developer_passed=value, status='unavailable' if refusal else 'full_developer_passed')
+    with monkeypatch.context() as isolated:
+        rc, report = _public_parent(isolated, capsys, request, {}, child, refusal=refusal)
+    assert rc == 2 and report['status'] == 'cleanup_unverified'
+    assert report['reason'] == ('worker_receipt_boolean_invalid' if refusal else 'worker_success_evidence_invalid')
+    assert report['full_developer_passed'] is False and report['parent_receipt_verified'] is False
+
+
 @pytest.mark.parametrize('witness,value', [
     ('/private/tmp/test_ws05_full_receipt_boolean_witness.py', 1),
     ('/private/tmp/test_ws05_full_receipt_boolean_witness.py', 'true'),
     ('/private/tmp/test_ws05_full_receipt_structured_witness.py', True),
 ])
 def test_original_public_parent_witness_now_returns_fixed_refusal(tmp_path, monkeypatch, capsys, witness, value):
-    """Run the original causal body unchanged; invert only its bad-outcome claim."""
+    """Exercise the public refusal using the original or the repository probe."""
     expected_hashes = {
         '/private/tmp/test_ws05_full_receipt_boolean_witness.py': '0caa84b92e16add480950384da4a56e5d4628667d852504cecc3ddf5581bc143',
         '/private/tmp/test_ws05_full_receipt_structured_witness.py': '85204ccf87599aedca3b68a588c94d9a1e533c6b85a545d6702c56e735c233d0',
     }
     path = Path(witness)
+    _check_probe_record(path, expected_hashes[witness])
     if not path.exists():
-        pytest.skip('reviewer causal witness is a local diagnostic, not a repository prerequisite')
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == expected_hashes[witness]
+        return _check_minimal_receipt(tmp_path, monkeypatch, capsys, value)
+
     spec = importlib.util.spec_from_file_location('unchanged_full_receipt_witness', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -791,7 +870,24 @@ async def test_complete_evidence_rejects_independent_boundary_damage(tmp_path, a
          verification['attempt'] / 'backend.log').write_bytes(b'changed passing log')
     elif damage == 'holdout':
         value['quality'][1]['checks'][1]['passed'] = False
-    elif damage == 'desktop_marker':
+    elif damage in ('desktop_marker', 'verifier_candidate', 'unresolved_event'):
+        _damage_parent_artifact(value, request, damage)
+    else:
+        task = verification['verification_task']
+        path = home / 'tasks' / task / 'state.json'
+        state = json.loads(path.read_bytes())
+        state['status'] = 'running'
+        atomic_json(path, state)
+    with pytest.raises(pilot.FullPilotUnavailable, match='worker_success_evidence_invalid'):
+        pilot.validate_success_evidence(value, expected, request, contract)
+
+
+
+def _damage_parent_artifact(value, request, damage):
+    from sandbox.durable import atomic_json
+    directory, home = Path(request['directory']), Path(request['image_home'])
+    verification = value['verification']
+    if damage == 'desktop_marker':
         evidence = home / 'tasks' / verification['development_task'] / 'verification' / verification['attempt']
         raw = b'no visible worker desktop\n'
         (evidence / 'desktop-probe.log').write_bytes(raw)
@@ -814,25 +910,50 @@ async def test_complete_evidence_rejects_independent_boundary_damage(tmp_path, a
             connection.execute('INSERT INTO agent_events(run_id,seq,type,tool,tool_call_id,created_at) VALUES(?,?,?,?,?,?)',
                 (request['run_id'], sequence, 'tool_call', 'selfedit_write', 'actual-unresolved', 'unit-date'))
     else:
-        task = verification['verification_task']
-        path = home / 'tasks' / task / 'state.json'
-        state = json.loads(path.read_bytes())
-        state['status'] = 'running'
-        atomic_json(path, state)
-    with pytest.raises(pilot.FullPilotUnavailable, match='worker_success_evidence_invalid'):
-        pilot.validate_success_evidence(value, expected, request, contract)
+        raise AssertionError(damage)
+
+
+def _check_parent_artifacts(tmp_path, registry, monkeypatch, capsys, damage):
+    with monkeypatch.context() as isolated:
+        policy = concrete_child_policy(tmp_path, isolated)
+        isolated.setenv('JARVIS_MODEL_ACCESS_CONFIG', str(policy))
+        child, expected, request, contract = backed_success(tmp_path, registry, 'claude-opus', 'subscription')
+        schemas = registry.openai_tools(list(pilot.SERVERS))
+        receipt, identity, receipt_path, _ = inert_native_order_receipt(
+            tmp_path, isolated, schemas, contract['model']['model'])
+        contract = bind_inert_native_artifacts(child, expected, request, registry, identity, receipt_path, receipt)
+        # All four cases start with valid, host-backed evidence. Change only
+        # the artifact under test, including its dependent integrity records.
+        assert pilot.validate_success_evidence(child, expected, request, contract) is True
+        if damage != 'honest':
+            _damage_parent_artifact(child, request, damage.replace('-', '_'))
+        child.update(full_developer_passed=True, status='full_developer_passed')
+        rc, report = _public_parent(isolated, capsys, request, expected, child)
+    honest = damage == 'honest'
+    assert rc == (0 if honest else 2)
+    assert report['full_developer_passed'] is honest
+    assert report['parent_receipt_verified'] is honest
+    if honest:
+        assert report['status'] == 'full_developer_passed'
+    else:
+        assert report['status'] == 'cleanup_unverified'
+        assert report['reason'] == 'worker_success_evidence_invalid'
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('damage', ['honest', 'desktop-marker', 'verifier-candidate', 'unresolved-event'])
 async def test_original_public_semantic_probe_honest_case_and_exact_inverses(
-        actual_developer_sdk_unit, monkeypatch, capsys, damage):
-    """Preserve the original public-main proof; invert only false successes."""
+        tmp_path, actual_developer_sdk_unit, monkeypatch, capsys, damage):
+    """Exercise the public entry point with honest and inconsistent artifacts."""
     path = Path('/private/tmp/test_ws05_full_parent_semantic_probes.py')
     expected_sha = 'b709a46e19f8a125841f1a714a7405fc30a3b6982357cb9765d155475d2966c8'
+    _check_probe_record(path, expected_sha)
     if not path.exists():
-        pytest.skip('reviewer semantic proof is local diagnostic material')
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == expected_sha
+        _, registry, calls = actual_developer_sdk_unit
+        _check_parent_artifacts(tmp_path, registry, monkeypatch, capsys, damage)
+        assert calls == []
+        return
+
     spec = importlib.util.spec_from_file_location('unchanged_full_semantic_proof', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -1029,9 +1150,33 @@ async def test_actual_full40_native_order_is_bound_at_all_pilot_boundaries(
     assert not os.path.lexists(receipt_path) and not os.path.lexists(binary_path)
 
 
-def test_independent_native_order_diagnostic_is_preserved():
-    """The external causal diagnostic stays unchanged and is not acceptance."""
+@pytest.mark.asyncio
+async def test_independent_native_order_diagnostic_is_preserved(actual_developer_sdk_unit, tmp_path, monkeypatch):
+    """Reproduce the order mismatch and verify its independent record."""
+    from jarvis import subscription_tools as native
+    from jarvis.model_execution import ModelToolReference
+    from jarvis.subscription import SubscriptionCapabilityError
+
     path = Path('/private/tmp/ws05_native_full40_order_audit.py')
-    if not path.exists():
-        pytest.skip('independent native-order diagnostic is local review material')
-    assert pilot.digest(path.read_bytes()) == '2f63212d9a30ba3fd2d132f8e86dd6de4bb31891968d2ec1578016f9c8dfa5df'
+    expected = '2f63212d9a30ba3fd2d132f8e86dd6de4bb31891968d2ec1578016f9c8dfa5df'
+    record = json.loads((_RECEIPTS / 'mar-full-native-order-2026-10-06.json').read_bytes())
+    assert record['original_diagnostic_sha256'] == expected
+    if os.path.lexists(path):
+        assert pilot.digest(path.read_bytes()) == expected
+
+    _, registry, calls = actual_developer_sdk_unit
+    schemas = registry.openai_tools(list(pilot.SERVERS))
+    names = [tool['function']['name'] for tool in schemas]
+    declared = pilot.support().full_registry_contract()['declared_tool_names']
+    assert len(names) == len(declared) == len(set(names)) == 40
+    assert set(names) == set(declared)
+    assert names[:13] == list(declared[:13])
+    assert names[13].startswith('runlog_') and declared[13].startswith('selfedit_')
+    model = pilot.selection_contract('claude-opus', 'subscription')[0]['model']['model']
+    _, identity, _, _ = inert_native_order_receipt(tmp_path, monkeypatch, schemas, model)
+    refs = tuple(ModelToolReference(s['function']['name'], s['function']['parameters'],
+                                    s['function']['description']) for s in schemas)
+    with pytest.raises(SubscriptionCapabilityError):
+        native._validate_native_receipt(model, list(declared), refs)
+    assert pilot.validate_native_schema_receipt(model, schemas) == identity
+    assert calls == []
