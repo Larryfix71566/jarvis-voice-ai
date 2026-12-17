@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-40]
-prs: []
+prs: [537]
 ---
 
 # WS-40 subscription enforcement
