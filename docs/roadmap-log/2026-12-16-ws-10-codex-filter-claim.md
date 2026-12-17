@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-10]
-prs: []
+prs: [548]
 ---
 
 # WS-10 · Offline privacy and source filtering claim
