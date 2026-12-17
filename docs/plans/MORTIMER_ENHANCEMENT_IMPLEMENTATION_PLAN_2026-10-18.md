@@ -239,6 +239,7 @@ alter the routing candidate shortlist or WS-44 speech ownership.
 | Parakeet Ultra | Fast local comparator, subject to verified local artifact and license. |
 | `CohereLabs/cohere-transcribe-2.0-nano` (450M) | Priority low-latency candidate; start with a reviewed 4-bit MLX conversion. |
 | `CohereLabs/cohere-transcribe-2.0` (2B, benchmark label Large) | Noise/accuracy challenger; start with a reviewed 4-bit MLX conversion. |
+| `voxnexusai/VoxNexus-ASR-en-24M-v1` (24M) | High-priority native-streaming challenger to Nano; reviewed INT8 ONNX export, sherpa-onnx CPU path initially. |
 
 **Evidence for intake, not adoption:** [Cohere's December 7 release](https://docs.cohere.com/v2/changelog/transcribe-2),
 [Nano model card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
@@ -271,8 +272,9 @@ evaluation protocol, with the proposed final inventory of 100 synthetic cases
 (20 routine, 20 names/numbers/arguments, 20 noise/accent, 15 pauses/corrections/
 multi-intent, 10 silence/clarification, 10 interruption/failure, 5 private-route
 cases). Five paired repetitions across at least three windows yield at most
-2,500 final case trials if all five variants qualify; screening may eliminate
-variants and extra safety stress is separate. Freeze exact artifacts, settings,
+3,000 final case trials if all six variants qualify (expanded by Larry's
+December 11 VoxNexus intake below); screening may eliminate variants and extra
+safety stress is separate. Freeze exact artifacts, settings,
 oracles, split and resource caps before runs. Record WER, false activations,
 critical slot/tool/argument errors, abstention, endpoint and ASR timings,
 first useful audible playback p50/p95, interruption stop, cold/warm memory,
@@ -287,6 +289,72 @@ no new paid routes. Retain raw traces and distinguish failure from unavailable
 or inconclusive. Report qualifying evidence through WS-13; adoption requires
 Larry's separate decision. No test execution, setup or deployment authorized
 by this amendment.
+
+#### ASR candidate intake: VoxNexus native streaming (2026-12-11)
+
+Larry requested adding the December 11 Model Watch candidate to existing testing.
+The sixth comparator above is a high-priority challenger to the segmented
+Cohere Nano path, not an approved replacement or a second harness. Keep the
+other five comparator roles and all existing gates; the expanded trial ceiling
+above supersedes only the previous five-variant count.
+
+**Evidence for intake, not adoption.** The [December 9 technical report](https://arxiv.org/abs/2612.14803)
+and [Open VN benchmark code and results](https://github.com/VoxNexusAI/voxnexus-asr-bench)
+describe a 24M English Zipformer transducer with streaming and offline modes.
+The first-party Open VN English macro WER across 27 components is 13.09% in
+0.96-second streaming mode and 11.81% offline. These are different decoding
+conditions; neither is a measured comparison with Cohere on Mortimer. The
+published ONNX exports are approximately 91 MB-class FP32 and 26 MB-class INT8;
+confirm exact bytes and hashes at acquisition. File size is not resident or
+peak combined memory. Phone throughput, including the open-runtime results,
+does not establish Mac speech-end-to-playback latency. Do not attribute the
+unreleased proprietary engine's performance to the ONNX export. The
+[model card](https://huggingface.co/voxnexusai/VoxNexus-ASR-en-24M-v1)
+was not accessible during this amendment's source recheck; confirm the actual
+model-weight license, access terms, revision and artifact manifest before any
+separately authorized acquisition. Benchmark code licensing does not establish
+model-weight licensing.
+
+**Bounded variant design.** Evaluate the released INT8 streaming export through
+a reviewed local sherpa-onnx build, using the watch's reported 2.0.2 reference
+and 2.0.4 compatibility candidate only if their exact macOS ARM64 builds and
+model compatibility are verified. Select and freeze one eligible runtime in
+development before screening/held-out runs; any further runtime or offline
+FP32/INT8 ablation is separately labeled and budgeted, not silently counted as
+a seventh finalist. Record the encoder/decoder/joiner and token artifacts,
+hashes, CPU thread count, audio rate, chunk/lookahead, endpoint policy and
+runtime dependencies. Require offline inference after acquisition and local
+network/sink isolation. Model-card terms or compatibility unresolved means
+blocked, not permission to bypass access restrictions.
+
+Test the released 960 ms chunk configuration first. Measure first partial,
+last revision, endpoint-to-final and acoustic-end-to-final delay, including
+the reference adapter's reported trailing-silence flush (verify the actual
+implementation; distinguish synthetic padding from real waiting), lost final
+words, premature endpoint, false activation, pauses, corrections, reconnect,
+barge-in, cancellation, stale callbacks and any transcript-driven duplicate
+or early tool action. No action from provisional text. Smaller chunks or
+altered endpointing are development-only ablations where supported; freeze
+settings before held-out tests and preserve hands-free behavior.
+
+Reuse the preceding 100-case held-out corpus and existing separate development
+and screening sets; include noisy/far-field speech, accents, names, numbers,
+negation, corrections, ambiguous/multi-intent requests, malformed arguments,
+silence and synthetic private-route/failure tests. Keep the selected local
+Jarvis TTS, router, decision interface, fixture state and initial turn policy
+fixed. Compare the paired exact intent/tool/argument and final-state oracles
+as well as WER. Measure p50/p95 useful audible playback, legacy backend
+latency separately, interruption stop, CPU/GPU utilization, combined peak
+memory/cache/swap/thermal and sustained concurrent local ASR/router/TTS load.
+The CPU-headroom advantage is a hypothesis, not a measured result. Use the
+same existing approved backend targets and separately proposed playback
+targets, material-gain and non-inferiority criteria, and applicable three-day
+observation. Stop for private egress, unauthorized/critical misroutes,
+premature actions, unsupported runtime or unacceptable resource pressure.
+Retain raw paired timing/error traces and uncertainty; report retain/incumbent,
+inconclusive, blocked or candidate for separately approved adoption honestly.
+No model download, installation, benchmark run, configuration change or
+deployment is authorized by this documentation amendment.
 
 ### 3.3 Jev — ON HOLD
 
