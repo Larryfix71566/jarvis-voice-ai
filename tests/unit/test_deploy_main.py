@@ -375,3 +375,77 @@ def test_swift_gate_preserves_log_while_process_is_still_running(tmp_path):
     assert visible, "native diagnostics must be durable while a process is stalled"
     assert proc.returncode == 0, stderr
     assert "AFTER_GATE" in stdout
+
+
+@pytest.mark.parametrize("early", [
+    "Test Case 'phone' skipped (0.001 seconds).",
+    "Executed 28 tests, with 4 tests skipped and 0 failures",
+    "Executed 1 test, with 1 test skipped and 0 failures",
+    "Executed 10 tests, with 1 failure",
+    "Test Suite 'PhoneRemoteAuthorityTests.xctest' failed",
+])
+def test_swift_gate_rejects_earlier_incomplete_suite(tmp_path, early):
+    script, env, _ = _swift_gate_harness(tmp_path)
+    env["TALLY"] = early + "\nExecuted 810 tests, with 0 failures"
+    result = subprocess.run([BASH, str(script)], env=env, capture_output=True, timeout=10)
+    assert result.returncode and b"AFTER_GATE" not in result.stdout
+
+
+@pytest.mark.parametrize("phone", [True, False])
+def test_host_tally_requires_both_test_bundles(tmp_path, phone):
+    script, env, _ = _swift_gate_harness(tmp_path)
+    script.write_text(script.read_text().replace("swift_gate package native", "swift_gate package mortimerhost"))
+    bundles = ["MortimerHost"] if not phone else ["PhoneRemoteAuthority", "MortimerHost"]
+    env["TALLY"] = "\n".join(
+        f"Test Suite '{name}Tests.xctest' passed at 00:00.\n Executed 12 tests, with 0 failures"
+        for name in bundles)
+    result = subprocess.run([BASH, str(script)], env=env, capture_output=True, timeout=10)
+    assert (result.returncode == 0) == phone
+
+
+def test_competing_deployment_refused_before_git_or_shared_log(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    git = fake / "git"
+    git.write_text('#!/bin/sh\necho fetch >> "$HOME/events"\n'
+                   'while [ ! -f "$HOME/release" ]; do sleep .05; done\nexit 1\n')
+    git.chmod(0o700)
+    env = {"HOME": str(home), "PATH": f"{fake}:/usr/bin:/bin"}
+    cmd = [BASH, str(SCRIPT)]
+    root = home / "MortimerRollback"
+    old = root / "deploy-verify-abcdef0"
+    old.mkdir(parents=True)
+    (old / "work").write_text("preserve")
+    first = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 8
+        while not (home / "events").exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert first.poll() is None
+        for args in ([], ["--install-held", "--approval-receipt", "fixture"]):
+            second = subprocess.run(cmd + args, env=env, capture_output=True, timeout=5)
+            assert second.returncode != 0 and b"lease" in second.stderr
+        assert (home / "events").read_text() == "fetch\n"
+        assert len(list((root / "logs").glob("deploy-main-*.log"))) == 1
+        assert (root / ".held-deploy.lock/owner.json").exists()
+    finally:
+        (home / "release").touch()
+        first.communicate(timeout=10)
+    assert first.returncode != 0
+    assert not (root / ".held-deploy.lock").exists()
+    assert (old / "work").read_text() == "preserve"
+
+
+def test_reuse_never_promotes_legacy_skipped_log(tmp_path):
+    logs = tmp_path / "MortimerRollback/logs"
+    logs.mkdir(parents=True)
+    (logs / "deploy-main-old.log").write_text(
+        "origin/main: abcdef0\nExecuted 1 tests, with 0 failures\n"
+        "Executed 3 tests, with 1 tests skipped and 0 failures\n2 passed, 7 skipped\n")
+    result = subprocess.run([BASH, str(SCRIPT), "--reuse-verification"],
+                            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+                            capture_output=True, timeout=5)
+    assert result.returncode == 2 and b"fresh verification" in result.stderr
+    assert len(list(logs.iterdir())) == 1
