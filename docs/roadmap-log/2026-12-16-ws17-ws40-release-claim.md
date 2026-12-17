@@ -2,7 +2,7 @@
 date: 2026-12-16
 system: codex
 rows: [WS-17, WS-40]
-prs: []
+prs: [530]
 ---
 
 # Deployment verification and subscription enforcement assignments
