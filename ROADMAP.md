@@ -1784,7 +1784,11 @@ runtime and remaining shared allowance are not established by source review.
 
 #### Subscription Watch recommendations and shared intake — 2026-12-19
 
-Larry clarified that automatic roadmap proposals cover **both** Mortimer Model Watch and Claude & Codex Subscription Watch. Each watch checks existing plans and open PRs before submitting qualifying recommendations. Consolidate overlaps into one documentation PR. Larry retains merge authority. Native ingestion remains read-only.
+Automatic roadmap proposals cover **models, features and subscriptions**. The daily Mortimer Model & Feature Watch evaluates new or improved capabilities independently of model releases and benchmarks. The six-hour Claude & Codex Subscription Watch tracks entitlement and access changes.
+
+A feature qualifies when official evidence shows a concrete Mortimer use case, removes a blocker or materially improves privacy or reliability. Record platform and rollout limits, the affected workstream, priority, a test, watch or defer decision and a synthetic success criterion. Revisit deferred items when availability changes. For example, update the existing visual guidance proposal if platform support changes. No feature activates automatically.
+
+Each watch checks existing plans and open PRs before submitting qualifying recommendations. Consolidate overlaps into one documentation PR. Larry retains merge authority. Native ingestion remains read-only.
 
 The December 18 subscription findings extend the tests above. Host architecture, installed versions, SDK use and account eligibility require local verification.
 
