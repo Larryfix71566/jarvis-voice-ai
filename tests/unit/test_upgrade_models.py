@@ -50,8 +50,26 @@ def service(tmp_path: Path) -> SelfEditService:
 
 
 REGISTRY = {
-    "default": "kimi-k2",
+    "default": "or-grok-4.3",
     "profiles": [
+        {
+            "name": "or-grok-4.3",
+            "label": "Grok",
+            "provider": "openrouter",
+            "model": "x-ai/grok-4.3",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key_env": "OPENROUTER_API_KEY",
+            "temperature": None,
+        },
+        {
+            "name": "or-gemini-flash",
+            "label": "Gemini",
+            "provider": "openrouter",
+            "model": "google/gemini-3.7-flash",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key_env": "OPENROUTER_API_KEY",
+            "temperature": 0.2,
+        },
         {
             "name": "kimi-k2",
             "label": "Kimi K2.7 Code",
@@ -83,8 +101,10 @@ def registry_file(tmp_path: Path) -> Path:
 
 @pytest.fixture(autouse=True)
 def clean_profile_env(monkeypatch):
+    monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "0")
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "legacy")
     for var in ("JARVIS_UPGRADE_PROFILE", "JARVIS_UPGRADE_MODELS",
-                "MOONSHOT_API_KEY", "ANTHROPIC_API_KEY",
+                "MOONSHOT_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
                 "JARVIS_UPGRADE_MODEL", "JARVIS_UPGRADE_BASE_URL"):
         monkeypatch.delenv(var, raising=False)
 
@@ -122,54 +142,51 @@ class _Completions:
         return _Resp()
 
 
-def _legacy_agent(service, client, monkeypatch, tmp_path):
+def test_missing_registry_cannot_reactivate_openai(service, monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_UPGRADE_MODELS", str(tmp_path / "nonexistent.yaml"))
-    return ua.UpgradeAgent(
+    monkeypatch.setenv("JARVIS_UPGRADE_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    monkeypatch.setattr(ua.llm_client, "make_sync_client",
+                        lambda **kwargs: pytest.fail("unexpected direct API client"))
+    agent = ua.UpgradeAgent(
         service,
         config_path=service.repo_root / "config" / "upgrade_agent.yaml",
-        client_factory=lambda: client,
     )
-
-
-def test_legacy_mode_without_registry(service, monkeypatch, tmp_path):
-    client = CapturingClient()
-    agent = _legacy_agent(service, client, monkeypatch, tmp_path)
     assert agent.profile_name is None
     assert agent.model == "gpt-4.1-mini"
     assert agent.model_label() == "gpt-4.1-mini"
     result = agent.run("change the readme")
-    assert result["ok"] is True
-    assert client.requests[0]["model"] == "gpt-4.1-mini"
-    assert client.requests[0]["temperature"] == 0.2
+    assert not result["ok"] and not result["session_started"]
+    assert "retired" in result["summary"]
 
 
 def test_registry_loads_and_default_resolves(service, registry_file):
     agent = ua.UpgradeAgent(
         service, registry_path=registry_file, client_factory=CapturingClient
     )
-    assert agent.profile_name == "kimi-k2"
-    assert agent.model == "kimi-k2.7-code"
-    assert agent.base_url == "https://api.moonshot.ai/v1"
-    assert agent.model_label() == "kimi-k2 (kimi-k2.7-code)"
+    assert agent.profile_name == "or-grok-4.3"
+    assert agent.model == "x-ai/grok-4.3"
+    assert agent.base_url == "https://openrouter.ai/api/v1"
+    assert agent.model_label() == "or-grok-4.3 (x-ai/grok-4.3)"
 
 
 def test_env_var_overrides_registry_path(service, registry_file, monkeypatch):
     monkeypatch.setenv("JARVIS_UPGRADE_MODELS", str(registry_file))
     agent = ua.UpgradeAgent(service, client_factory=CapturingClient)
-    assert agent.profile_name == "kimi-k2"
+    assert agent.profile_name == "or-grok-4.3"
 
 
 def test_explicit_profile_beats_env_beats_default(service, registry_file, monkeypatch):
-    monkeypatch.setenv("JARVIS_UPGRADE_PROFILE", "claude-opus")
+    monkeypatch.setenv("JARVIS_UPGRADE_PROFILE", "or-gemini-flash")
     agent = ua.UpgradeAgent(
         service, registry_path=registry_file, client_factory=CapturingClient
     )
-    assert agent.profile_name == "claude-opus"  # env beats default
+    assert agent.profile_name == "or-gemini-flash"  # env beats default
     agent2 = ua.UpgradeAgent(
-        service, registry_path=registry_file, profile="kimi-k2",
+        service, registry_path=registry_file, profile="or-grok-4.3",
         client_factory=CapturingClient,
     )
-    assert agent2.profile_name == "kimi-k2"  # explicit beats env
+    assert agent2.profile_name == "or-grok-4.3"  # explicit beats env
 
 
 def test_unknown_profile_raises_with_available_names(service, registry_file):
@@ -178,47 +195,68 @@ def test_unknown_profile_raises_with_available_names(service, registry_file):
             service, registry_path=registry_file, profile="gpt-99",
             client_factory=CapturingClient,
         )
-    assert "claude-opus" in str(exc.value) and "kimi-k2" in str(exc.value)
+    assert "or-gemini-flash" in str(exc.value) and "or-grok-4.3" in str(exc.value)
 
 
 def test_temperature_null_is_omitted_from_request(service, registry_file):
     client = CapturingClient()
     agent = ua.UpgradeAgent(
-        service, registry_path=registry_file, profile="kimi-k2",
+        service, registry_path=registry_file, profile="or-grok-4.3",
         client_factory=lambda: client,
     )
-    agent.run("touch the readme")
+    assert agent.run("touch the readme")["ok"]
+    assert client.requests[0]["model"] == "x-ai/grok-4.3"
     assert "temperature" not in client.requests[0]  # D-003: omit entirely
 
 
 def test_temperature_sent_when_set(service, registry_file):
     client = CapturingClient()
     agent = ua.UpgradeAgent(
-        service, registry_path=registry_file, profile="claude-opus",
+        service, registry_path=registry_file, profile="or-gemini-flash",
         client_factory=lambda: client,
     )
-    agent.run("touch the readme")
+    assert agent.run("touch the readme")["ok"]
+    assert client.requests[0]["model"] == "google/gemini-3.7-flash"
     assert client.requests[0]["temperature"] == 0.2
 
 
 def test_missing_api_key_fails_fast(service, registry_file):
-    agent = ua.UpgradeAgent(service, registry_path=registry_file, profile="kimi-k2")
+    agent = ua.UpgradeAgent(service, registry_path=registry_file, profile="or-grok-4.3")
     assert agent._key_missing and agent._client is None
     result = agent.run("touch the readme")
     assert result["ok"] is False
     assert result["session_started"] is False
-    assert "MOONSHOT_API_KEY" in result["summary"]
+    assert "OPENROUTER_API_KEY" in result["summary"]
+
+
+@pytest.mark.parametrize("profile", ["kimi-k2", "claude-opus"])
+def test_retired_env_profile_cannot_fall_back_to_keyed_default(
+    service, registry_file, monkeypatch, profile,
+):
+    monkeypatch.setenv("JARVIS_UPGRADE_PROFILE", profile)
+    for key in ("MOONSHOT_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.setenv(key, "synthetic")
+    monkeypatch.setattr(ua.llm_client, "make_sync_client",
+                        lambda **kwargs: pytest.fail("unexpected model client"))
+    agent = ua.UpgradeAgent(service, registry_path=registry_file)
+    result = agent.run("public fixture")
+    assert agent.profile_name == profile
+    assert not result["ok"] and not result["session_started"]
+    assert "retired" in result["summary"]
 
 
 def test_available_models_reports_key_presence_without_material(
     service, registry_file, monkeypatch
 ):
-    monkeypatch.setenv("MOONSHOT_API_KEY", "sk-test-secret")
+    for key in ("MOONSHOT_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.setenv(key, "sk-test-secret")
     models = ua.available_models(registry_file)
     by_name = {m["name"]: m for m in models}
-    assert by_name["kimi-k2"]["key_present"] is True
-    assert by_name["kimi-k2"]["default"] is True
-    assert by_name["claude-opus"]["key_present"] is False
+    assert by_name["or-grok-4.3"]["key_present"] is True
+    assert by_name["or-grok-4.3"]["default"] is True
+    for profile in ("kimi-k2", "claude-opus"):
+        assert by_name[profile]["key_present"] is False
+        assert by_name[profile]["key_env"] == ""
     assert "sk-test-secret" not in json.dumps(models)
 
 

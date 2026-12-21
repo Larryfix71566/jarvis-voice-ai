@@ -67,7 +67,9 @@ def test_payload_shape():
     assert opus["key_present"] is True
     assert opus["key_health"] == "ok"
     assert opus["key_health_detail"] == "200 from /models"
-    assert opus["routes"] == ["direct_api"]
+    # A cached healthy key cannot re-enable a retired route.
+    assert opus["routes"] == []
+    assert by_name["or-x"]["routes"] == ["direct_api"]
     assert by_name["or-x"]["key_present"] is False
     assert by_name["or-x"]["key_health"] == "unknown"
     assert payload["workloads"] == {

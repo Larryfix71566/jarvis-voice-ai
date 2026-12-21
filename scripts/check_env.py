@@ -132,68 +132,8 @@ _GITHUB_TOKENS = [
 
 
 def model_key_probe(base_url: str, api_key: str, model: str) -> tuple[str, str]:
-    """Return blocked before a request if the billing policy disallows probes.
-
-    Same contract as github_probe above, and for the same reason: every
-    other LLM key check in this repo is `os.environ.get(name)`, a presence
-    test, and presence is not validity. github_probe exists because
-    check_env said PASS for two days against a dead GITHUB_TOKEN; nothing
-    carried that lesson to a single model key until this function.
-
-    WHY chat/completions AND NOT GET /models. The first cut of
-    scripts/check_keys.py probed `/models` because it is free and
-    read-only. Measured on Larry's machine 2026-08-19, it reported
-    ANTHROPIC_API_KEY and OPENAI_API_KEY as REJECTED (401) while Mortimer
-    was answering questions by voice on that exact key: Anthropic's
-    OpenAI-compatibility layer authenticates /chat/completions with a
-    Bearer token but does not serve /models the same way. A probe must
-    exercise the SAME call the consumers make, or its verdict answers a
-    different question than the one asked.
-
-    Auth is evaluated before request validity on every provider here, so a
-    status that is NOT 401/403 means the key was accepted — even a 400 for
-    a malformed request. That is reported as ok with the reason attached,
-    never as a failure.
-
-    Never logs, prints, or returns the key, not even a prefix: the value
-    appears only in the Authorization header of the request it makes.
-    """
-    try:
-        require_model_api_access()
-    except ValueError as exc:
-        return "blocked", str(exc)
-    body = json.dumps({
-        "model": model,
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": "ping"}],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/chat/completions",
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}",
-                 "Content-Type": "application/json",
-                 "User-Agent": "mortimer-check-env"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return "ok", f"chat/completions accepted the key (HTTP {resp.status})"
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return "rejected", f"HTTP {exc.code} {exc.reason} — key was refused"
-        if exc.code == 402:
-            # Observed on Larry's OpenRouter key 2026-08-19. Auth succeeded,
-            # so the key is genuinely valid — but every model call through it
-            # will fail until the account is funded. "Valid" and "usable" are
-            # not the same claim, and this is the one status where they
-            # diverge, so it gets its own verdict rather than being rounded
-            # to the nearer neighbour.
-            return "unfunded", (
-                f"HTTP 402 Payment Required — the key is VALID but the "
-                f"account has no credit, so every call through it will fail")
-        return "ok", (f"auth passed; the request itself failed "
-                      f"(HTTP {exc.code} {exc.reason}) — key is valid")
-    except Exception as exc:  # noqa: BLE001
-        return "unreachable", f"{type(exc).__name__}: {str(exc)[:100]}"
+    """Preserve the key-health callback contract without making a model call."""
+    return "blocked", "Live model-key probes are disabled by the billing policy."
 
 
 def secret_source(name: str, pre_vault_env: dict[str, str],
@@ -238,60 +178,8 @@ def _load_model_registry() -> dict:
 
 def check_model_keys(env: dict[str, str], pre_vault_env: set[str],
                      vault_names: set[str]) -> None:
-    """Bulk key probes require permission before any registry or key read."""
-    try:
-        require_model_api_access(env)
-    except ValueError as exc:
-        report(None, "Model API probes disabled", str(exc))
-        return
-    try:
-        registry = _load_model_registry()
-    except FileNotFoundError:
-        return
-    except Exception as exc:  # noqa: BLE001
-        report(None, "Model key validity", f"could not read registry: {exc}")
-        return
-
-    groups: dict[tuple[str, str], dict] = {}
-    for prof in registry["profiles"].values():
-        if not isinstance(prof, dict):
-            continue
-        key_env = _profile_api_key(prof)
-        if not key_env:
-            continue
-        base = str(prof.get("base_url", ""))
-        g = groups.setdefault((key_env, base),
-                              {"model": str(prof.get("model", "")), "names": []})
-        g["names"].append(str(prof.get("name", "?")))
-
-    for (key_env, base), g in sorted(groups.items()):
-        used_by = ", ".join(g["names"])
-        source = secret_source(key_env, pre_vault_env, vault_names)
-        label = f"Key {key_env} -> {base}"
-        key = (os.environ.get(key_env) or env.get(key_env, "")).strip()
-        if not key:
-            report(False, label, f"MISSING (needed by {used_by})")
-            continue
-        outcome, detail = model_key_probe(base, key, g["model"])
-        if outcome == "blocked":
-            report(None, label, "probe disabled by billing policy")
-        elif outcome == "ok":
-            report(True, label, f"{detail} [source: {source}]")
-        elif outcome == "unfunded":
-            # A valid credential with no balance is a THIRD state, and
-            # collapsing it into either neighbour misleads: reported as ok it
-            # says a model will answer when every call will fail, reported as
-            # rejected it sends you to rotate a perfectly good key. The
-            # action is neither "renew" nor "nothing" — it is "add credit".
-            report(False, label,
-                   f"{detail} — breaks {used_by} [source: {source}]")
-        elif outcome == "rejected":
-            report(False, label,
-                   f"{detail} — breaks {used_by} [source: {source}]")
-        else:
-            # Never "renew this key": a blocked network and a dead
-            # credential call for opposite responses.
-            report(None, label, f"{detail} — NOT proven bad [source: {source}]")
+    """Presence of an API key cannot verify a subscription."""
+    report(None, "Model API probes disabled", "Check subscription readiness separately.")
 
 
 def check_github(env: dict[str, str], env_file_values: dict[str, str]) -> None:

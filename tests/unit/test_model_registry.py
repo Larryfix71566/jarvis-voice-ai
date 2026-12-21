@@ -153,37 +153,58 @@ class TestTierTwoConvenes:
         assert not (set(proposers) & set(judges)), (
             f"tier {tier} has a model both proposing and judging")
 
-    def test_tier_two_reaches_the_judge_target(self):
+    def test_retired_keys_cannot_fill_live_registry_seats(self, registry):
+        from jarvis.council import config as cc
+
+        proposers = cc.resolve_members(2, "proposers", registry=registry, seed="round-x")
+        judges = cc.resolve_members(2, "judges", registry=registry,
+                                    exclude=set(proposers), seed="round-x")
+        # The one eligible frontier model is reserved to judge. Retired API
+        # credentials must never make this pool appear to meet the two-judge target.
+        assert proposers == ["or-grok-4.3"]
+        assert judges == ["or-grok-4.6"]
+
+    @pytest.fixture
+    def frontier_pool(self, registry):
+        """Exercise full-size partitioning without adding real paid providers."""
+        profiles = dict(registry["profiles"])
+        for index in range(3):
+            name = f"fixture-{index}"
+            model = f"fixture/frontier-{index}"
+            profiles[name] = dict(profiles["or-grok-4.6"], name=name, model=model, identity=model)
+        return dict(registry, profiles=profiles)
+
+    def test_tier_two_reaches_the_judge_target(self, frontier_pool):
         """The first cut of the partition passed the caller's `exclude` into
         the basis, so the judges call reserved from an already-halved pool
         and produced ONE judge. One judge makes an abstention fatal and
         leaves select_winner's min/variance tiebreaks inert."""
         from jarvis.council import config as cc
-        proposers = cc.resolve_members(2, "proposers", seed="round-x")
+        proposers = cc.resolve_members(2, "proposers", registry=frontier_pool, seed="round-x")
         judges = cc.resolve_members(
-            2, "judges", exclude=set(proposers), seed="round-x")
+            2, "judges", registry=frontier_pool, exclude=set(proposers), seed="round-x")
         assert len(judges) >= cc.COUNCIL_JUDGE_TARGET
 
-    def test_tier_two_still_has_frontier_proposers(self):
+    def test_tier_two_still_has_frontier_proposers(self, frontier_pool):
         """Reserving judges must never consume the whole frontier tier —
         tier 2's purpose is frontier PROPOSALS, and a partition that fixed
         the crash by leaving nothing to propose would defeat it."""
         from jarvis.council import config as cc
-        frontier = {p["name"] for p in cc._profiles_for_tier_name("frontier")}
-        proposers = set(cc.resolve_members(2, "proposers", seed="round-x"))
+        frontier = {p["name"] for p in cc._profiles_for_tier_name("frontier", registry=frontier_pool)}
+        proposers = set(cc.resolve_members(2, "proposers", registry=frontier_pool, seed="round-x"))
         assert frontier & proposers
 
-    def test_the_partition_is_deterministic_for_one_round(self):
+    def test_the_partition_is_deterministic_for_one_round(self, frontier_pool):
         from jarvis.council import config as cc
-        first = cc.resolve_members(2, "judges", seed="round-x")
-        second = cc.resolve_members(2, "judges", seed="round-x")
+        first = cc.resolve_members(2, "judges", registry=frontier_pool, seed="round-x")
+        second = cc.resolve_members(2, "judges", registry=frontier_pool, seed="round-x")
         assert first == second
 
-    def test_the_partition_rotates_across_rounds(self):
+    def test_the_partition_rotates_across_rounds(self, frontier_pool):
         """A fixed split would make the same two models the permanent
         arbiters of every tier-2 winner."""
         from jarvis.council import config as cc
-        seen = {tuple(cc.resolve_members(2, "judges", seed=f"round-{i}"))
+        seen = {tuple(cc.resolve_members(2, "judges", registry=frontier_pool, seed=f"round-{i}"))
                 for i in range(40)}
         assert len(seen) > 1
 

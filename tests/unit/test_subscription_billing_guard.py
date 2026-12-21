@@ -120,7 +120,10 @@ async def test_catalog_cannot_route_unrelated_slug_to_retired_upstream():
         await execute_chat(None, rewritten, client_factory=Mock(side_effect=AssertionError))
 
 
-@pytest.mark.parametrize("model", ["openrouter/auto", "openrouter/free", "@saved", "openrouter/auto:online"])
+@pytest.mark.parametrize("model", [
+    "openrouter/auto", "openrouter/free", "@saved", "openrouter/auto:online",
+    "auto:online", "x-ai/grok-4.6@preset/saved",
+])
 def test_automatic_gateway_selection_refused(model):
     with pytest.raises(ProviderAccessError):
         llm_client.make_sync_client(api_key="fixture", base_url=URL, model=model)
@@ -178,3 +181,15 @@ def test_cached_gateway_selector_is_checked_before_dispatch():
             with validated_api_request(route, DataPolicy("approved_external"),
                                        {"model": route.model, "messages": [], **override}):
                 pytest.fail("Unverified routing reached dispatch")
+
+
+def test_example_configuration_keeps_subscription_defaults():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[2] / ".env.example").read_text()
+    env = dict(line.split("=", 1) for line in text.splitlines()
+               if "=" in line and not line.lstrip().startswith("#"))
+    for workload in ("VOICE_SUPERVISOR", "MEMORY", "BACKGROUND"):
+        assert env["JARVIS_MODEL_ROUTE_" + workload] == "subscription"
+    for field in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        assert not env.get(field)

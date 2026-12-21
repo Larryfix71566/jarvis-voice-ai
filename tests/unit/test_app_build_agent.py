@@ -133,7 +133,7 @@ class ScriptedClient:
 
 def _agent(workspace: AppWorkspace, client: ScriptedClient, config_path: Path) -> AppBuildAgent:
     return AppBuildAgent(
-        workspace, config_path=config_path, client_factory=lambda: client,
+        workspace, config_path=config_path, profile="or-grok-4.6", client_factory=lambda: client,
     )
 
 
@@ -168,26 +168,17 @@ def test_uses_app_build_config_section_loop_bound(workspace: AppWorkspace, agent
 def test_env_profile_fallback_is_appbuild_specific(
     workspace: AppWorkspace, agent_config_path: Path, monkeypatch,
 ):
-    """D7: JARVIS_APPBUILD_PROFILE is consulted (not JARVIS_UPGRADE_PROFILE)
-    when no explicit profile is passed. No registry file exists at this
-    config_path's directory, so profile resolution falls through to
-    legacy mode either way — this pins that the env var is READ without
-    raising, not that it changes the resolved model (that needs a real
-    registry, covered by test_subagent-style tests elsewhere)."""
-    monkeypatch.setenv(APPBUILD_PROFILE_ENV, "some-profile-name")
-    monkeypatch.delenv("JARVIS_UPGRADE_PROFILE", raising=False)
+    """D7: app builds prefer their own profile when both workflows are configured."""
+    monkeypatch.setenv(APPBUILD_PROFILE_ENV, "or-gemini-flash")
+    monkeypatch.setenv("JARVIS_UPGRADE_PROFILE", "or-grok-4.6")
     client = ScriptedClient([_msg(content="done")])
-    # No registry_path given -> load_model_registry falls back to the
-    # default registry (config/model_profiles.yaml), which DOES have profiles in this
-    # repo, so pass a path to a nonexistent registry to force legacy mode
-    # and isolate this test from the real registry contents.
     agent = AppBuildAgent(
         workspace, config_path=agent_config_path,
-        registry_path=Path("/nonexistent/registry.yaml"),
         client_factory=lambda: client,
     )
-    agent.run("small change")
-    assert client.calls == 1  # ran without raising
+    assert agent.profile_name == "or-gemini-flash"
+    assert agent.run("small change")["ok"]
+    assert client.calls == 1
 
 
 def test_run_produces_app_build_pr_end_to_end(workspace: AppWorkspace, tmp_path: Path):

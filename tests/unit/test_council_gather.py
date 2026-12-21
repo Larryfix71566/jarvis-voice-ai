@@ -152,6 +152,26 @@ def test_judge_failure_log_omits_exception_message(monkeypatch, caplog):
     assert "Traceback" not in caplog.text
 
 
+@pytest.mark.parametrize("override", [
+    {"provider": "moonshot"}, {"identity": "anthropic/alias"},
+    {"model": "openai/gpt-5"}, {"base_url": "https://api.deepseek.com/v1"},
+])
+def test_legacy_council_refuses_retired_profile_before_missing_key(monkeypatch, override):
+    from jarvis.provider_access import ProviderAccessError
+
+    monkeypatch.delenv("JARVIS_MODEL_ROUTING_ENABLED", raising=False)
+    monkeypatch.delenv("FIXTURE_API_KEY", raising=False)
+    profile = {
+        "name": "fixture", "model": "x-ai/grok-4.6", "provider": "openrouter",
+        "api_key_env": "FIXTURE_API_KEY", "base_url": "https://openrouter.ai/api/v1",
+        **override,
+    }
+    with pytest.raises(ProviderAccessError, match="retired"):
+        asyncio.run(council_mod._call_profile(
+            profile, "system", "public fixture", 1, rung="council",
+        ))
+
+
 def test_stricter_council_policy_rejects_external_route(monkeypatch):
     monkeypatch.setenv("FIXTURE_API_KEY", "synthetic-key")
     monkeypatch.delenv("JARVIS_MODEL_ROUTING_ENABLED", raising=False)

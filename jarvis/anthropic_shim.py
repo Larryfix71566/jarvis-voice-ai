@@ -1,61 +1,19 @@
-"""jarvis/anthropic_shim.py — a drop-in OpenAI-shaped client over Anthropic's
-native Messages API.
+"""Offline message translation helpers and retired Anthropic client names.
 
-MORTIMER_OPTIMIZATION_PLAN.md Phase 1 (Rev 3.2), Path B, landing step (i).
-
-Why this exists: Anthropic's OpenAI-compatibility layer does not support
-prompt caching (confirmed against platform.claude.com, 2026-09-01) — every
-Anthropic-direct call site in this repo (jarvis/agents/base.py,
-jarvis/agents/upgrade_agent.py, jarvis/council/council.py) is built against
-`openai.OpenAI`/`AsyncOpenAI`'s `.chat.completions.create(...)` surface, and
-caching requires the native `anthropic.Anthropic`/`AsyncAnthropic` client
-instead. Rewriting those three call sites' request/response handling,
-their trust/draft/tool-loop logic, and every test that scripts
-`chat.completions.create` would be a much larger and riskier change than
-translating at the boundary. This module IS that boundary: it accepts the
-exact `model=`, `messages=`, `tools=`, `temperature=`, `extra_body=` shape
-those call sites already send, and returns a real `openai.types.chat.
-ChatCompletion` — so nothing downstream of `.create()` needs to know the
-call went to a different API.
-
-Verified against the real installed packages before writing a line of
-translation logic (no guessing from memory — both were pip-installed and
-introspected on 2026-09-01):
-  - `anthropic==0.125.0` (what `pipecat-ai[...,anthropic]`'s
-    `anthropic<1,>=0.49.0` constraint actually resolves to today).
-  - `openai==2.53.0`, `httpx==0.28.1` (this repo's own
-    requirements-lock.txt pins) — `openai`'s `APIStatusError`/
-    `APIConnectionError`/`APITimeoutError` take plain `httpx.Response`/
-    `httpx.Request` at this version (a newer openai pin uses a forked
-    `httpx2`; this repo's pin does not, so S9 below needs no translation
-    beyond swapping which exception class wraps the same httpx objects).
-  - `output_config`, `cache_control`, `system` (str or block list),
-    `tools`, `tool_choice`, `thinking`, `extra_body` are all named,
-    non-beta parameters on `anthropic.Anthropic().messages.create` at
-    0.125.0 — no `.beta.messages` namespace needed for anything this
-    module does (pipecat's own Path A service uses `.beta.messages` only
-    for interleaved-thinking betas this module never requests).
-  - `openai.types.completion_usage.PromptTokensDetails` already has a
-    native `cache_write_tokens` field alongside `cached_tokens` at this
-    openai version — so cache-write tokens ride the SAME OpenAI-shaped
-    field `jarvis.usage_ledger`'s OpenRouter alias reads (Phase 1 task 3),
-    not a bolted-on extra attribute.
-
-Rollback: this module is never imported except by `jarvis/llm_client.py`
-(Phase 1 landing step (ii)), and that factory only returns a shim when
-`JARVIS_ANTHROPIC_NATIVE` is unset/"1" AND the route is Anthropic-direct.
-Setting `JARVIS_ANTHROPIC_NATIVE=0` means this file is never touched at
-runtime.
+Old callers fail before any SDK construction or dispatch. Claude inference
+uses the separate subscription adapter. No environment flag enables this API.
 """
 
 from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 import anthropic
 import openai
+
+from jarvis.provider_access import ProviderAccessError
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import (
@@ -72,11 +30,7 @@ from openai.types.chat.chat_completion_message_function_tool_call import (
 )
 from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
 
-# Automatic caching, one breakpoint slot (S6): sent on every request so each
-# call in a multi-turn / multi-iteration loop can read the previous call's
-# prefix. See the module docstring's "Verified against" note for why no
-# `ttl` override is used here — 5-minute ephemeral is the safe default for
-# loops that iterate in seconds, not minutes.
+# Retain the original wire format for offline translation fixtures.
 _AUTO_CACHE = {"type": "ephemeral"}
 _LEADING_CACHE = {"type": "ephemeral"}  # S2: marks the stable system[0] block
 _DEFAULT_MAX_TOKENS = 8192  # native max_tokens is required; this repo's
@@ -350,59 +304,28 @@ def _build_request(**kwargs: Any) -> dict[str, Any]:
     return request
 
 
+def _refuse_direct_client() -> NoReturn:
+    raise ProviderAccessError("Anthropic API access is retired. Use the Claude subscription route.")
+
+
 class _ChatCompletionsShim:
-    def __init__(self, client: anthropic.Anthropic, model_holder: dict) -> None:
-        self._client = client
-        self._model_holder = model_holder
+    def __init__(self, client: Any, model_holder: dict) -> None:
+        # Accept the old constructor signature without retaining a transport.
+        pass
 
-    def create(self, **kwargs: Any) -> Any:
-        from jarvis.provider_access import require_api_access
-        require_api_access(provider="anthropic")
-        request = _build_request(**kwargs)
-        if kwargs.get("stream"):
-            return self._stream(request, model=kwargs["model"])
-        try:
-            msg = self._client.messages.create(**request)
-        except Exception as exc:
-            raise _translate_error(exc) from exc
-        return _convert_response(msg, model=kwargs["model"])
+    def create(self, **kwargs: Any) -> NoReturn:
+        _refuse_direct_client()
 
-    def _stream(self, request: dict[str, Any], *, model: str):
-        """Return OpenAI-shaped chunks from the pinned Anthropic Messages stream."""
-        from jarvis.provider_access import require_api_access
-        require_api_access(provider="anthropic")
-        try:
-            with self._client.messages.stream(**request) as stream:
-                yield from _openai_chunks(stream, model=model)
-        except Exception as exc:
-            raise _translate_error(exc) from exc
+    def _stream(self, request: dict[str, Any], *, model: str) -> NoReturn:
+        _refuse_direct_client()
 
 
-class _AsyncChatCompletionsShim:
-    def __init__(self, client: anthropic.AsyncAnthropic) -> None:
-        self._client = client
+class _AsyncChatCompletionsShim(_ChatCompletionsShim):
+    def __init__(self, client: Any) -> None:
+        pass
 
-    async def create(self, **kwargs: Any) -> Any:
-        from jarvis.provider_access import require_api_access
-        require_api_access(provider="anthropic")
-        request = _build_request(**kwargs)
-        if kwargs.get("stream"):
-            return self._stream(request, model=kwargs["model"])
-        try:
-            msg = await self._client.messages.create(**request)
-        except Exception as exc:
-            raise _translate_error(exc) from exc
-        return _convert_response(msg, model=kwargs["model"])
-
-    async def _stream(self, request: dict[str, Any], *, model: str):
-        from jarvis.provider_access import require_api_access
-        require_api_access(provider="anthropic")
-        try:
-            async with self._client.messages.stream(**request) as stream:
-                async for chunk in _async_openai_chunks(stream, model=model):
-                    yield chunk
-        except Exception as exc:
-            raise _translate_error(exc) from exc
+    async def create(self, **kwargs: Any) -> NoReturn:
+        _refuse_direct_client()
 
 
 def _stream_chunk(model: str, *, message_id: str, delta: ChoiceDelta,
@@ -535,56 +458,13 @@ def native_base_url(base_url: str | None) -> str | None:
     return stripped or None
 
 
-class _ChatShimBase:
-    """Shared `.chat.completions` / `.base_url` surface. `.base_url` is the
-    ORIGINAL plain string passed in (not the native-SDK-adjusted one
-    `native_base_url` derives, and not an `httpx.URL`) — every existing
-    caller already does `provider_from_base_url(str(client.base_url))`,
-    which only substring-matches "anthropic.com" and works the same
-    whether or not a `/v1` suffix is present, and `str()` of a plain
-    string is itself, so no caller needs to change."""
-
-    def __init__(self, base_url: str | None) -> None:
-        self.base_url = base_url or ""
-
-
-class AnthropicChatShim(_ChatShimBase):
-    """Sync drop-in for `openai.OpenAI` — used by
-    `jarvis/council/council.py` and `jarvis/agents/upgrade_agent.py`."""
+class AnthropicChatShim:
+    """Legacy import retained to give a clear refusal to stale callers."""
 
     def __init__(self, *, api_key: str, base_url: str | None = None,
                  timeout: float | None = None, max_retries: int | None = None) -> None:
-        from jarvis.provider_access import require_api_access
-        require_api_access(provider="anthropic")
-        super().__init__(base_url)
-        client_kwargs: dict[str, Any] = {"api_key": api_key}
-        resolved_base_url = native_base_url(base_url)
-        if resolved_base_url is not None:
-            client_kwargs["base_url"] = resolved_base_url
-        if timeout is not None:
-            client_kwargs["timeout"] = timeout
-        if max_retries is not None:
-            client_kwargs["max_retries"] = max_retries
-        self._anthropic = anthropic.Anthropic(**client_kwargs)
-        self.chat = type("_Chat", (), {"completions": _ChatCompletionsShim(self._anthropic, {})})()
+        _refuse_direct_client()
 
 
-class AsyncAnthropicChatShim(_ChatShimBase):
-    """Async drop-in for `openai.AsyncOpenAI` — used by
-    `jarvis/agents/base.py`."""
-
-    def __init__(self, *, api_key: str, base_url: str | None = None,
-                 timeout: float | None = None, max_retries: int | None = None) -> None:
-        from jarvis.provider_access import require_api_access
-        require_api_access(provider="anthropic")
-        super().__init__(base_url)
-        client_kwargs: dict[str, Any] = {"api_key": api_key}
-        resolved_base_url = native_base_url(base_url)
-        if resolved_base_url is not None:
-            client_kwargs["base_url"] = resolved_base_url
-        if timeout is not None:
-            client_kwargs["timeout"] = timeout
-        if max_retries is not None:
-            client_kwargs["max_retries"] = max_retries
-        self._anthropic = anthropic.AsyncAnthropic(**client_kwargs)
-        self.chat = type("_Chat", (), {"completions": _AsyncChatCompletionsShim(self._anthropic)})()
+class AsyncAnthropicChatShim(AnthropicChatShim):
+    """The asynchronous API client is retired as well."""

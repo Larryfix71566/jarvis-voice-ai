@@ -50,7 +50,7 @@ def retired_model(model) -> bool:
         return False
     name = model.strip().casefold().lstrip("~")
     # A gateway preset, auto router or fallback pool is not a fixed vendor.
-    if name.startswith(("@", "openrouter/", "auto/")) or name == "auto":
+    if "@" in name or name.startswith(("openrouter/", "auto/")) or name.split(":", 1)[0] == "auto":
         return True
     parts = [part.strip() for part in name.split("/")]
     if any(part in RETIRED_MODEL_VENDORS for part in parts):

@@ -531,6 +531,12 @@ async def _call_profile(
         raise ModelBudgetUnavailable("budget_unsupported_route")
 
     def _sync_call() -> tuple[str, dict[str, int] | None]:
+        from jarvis.provider_access import require_route_access
+        require_route_access(
+            "direct_api", resolved=True, provider=profile.get("provider"),
+            base_url=profile.get("base_url"), model=profile.get("model"),
+            identity=profile.get("identity"),
+        )
         resolved_route = None
         api_key_env = (resolved_route.api_key_env if resolved_route is not None
                        else profile.get("api_key_env", "OPENAI_API_KEY"))
@@ -547,9 +553,6 @@ async def _call_profile(
                 )
             )
             assert_route_allowed(route_for_policy, data_policy)
-        # The compatibility path must enforce the canonical vendor too.
-        from jarvis.provider_access import require_not_retired
-        require_not_retired(model=profile.get("identity"))
         client = (make_sync_route_client(resolved_route,
                                          timeout=COUNCIL_MEMBER_TIMEOUT_S,
                                          max_retries=0)
