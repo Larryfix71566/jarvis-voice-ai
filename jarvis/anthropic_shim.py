@@ -357,7 +357,7 @@ class _ChatCompletionsShim:
 
     def create(self, **kwargs: Any) -> Any:
         from jarvis.provider_access import require_api_access
-        require_api_access()
+        require_api_access(provider="anthropic")
         request = _build_request(**kwargs)
         if kwargs.get("stream"):
             return self._stream(request, model=kwargs["model"])
@@ -369,6 +369,8 @@ class _ChatCompletionsShim:
 
     def _stream(self, request: dict[str, Any], *, model: str):
         """Return OpenAI-shaped chunks from the pinned Anthropic Messages stream."""
+        from jarvis.provider_access import require_api_access
+        require_api_access(provider="anthropic")
         try:
             with self._client.messages.stream(**request) as stream:
                 yield from _openai_chunks(stream, model=model)
@@ -382,7 +384,7 @@ class _AsyncChatCompletionsShim:
 
     async def create(self, **kwargs: Any) -> Any:
         from jarvis.provider_access import require_api_access
-        require_api_access()
+        require_api_access(provider="anthropic")
         request = _build_request(**kwargs)
         if kwargs.get("stream"):
             return self._stream(request, model=kwargs["model"])
@@ -393,6 +395,8 @@ class _AsyncChatCompletionsShim:
         return _convert_response(msg, model=kwargs["model"])
 
     async def _stream(self, request: dict[str, Any], *, model: str):
+        from jarvis.provider_access import require_api_access
+        require_api_access(provider="anthropic")
         try:
             async with self._client.messages.stream(**request) as stream:
                 async for chunk in _async_openai_chunks(stream, model=model):
@@ -551,7 +555,7 @@ class AnthropicChatShim(_ChatShimBase):
     def __init__(self, *, api_key: str, base_url: str | None = None,
                  timeout: float | None = None, max_retries: int | None = None) -> None:
         from jarvis.provider_access import require_api_access
-        require_api_access()
+        require_api_access(provider="anthropic")
         super().__init__(base_url)
         client_kwargs: dict[str, Any] = {"api_key": api_key}
         resolved_base_url = native_base_url(base_url)
@@ -572,7 +576,7 @@ class AsyncAnthropicChatShim(_ChatShimBase):
     def __init__(self, *, api_key: str, base_url: str | None = None,
                  timeout: float | None = None, max_retries: int | None = None) -> None:
         from jarvis.provider_access import require_api_access
-        require_api_access()
+        require_api_access(provider="anthropic")
         super().__init__(base_url)
         client_kwargs: dict[str, Any] = {"api_key": api_key}
         resolved_base_url = native_base_url(base_url)

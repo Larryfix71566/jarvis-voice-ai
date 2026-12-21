@@ -131,12 +131,19 @@ def test_actual_owned_capability_cli_remains_dry(owned_pilot_source, tmp_path_fa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_static_selection_retains_ordinary_missing_tools_refusal():
+def test_static_selection_still_requires_native_tool_acceptance(monkeypatch):
     result = probe.selection('claude-opus', 'subscription')
-    assert result['ordinary_route_refusal'] == 'route lacks required capabilities: tools'
+    assert result['ordinary_route_refusal'] is None
     assert result['tools_under_test'] and result['production_route_ready'] is False
-    with pytest.raises(routing.ModelRouteError, match='lacks required capabilities'):
-        routing.resolve_model_route_checked('developer', explicit_profile='claude-opus', explicit_route='subscription')
+    route = routing.resolve_model_route_checked(
+        'developer', explicit_profile='claude-opus', explicit_route='subscription')
+    monkeypatch.delenv('JARVIS_SUBSCRIPTION_TOOLS_ENABLED', raising=False)
+    with pytest.raises(routing.ModelRouteError, match='native tool adapter is disabled'):
+        routing.make_route_client(route)
+    monkeypatch.setenv('JARVIS_SUBSCRIPTION_TOOLS_ENABLED', '1')
+    monkeypatch.delenv('JARVIS_SUBSCRIPTION_TOOL_CAPABILITY_RECEIPT', raising=False)
+    with pytest.raises(routing.ModelRouteError, match='acceptance receipt is required'):
+        routing.make_route_client(route)
 
 
 def test_production_capture_parent_remains_fixed_mac_authority():

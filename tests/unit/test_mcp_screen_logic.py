@@ -145,6 +145,19 @@ def _write_fake_screenshot(tmp_path: Path, size_bytes: int = 5000) -> Path:
 
 
 class TestScreenView:
+    @pytest.mark.parametrize("mode", ["legacy", "direct_apis_disabled", "subscription_only"])
+    def test_legacy_vision_client_cannot_construct_retired_api(self, monkeypatch, mode):
+        from unittest.mock import Mock
+        from jarvis.provider_access import ProviderAccessError
+
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic")
+        ctor = Mock(side_effect=AssertionError("unexpected screen API client"))
+        monkeypatch.setattr("openai.OpenAI", ctor)
+        with pytest.raises(ProviderAccessError):
+            logic._default_vision_client(VISION_REGISTRY["profiles"]["claude-sonnet"])
+        ctor.assert_not_called()
+
     def test_production_vision_route_uses_shared_execution_boundary(self, tmp_path, monkeypatch):
         import jarvis.vision as vision
         from jarvis.model_routing import AccessRoute, ResolvedModelRoute
@@ -154,13 +167,13 @@ class TestScreenView:
         shot = _write_fake_screenshot(tmp_path)
         expected_image = shot.read_bytes()
         route = ResolvedModelRoute(
-            workload="vision", profile_name="vision-profile", model="vision-model",
-            provider="openai", base_url="https://example.invalid/v1/",
+            workload="vision", profile_name="vision-profile", model="google/gemini-3.7-flash",
+            provider="openrouter", base_url="https://openrouter.ai/api/v1",
             route=AccessRoute(
                 "direct_api", "openai_compatible", "provider_api", "VISION_API_KEY",
                 "approved_external", capabilities=("text", "images"),
             ),
-            api_key_env="VISION_API_KEY", identity="openai/vision-model",
+            api_key_env="VISION_API_KEY", identity="google/gemini-3.7-flash",
             priority="interactive",
         )
         monkeypatch.setattr(vision, "resolve_vision_execution_route", lambda **kw: route)

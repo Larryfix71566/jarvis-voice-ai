@@ -5,8 +5,8 @@ variable from §6.1, plus the `${VAR}` expansion helper used by
 `SkillRegistry` when loading config/mcp_servers.yaml (§6.3).
 
 Validation rules (locked by the plan):
-- Missing OPENAI_API_KEY, DEEPGRAM_API_KEY or ELEVENLABS_API_KEY -> startup
-  error listing exactly which are missing.
+- Missing DEEPGRAM_API_KEY or ELEVENLABS_API_KEY -> startup error listing
+  which speech credentials are missing. Subscriptions need no model API key.
 - Missing TAVILY_API_KEY -> warning only (mcp-web degraded mode).
 - JARVIS_TIMEZONE must be a valid IANA name.
 """
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-REQUIRED_ENV_VARS = ("OPENAI_API_KEY", "DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")
+REQUIRED_ENV_VARS = ("DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 
@@ -50,18 +50,17 @@ class Settings(BaseSettings):
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
 
-    # LLM (OpenAI-compatible)
+    # Compatibility fields for explicitly configured third-party services.
+    # A key in the environment alone must never select a paid destination.
     openai_api_key: str = ""
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-4.1-mini"
+    openai_base_url: str = ""
+    openai_model: str = ""
     jarvis_llm_access_mode: str = "legacy"
 
     @model_validator(mode="after")
     def validate_llm_access(self):
         from jarvis.provider_access import access_mode
-        mode = access_mode({"JARVIS_LLM_ACCESS_MODE": self.jarvis_llm_access_mode})
-        if mode == "legacy" and not self.openai_api_key:
-            raise ValueError("OPENAI_API_KEY is required in legacy LLM access mode")
+        access_mode({"JARVIS_LLM_ACCESS_MODE": self.jarvis_llm_access_mode})
         return self
 
     # Speech
@@ -171,9 +170,9 @@ class Settings(BaseSettings):
     # JARVIS_MODEL_PROFILE_<WORKLOAD> overrides are read by
     # jarvis.model_routing; they never contain credential material.
     jarvis_model_access_config: str = "config/model_access.yaml"
-    jarvis_model_route_voice_supervisor: str = "direct_api"
-    jarvis_model_route_memory: str = "direct_api"
-    jarvis_model_route_background: str = "direct_api"
+    jarvis_model_route_voice_supervisor: str = "subscription"
+    jarvis_model_route_memory: str = "subscription"
+    jarvis_model_route_background: str = "subscription"
     # Staged rollout gate. False preserves existing provider behavior while
     # route adapters and privacy policy are validated; true enables the shared
     # model-access policy at background call sites.
@@ -381,7 +380,7 @@ def bridge_settings_to_env(settings=None) -> None:
         logger.warning("settings_env_bridge_degraded error_type=%s",
                        type(exc).__name__[:64])
 
-    # Settings validation FAILS without OPENAI/DEEPGRAM/ELEVENLABS keys —
+    # Settings validation FAILS without DEEPGRAM/ELEVENLABS keys —
     # none of which this function needs. Left there, a fresh checkout or a
     # CI run gets no bridge at all and children see the literal ${VAR}
     # again: the original bug, surviving in a different form. Read the three

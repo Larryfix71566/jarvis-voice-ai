@@ -22,9 +22,9 @@ async def test_actual_async_factory_keeps_identity_and_forwards_arguments_withou
     ticks = iter([10.0, 10.025])
     monkeypatch.setattr(llm_client, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     monkeypatch.setattr(usage_ledger, "record_call", lambda **_: pytest.fail("factory must not record/double-count"))
-    client = llm_client.make_async_client(api_key="synthetic-key", base_url="https://api.openai.com/v1", provider="openai")
+    client = llm_client.make_async_client(api_key="synthetic-key", base_url="https://openrouter.ai/api/v1", provider="openrouter")
     assert client is sdk
-    kwargs = {"model": "synthetic-model", "messages": [{"role": "user", "content": "public fixture"}],
+    kwargs = {"model": "x-ai/grok-4.6", "messages": [{"role": "user", "content": "public fixture"}],
               "tools": [{"type": "function", "function": {"name": "fixture", "parameters": {}}}], "max_tokens": 32}
     result = await client.chat.completions.create(**kwargs)
     assert result is response and observed == [kwargs]
@@ -33,19 +33,19 @@ async def test_actual_async_factory_keeps_identity_and_forwards_arguments_withou
     assert result._mortimer_api_call.duration_ms == pytest.approx(25)
 
 
-def test_sync_factory_keeps_native_provider_class_and_measurement(monkeypatch):
+def test_sync_factory_keeps_sdk_class_and_measurement(monkeypatch):
     response = completion()
-    class NativeShim:
+    class GatewayClient:
         def __init__(self, **_):
             self.chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **_: response))
-    monkeypatch.setattr(llm_client, "AnthropicChatShim", NativeShim)
-    client = llm_client.make_sync_client(api_key="synthetic-key", base_url="https://api.anthropic.com/v1", provider="anthropic")
-    assert isinstance(client, NativeShim)
-    assert client.chat.completions.create(model="synthetic", messages=[]) is response
+    monkeypatch.setattr(llm_client.openai, "OpenAI", GatewayClient)
+    client = llm_client.make_sync_client(api_key="synthetic-key", base_url="https://openrouter.ai/api/v1", provider="openrouter")
+    assert isinstance(client, GatewayClient)
+    assert client.chat.completions.create(model="x-ai/grok-4.6", messages=[]) is response
     assert response._mortimer_api_call.duration_ms >= 0
 
 
-async def test_openrouter_cache_control_is_preserved_under_measurement(monkeypatch):
+async def test_openrouter_extra_body_is_preserved_under_measurement(monkeypatch):
     response, observed = completion(), []
     async def create(**kwargs):
         observed.append(kwargs)
@@ -53,8 +53,8 @@ async def test_openrouter_cache_control_is_preserved_under_measurement(monkeypat
     sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(llm_client.openai, "AsyncOpenAI", lambda **_: sdk)
     client = llm_client.make_async_client(api_key="synthetic-key", base_url="https://openrouter.ai/api/v1", provider="openrouter")
-    assert await client.chat.completions.create(model="anthropic/fixture", messages=[], extra_body={"other": "kept"}) is response
-    assert observed[0]["extra_body"] == {"other": "kept", "cache_control": {"type": "ephemeral"}}
+    assert await client.chat.completions.create(model="x-ai/grok-4.6", messages=[], extra_body={"other": "kept"}) is response
+    assert observed[0]["extra_body"] == {"other": "kept"}
     assert response._mortimer_api_call.route_name == "direct_api"
 
 
@@ -90,10 +90,10 @@ async def test_streaming_initial_return_is_not_fabricated_as_full_duration(monke
         return stream
     sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(llm_client.openai, "AsyncOpenAI", lambda **_: sdk)
-    client = llm_client.make_async_client(api_key="synthetic-key", base_url="https://api.openai.com/v1", provider="openai")
-    await client.chat.completions.create(model="fixture", messages=[])
+    client = llm_client.make_async_client(api_key="synthetic-key", base_url="https://openrouter.ai/api/v1", provider="openrouter")
+    await client.chat.completions.create(model="x-ai/grok-4.6", messages=[])
     assert isinstance(stream._mortimer_api_call, usage_ledger.ApiCompletionMetadata)
-    assert await client.chat.completions.create(model="fixture", messages=[], stream=True) is stream
+    assert await client.chat.completions.create(model="x-ai/grok-4.6", messages=[], stream=True) is stream
     assert not hasattr(stream, "_mortimer_api_call")
 
 
@@ -105,9 +105,9 @@ async def test_failed_call_keeps_original_exception(monkeypatch):
         raise error
     sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(llm_client.openai, "AsyncOpenAI", lambda **_: sdk)
-    client = llm_client.make_async_client(api_key="synthetic-key", base_url=None, provider="openai")
+    client = llm_client.make_async_client(api_key="synthetic-key", base_url="https://openrouter.ai/api/v1", provider="openrouter")
     with pytest.raises(ProviderError) as raised:
-        await client.chat.completions.create(model="fixture", messages=[])
+        await client.chat.completions.create(model="x-ai/grok-4.6", messages=[])
     assert raised.value is error
 
 
@@ -123,8 +123,8 @@ async def test_async_cancellation_reaches_original_provider_and_records_nothing(
     sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     monkeypatch.setattr(llm_client.openai, "AsyncOpenAI", lambda **_: sdk)
     monkeypatch.setattr(usage_ledger, "record_call", lambda **_: pytest.fail("cancelled attempt invented accounting"))
-    client = llm_client.make_async_client(api_key="synthetic-key", base_url=None, provider="openai")
-    task = asyncio.create_task(client.chat.completions.create(model="fixture", messages=[]))
+    client = llm_client.make_async_client(api_key="synthetic-key", base_url="https://openrouter.ai/api/v1", provider="openrouter")
+    task = asyncio.create_task(client.chat.completions.create(model="x-ai/grok-4.6", messages=[]))
     await asyncio.wait_for(entered.wait(), timeout=1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -139,9 +139,9 @@ def test_prospective_attribution_is_saved_once_in_real_ledger(tmp_path, monkeypa
     response = completion()
     sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_: response)))
     monkeypatch.setattr(llm_client.openai, "OpenAI", lambda **_: sdk)
-    client = llm_client.make_sync_client(api_key="synthetic-key", base_url=None, provider="openai")
-    result = client.chat.completions.create(model="synthetic-model", messages=[])
-    usage_ledger.record_completion("analyst", "openai", "synthetic-model", result)
+    client = llm_client.make_sync_client(api_key="synthetic-key", base_url="https://openrouter.ai/api/v1", provider="openrouter")
+    result = client.chat.completions.create(model="x-ai/grok-4.6", messages=[])
+    usage_ledger.record_completion("analyst", "openrouter", "x-ai/grok-4.6", result)
     with sqlite3.connect(tmp_path / "costs.db") as conn:
         rows = conn.execute("SELECT route_name,billing_source,duration_ms,usage_known,input_tokens,output_tokens FROM llm_calls").fetchall()
     assert len(rows) == 1

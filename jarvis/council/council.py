@@ -547,20 +547,16 @@ async def _call_profile(
                 )
             )
             assert_route_allowed(route_for_policy, data_policy)
-        # Phase 1 (MORTIMER_OPTIMIZATION_PLAN.md, Rev 3.2, landing step
-        # (ii), 2026-09-02): llm_client.make_sync_client routes an
-        # Anthropic-direct profile through jarvis/anthropic_shim.py
-        # (prompt caching) instead of the plain OpenAI-compat client,
-        # unless JARVIS_ANTHROPIC_NATIVE=0. Every other provider (incl.
-        # OpenRouter, which gets task 4's cache_control passthrough for
-        # anthropic/* models) is unaffected.
+        # The compatibility path must enforce the canonical vendor too.
+        from jarvis.provider_access import require_not_retired
+        require_not_retired(model=profile.get("identity"))
         client = (make_sync_route_client(resolved_route,
                                          timeout=COUNCIL_MEMBER_TIMEOUT_S,
                                          max_retries=0)
                   if resolved_route is not None else
                   llm_client.make_sync_client(
                       api_key=api_key, base_url=profile.get("base_url"),
-                      provider=profile.get("provider"),
+                      provider=profile.get("provider"), model=profile["model"],
                   ))
         request: dict[str, Any] = {
             "model": resolved_route.model if resolved_route is not None else profile["model"],

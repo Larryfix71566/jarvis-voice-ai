@@ -21,6 +21,7 @@ from jarvis.model_execution import (
 )
 from jarvis.model_routing import AccessRoute, ModelRouteError, ResolvedModelRoute
 from jarvis.privacy_policy import DataPolicy
+from jarvis.provider_access import ProviderAccessError
 
 
 class FakeCompletions:
@@ -132,11 +133,19 @@ class BlockingAsyncStream(FakeAsyncStream):
 
 
 def resolved_route(*, privacy="confidential", capabilities=("text", "images")):
+    if privacy == "local_only":
+        return ResolvedModelRoute(
+            workload="developer", profile_name="test", model="m", provider="local",
+            base_url="", identity="test/m",
+            route=AccessRoute("local", "local_runtime", "local", None,
+                              privacy, capabilities=capabilities),
+            api_key_env=None,
+        )
     return ResolvedModelRoute(
-        workload="developer", profile_name="test", model="m", provider="test",
-        base_url="https://example.invalid", identity="test/m",
+        workload="developer", profile_name="test", model="m", provider="saygm",
+        base_url="https://api.saygm.com/v1", identity="test/m",
         route=AccessRoute("saygm", "saygm_gateway", "saygm_credit", "SAYGM_API_KEY",
-                          privacy, capabilities=capabilities),
+                          privacy, base_url="https://api.saygm.com/v1", capabilities=capabilities),
         api_key_env="SAYGM_API_KEY",
     )
 
@@ -161,20 +170,17 @@ async def test_execution_preserves_parent_request_and_route_metadata():
 
 
 @pytest.mark.asyncio
-async def test_execution_forwards_only_approved_anthropic_effort_parameter():
+async def test_approved_effort_cannot_authorize_a_retired_anthropic_api():
     route = replace(resolved_route(), provider="anthropic")
-    client = FakeClient()
-    await execute_chat(
-        ModelExecutionRequest(
-            "developer", "task-effort", "parent-effort", "hello",
-            extra_body={"output_config": {"effort": "medium"}},
-        ),
-        route, client_factory=lambda _: client,
-        admission=ModelAdmissionController(),
-    )
-    assert client.completions.kwargs["extra_body"] == {
-        "output_config": {"effort": "medium"}
-    }
+    with pytest.raises(ProviderAccessError):
+        await execute_chat(
+            ModelExecutionRequest(
+                "developer", "task-effort", "parent-effort", "hello",
+                extra_body={"output_config": {"effort": "medium"}},
+            ),
+            route, client_factory=lambda _: pytest.fail("retired client created"),
+            admission=ModelAdmissionController(),
+        )
 
 
 @pytest.mark.asyncio

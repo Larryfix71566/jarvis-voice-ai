@@ -576,9 +576,9 @@ def test_check_env_reads_the_split_pair(tmp_path, monkeypatch, capsys):
     check_env.check_model_registry()
     check_env.check_screen_vision()
     out = capsys.readouterr().out
-    assert "Model profile claude-opus (registry default) — ANTHROPIC_API_KEY present" in out
-    assert "Model profile codex-subscription — OPENAI_API_KEY missing" in out
-    assert "Screen vision — will use profile claude-opus" in out
+    assert "Model profile claude-opus (registry default) — no eligible direct API key" in out
+    assert "Model profile codex-subscription — no eligible direct API key" in out
+    assert "Screen vision — no eligible API vision profile has a key" in out
 
 
 def test_check_env_reports_an_unsafe_registry_instead_of_crashing(tmp_path, monkeypatch, capsys):

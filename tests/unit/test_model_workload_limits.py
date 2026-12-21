@@ -136,7 +136,8 @@ def test_resolved_route_snapshots_limits_without_starting_a_task_deadline(tmp_pa
     data = _access_config()
     path = _write_policy(tmp_path, data)
     resolved = resolve_model_route(
-        "analyst", policy_path=path, environ={"ANTHROPIC_API_KEY": "synthetic-key"},
+        "analyst", policy_path=path, explicit_profile="or-grok-4.3",
+        explicit_route="direct_api", environ={"OPENROUTER_API_KEY": "synthetic-key"},
     )
     assert resolved.limits == WorkloadLimits(**LIMIT_VALUES)
     assert {item.name for item in fields(resolved.limits)} == set(LIMIT_VALUES)
@@ -162,8 +163,8 @@ def test_native_route_selection_preserves_limits_for_execution_to_enforce(tmp_pa
 
 def test_descriptor_publishes_limits_without_account_or_billing_evidence():
     choice = describe_route_choice(
-        "analyst", "claude-sonnet-5", "direct_api", access_config=_access_config(),
-        environ={"ANTHROPIC_API_KEY": "secret-must-not-be-displayed"},
+        "analyst", "or-grok-4.3", "direct_api", access_config=_access_config(),
+        environ={"OPENROUTER_API_KEY": "secret-must-not-be-displayed"},
     )
     assert choice["compatible"] is True
     assert choice["limits"] == LIMIT_VALUES

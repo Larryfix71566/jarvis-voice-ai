@@ -68,26 +68,6 @@ class FakeLLM:
         self.functions[name] = handler
 
 
-class FakeAnthropicLLM:
-    """Mirrors AnthropicLLMService's constructor shape for the Path A
-    wiring tests below -- api_key is accepted but unused when a client is
-    given (matches the real service, which does `client or
-    AsyncAnthropic(api_key=api_key)`)."""
-
-    class Settings:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    def __init__(self, api_key, client, settings):
-        self.api_key = api_key
-        self.client = client
-        self.settings = settings
-        self.functions = {}
-
-    def register_function(self, name, handler):
-        self.functions[name] = handler
-
-
 class FakeTTS:
     class Settings:
         def __init__(self, **kwargs):
@@ -255,14 +235,15 @@ def test_best_effort_logs_omit_exception_content(caplog, event):
 
 @pytest.fixture
 def runtime(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "legacy")
     monkeypatch.setenv("JARVIS_DB_PATH", str(tmp_path / "wiring.db"))
     from jarvis.db import run_migrations
     run_migrations()
     settings = SimpleNamespace(
         deepgram_api_key="dg",
         openai_api_key="sk",
-        openai_base_url="http://llm",
-        openai_model="m",
+        openai_base_url="https://openrouter.ai/api/v1",
+        openai_model="x-ai/grok-4.6",
         elevenlabs_api_key="el",
         jarvis_name="Jarvis",
         jarvis_user_name="Boss",
@@ -344,34 +325,52 @@ def test_websocket_case_puts_the_client_message_processor_right_after_input(runt
     assert len(pipeline.processors) == 13   # the order above plus this processor
 
 
-def test_anthropic_base_url_builds_native_service_with_caching(runtime, fakes, monkeypatch):
-    """Phase 1 (Rev 3.2) landing step (iii), task 6: an Anthropic-direct
-    base_url with native routing on (the default) builds pipecat's own
-    AnthropicLLMService with prompt caching enabled -- not OpenAILLMService.
-    AnthropicLLMService is imported lazily inside its branch (same reason
-    the Google branch above it is), so it's patched at its real module
-    path rather than as a `bp` attribute -- `from pipecat.services.
-    anthropic.llm import X` re-reads that module's attribute fresh every
-    call to build_pipeline() (verified directly against pytest-monkeypatch
-    before relying on it here)."""
-    monkeypatch.setattr("pipecat.services.anthropic.llm.AnthropicLLMService", FakeAnthropicLLM)
-    runtime.settings.openai_base_url = "https://api.anthropic.com/v1/"
-    pipeline, llm, aggregators, pusher = build_pipeline(FakeTransport(), runtime)
-    assert isinstance(llm, FakeAnthropicLLM)
-    assert llm.settings.kwargs["enable_prompt_caching"] is True
-    assert llm.settings.kwargs["model"] == runtime.settings.openai_model
-    # The real anthropic.AsyncAnthropic client, built explicitly with the
-    # OpenAI-compat "/v1" suffix stripped -- the same bug step (ii) found
-    # and fixed in jarvis/anthropic_shim.py, reused here rather than
-    # trusting the service's own base_url-less default.
-    assert str(llm.client.base_url) == "https://api.anthropic.com"
+@pytest.mark.parametrize("native", ["0", "1"])
+@pytest.mark.parametrize("url,model", [
+    ("https://api.anthropic.com/v1/", "claude-sonnet-5"),
+    ("https://api.openai.com/v1", "gpt-4.1-mini"),
+    ("https://api.moonshot.ai/v1", "kimi-k3"),
+    ("https://api.deepseek.com/v1", "deepseek-chat"),
+    ("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-5"),
+    ("https://openrouter.ai/api/v1", "openai/gpt-5-mini"),
+    ("https://openrouter.ai/api/v1", "deepseek/deepseek-v3.2"),
+    ("https://openrouter.ai/api/v1", "moonshotai/kimi-k3"),
+    ("", ""),
+])
+def test_voice_refuses_retired_or_unbound_llm_before_construction(
+    runtime, fakes, monkeypatch, native, url, model,
+):
+    from jarvis.provider_access import ProviderAccessError
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("voice construction reached a service before billing refusal")
+
+    monkeypatch.setattr(bp, "DeepgramFluxSTTService", unexpected)
+    monkeypatch.setattr(bp.llm_client, "make_async_client", unexpected)
+    monkeypatch.setenv("JARVIS_ANTHROPIC_NATIVE", native)
+    runtime.settings.openai_base_url = url
+    runtime.settings.openai_model = model
+    with pytest.raises(ProviderAccessError):
+        build_pipeline(FakeTransport(), runtime)
 
 
-def test_anthropic_base_url_with_native_off_stays_on_openai_service(runtime, fakes, monkeypatch):
-    monkeypatch.setenv("JARVIS_ANTHROPIC_NATIVE", "0")
-    runtime.settings.openai_base_url = "https://api.anthropic.com/v1/"
-    pipeline, llm, aggregators, pusher = build_pipeline(FakeTransport(), runtime)
-    assert isinstance(llm, FakeLLM)
+def test_voice_uses_guarded_client_for_explicit_third_party(runtime, fakes, monkeypatch):
+    from unittest.mock import Mock
+
+    # Mirror Pipecat 1.4.0's SDK construction hook without creating a client.
+    class ConstructingLLM(FakeLLM):
+        def __init__(self, api_key, base_url, model):
+            super().__init__(api_key, base_url, model)
+            self._client = self.create_client(api_key=api_key, base_url=base_url)
+
+    factory = Mock()
+    monkeypatch.setattr(bp, "OpenAILLMService", ConstructingLLM)
+    monkeypatch.setattr(bp.llm_client, "make_async_client", factory)
+    _, llm, _, _ = build_pipeline(FakeTransport(), runtime)
+    factory.assert_called_once_with(
+        api_key="sk", base_url="https://openrouter.ai/api/v1", model="x-ai/grok-4.6",
+    )
+    assert llm._client is factory.return_value
 
 
 def test_flux_never_interrupts_on_its_own(runtime, fakes, monkeypatch):
@@ -432,7 +431,9 @@ def test_six_functions_registered(runtime, fakes):
         "progress_updates", "read_clipboard", "remember", "set_voice", "show_commands",
         "system_status", "ui_control", "view_screen",
     ]
-    assert llm.kwargs == {"api_key": "sk", "base_url": "http://llm", "model": "m"}
+    assert llm.kwargs == {
+        "api_key": "sk", "base_url": "https://openrouter.ai/api/v1", "model": "x-ai/grok-4.6",
+    }
 
 
 def test_brief_kill_switch_unregisters_tool_and_swaps_the_addendum(runtime, fakes, monkeypatch):

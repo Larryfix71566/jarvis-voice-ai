@@ -19,7 +19,7 @@ def isolated_preferences(monkeypatch):
 
 def catalog(*entries):
     return parse_catalog({"data": list(entries) or [{
-        "id": "claude-sonnet-5-TEE", "tier": "confidential",
+        "id": "x-ai/grok-4.6-TEE", "tier": "confidential",
         "gateway_provider": "chutes", "api_shapes": ["chat.completions"],
     }]})
 
@@ -35,7 +35,7 @@ def policy_path(tmp_path, **saygm_changes):
 async def test_catalog_proof_binds_actual_outbound_model_endpoint_and_capabilities(monkeypatch):
     monkeypatch.setenv("SAYGM_API_KEY", "fixture-key")
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: catalog())
-    route = resolve_model_route_checked("memory", explicit_route="saygm")
+    route = resolve_model_route_checked("memory", explicit_profile="or-grok-4.6", explicit_route="saygm")
     created, sent = [], []
 
     async def create(**kwargs):
@@ -60,7 +60,7 @@ async def test_catalog_proof_binds_actual_outbound_model_endpoint_and_capabiliti
     assert created[0]["base_url"] == "https://api.saygm.com/v1"
     assert created[0]["provider"] == "saygm"
     assert created[0]["api_key"] == "fixture-key"
-    assert created[0]["model"] == sent[0]["model"] == result.model == "claude-sonnet-5-TEE"
+    assert created[0]["model"] == sent[0]["model"] == result.model == "x-ai/grok-4.6-TEE"
     assert route.route.capabilities == ("text",)
     assert route.route.upstream_provider == "chutes"
     assert result.billing == "saygm_credit"
@@ -71,17 +71,27 @@ async def test_catalog_proof_binds_actual_outbound_model_endpoint_and_capabiliti
 @pytest.mark.parametrize("reverse", [False, True])
 def test_checked_selection_ignores_open_entry_order(monkeypatch, reverse):
     entries = [
-        {"id": "claude-sonnet-5", "tier": "frontier", "api_shapes": ["chat.completions"]},
-        {"id": "claude-sonnet-5-TEE", "tier": "confidential", "api_shapes": ["chat.completions"]},
+        {"id": "x-ai/grok-4.6", "tier": "frontier", "api_shapes": ["chat.completions"]},
+        {"id": "x-ai/grok-4.6-TEE", "tier": "confidential", "api_shapes": ["chat.completions"]},
     ]
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: catalog(*(entries[::-1] if reverse else entries)))
-    route = resolve_model_route_checked("memory", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
-    assert route.model == "claude-sonnet-5-TEE"
+    route = resolve_model_route_checked("memory", explicit_profile="or-grok-4.6", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
+    assert route.model == "x-ai/grok-4.6-TEE"
+
+
+@pytest.mark.parametrize("field", ["owned_by", "gateway_provider"])
+def test_approved_model_cannot_bind_retired_catalog_owner(monkeypatch, field):
+    models = catalog({"id": "x-ai/grok-4.6-TEE", "tier": "confidential",
+                      "api_shapes": ["chat.completions"], field: "anthropic"})
+    monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: models)
+    with pytest.raises(ModelRouteError, match="retired"):
+        resolve_model_route_checked("memory", explicit_profile="or-grok-4.6",
+                                    explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
 
 
 def test_checked_catalog_and_execution_use_canonical_approved_endpoint(monkeypatch):
     registry = model_routing._load_model_registry()
-    registry["profiles"]["claude-sonnet-5"]["routes"] = {"saygm": {
+    registry["profiles"]["or-grok-4.6"]["routes"] = {"saygm": {
         "adapter": "saygm_gateway", "billing": "saygm_credit",
         "base_url": "https://api.saygm.com/v1/", "credential_env": "SAYGM_API_KEY",
         "privacy": "approved_external", "capabilities": ["text"],
@@ -94,7 +104,7 @@ def test_checked_catalog_and_execution_use_canonical_approved_endpoint(monkeypat
         return catalog()
 
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", fetch)
-    route = resolve_model_route_checked("memory", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
+    route = resolve_model_route_checked("memory", explicit_profile="or-grok-4.6", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
     assert calls == [{"api_key": "fixture", "base_url": route.base_url}]
     assert route.base_url == "https://api.saygm.com/v1"
     assert route.api_key_env == "SAYGM_API_KEY"
@@ -115,13 +125,13 @@ def test_unapproved_config_cannot_transmit_credential(tmp_path, monkeypatch, cha
         raise AssertionError("unapproved endpoint received catalog credentials")
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", forbidden)
     with pytest.raises(ModelRouteError, match="not approved"):
-        resolve_model_route_checked("memory", explicit_route="saygm", policy_path=path,
+        resolve_model_route_checked("memory", explicit_profile="or-grok-4.6", explicit_route="saygm", policy_path=path,
                                     environ={"SAYGM_API_KEY": "fixture"})
 
 
 def test_client_builders_reject_unapproved_handmade_endpoint_before_sdk(monkeypatch):
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: catalog())
-    route = resolve_model_route_checked("memory", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
+    route = resolve_model_route_checked("memory", explicit_profile="or-grok-4.6", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
     route = replace(route, base_url="https://fixture.example.invalid/v1")
     def forbidden(**kwargs):
         raise AssertionError("unapproved endpoint received SDK credentials")
@@ -135,27 +145,27 @@ def test_client_builders_reject_unapproved_handmade_endpoint_before_sdk(monkeypa
 
 def test_approved_external_saygm_requires_exact_catalog_model_and_text_capability(monkeypatch):
     models = catalog(
-        {"id": "claude-sonnet-5", "tier": "frontier", "api_shapes": ["chat.completions"]},
-        {"id": "claude-sonnet-5-TEE", "tier": "confidential", "api_shapes": ["chat.completions"]},
+        {"id": "x-ai/grok-4.6", "tier": "frontier", "api_shapes": ["chat.completions"]},
+        {"id": "x-ai/grok-4.6-TEE", "tier": "confidential", "api_shapes": ["chat.completions"]},
     )
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: models)
-    route = resolve_model_route_checked("research_synthesis", explicit_route="saygm",
+    route = resolve_model_route_checked("research_synthesis", explicit_profile="or-grok-4.6", explicit_route="saygm",
                                         environ={"SAYGM_API_KEY": "fixture"})
-    assert route.model == "claude-sonnet-5"
+    assert route.model == "x-ai/grok-4.6"
     assert route.route.privacy == "approved_external"
     assert route.route.capabilities == ("text",)
     with pytest.raises(ModelRouteError, match="lacks required capabilities: tools"):
-        resolve_model_route_checked("developer", explicit_profile="claude-sonnet-5", explicit_route="saygm",
+        resolve_model_route_checked("developer", explicit_profile="or-grok-4.6", explicit_route="saygm",
                                     environ={"SAYGM_API_KEY": "fixture"})
     with pytest.raises(ModelRouteError, match="catalog verification is required"):
-        model_routing.resolve_model_route("research_synthesis", explicit_route="saygm",
+        model_routing.resolve_model_route("research_synthesis", explicit_profile="or-grok-4.6", explicit_route="saygm",
                                          environ={"SAYGM_API_KEY": "fixture"})
 
 
 def test_approved_external_cannot_silently_switch_to_a_tee_alias(monkeypatch):
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: catalog())
     with pytest.raises(ModelRouteError, match="not present"):
-        resolve_model_route_checked("research_synthesis", explicit_route="saygm",
+        resolve_model_route_checked("research_synthesis", explicit_profile="or-grok-4.6", explicit_route="saygm",
                                     environ={"SAYGM_API_KEY": "fixture"})
 
 
@@ -167,14 +177,14 @@ def test_tee_and_gateway_labels_cannot_promote_model_capabilities(tmp_path, monk
     path.write_text(yaml.safe_dump(data))
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: catalog())
     with pytest.raises(ModelRouteError, match=f"lacks required capabilities: {required}"):
-        resolve_model_route_checked("memory", explicit_route="saygm", policy_path=path,
+        resolve_model_route_checked("memory", explicit_profile="or-grok-4.6", explicit_route="saygm", policy_path=path,
                                     environ={"SAYGM_API_KEY": "fixture"})
 
 
 def test_config_privacy_label_cannot_replace_catalog_proof(tmp_path):
     path = policy_path(tmp_path, privacy="confidential")
     with pytest.raises(ModelRouteError, match="protected privacy contract"):
-        model_routing.resolve_model_route("memory", explicit_route="saygm", policy_path=path,
+        model_routing.resolve_model_route("memory", explicit_profile="or-grok-4.6", explicit_route="saygm", policy_path=path,
                                          environ={"SAYGM_API_KEY": "fixture"})
 
 
@@ -182,9 +192,9 @@ def test_confidential_catalog_cannot_satisfy_local_only(monkeypatch):
     calls = []
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **kwargs: calls.append(kwargs))
     with pytest.raises(ModelRouteError, match="requires local_only"):
-        resolve_model_route_checked("systems", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
+        resolve_model_route_checked("systems", explicit_profile="or-grok-4.6", explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
     with pytest.raises(ModelRouteError, match="requires local_only"):
-        model_routing.resolve_model_route("systems", explicit_route="saygm",
+        model_routing.resolve_model_route("systems", explicit_profile="or-grok-4.6", explicit_route="saygm",
                                          environ={"SAYGM_API_KEY": "fixture"}, saygm_model=catalog()[0])
     assert calls == []
 
@@ -204,23 +214,27 @@ def test_choice_metadata_is_workload_specific_and_has_no_provider_or_db_calls(mo
 
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", forbidden)
     monkeypatch.setattr("jarvis.model_preferences.list_preferences", forbidden)
-    descriptor = describe_route_choice("vision", "claude-opus", "direct_api",
-                                       environ={"ANTHROPIC_API_KEY": "private-fixture"})
+    descriptor = describe_route_choice("developer", "or-grok-4.6", "direct_api",
+                                       environ={"OPENROUTER_API_KEY": "private-fixture"})
     assert descriptor["compatible"] is True
     assert descriptor["key_present"] is True
-    assert descriptor["credential_env"] == "ANTHROPIC_API_KEY"
-    assert set(descriptor["capabilities"]) == {"text", "tools", "images", "streaming"}
+    assert descriptor["credential_env"] == "OPENROUTER_API_KEY"
+    assert set(descriptor["capabilities"]) == {"text", "tools"}
     assert descriptor["billing"] == "provider_api"
     assert "private-fixture" not in str(descriptor)
-    voice = describe_route_choice("voice_supervisor", "claude-haiku-4-5", "direct_api", environ={})
-    assert voice["compatible"] is True and voice["model"] == "claude-haiku-4-5"
-    assert describe_route_choice("developer", "claude-haiku-4-5", "direct_api")["compatible"] is False
-    private = describe_route_choice("memory", "claude-sonnet-5", "saygm", environ={})
+    # No paid gateway profile is image-verified, so vision stays incompatible.
+    vision = describe_route_choice("vision", "or-grok-4.6", "direct_api",
+                                   environ={"OPENROUTER_API_KEY": "private-fixture"})
+    assert vision["compatible"] is False and "images" in vision["reason"]
+    voice = describe_route_choice("voice_supervisor", "or-gemini-flash", "direct_api", environ={})
+    assert voice["compatible"] is True and voice["model"] == "google/gemini-3.7-flash"
+    assert describe_route_choice("developer", "or-gemini-flash", "direct_api")["compatible"] is False
+    private = describe_route_choice("memory", "or-grok-4.6", "saygm", environ={})
     assert private["compatible"] is False
     assert private["status"] == "catalog_verification_required"
     assert private["privacy"] == "approved_external"
     assert private["verification_required"] is True
-    public = describe_route_choice("planning", "claude-opus", "saygm", environ={})
+    public = describe_route_choice("planning", "or-grok-4.6", "saygm", environ={})
     assert public["compatible"] is False and public["verification_required"] is True
     assert public["capabilities"] == []
 
@@ -235,15 +249,19 @@ def test_loaded_choice_catalog_avoids_reloads_and_filters_subscription_provider(
     claude = registry["profiles"]["claude-opus"]
     codex = registry["profiles"]["codex-subscription"]
     assert "subscription" in model_routing.available_routes(claude, access["routes"])
+    assert {"direct_api", "saygm"}.isdisjoint(model_routing.available_routes(claude, access["routes"]))
+    assert "direct_api" not in model_routing.available_routes(claude)
     assert "codex_subscription" not in model_routing.available_routes(claude, access["routes"])
     assert "codex_subscription" in model_routing.available_routes(codex, access["routes"])
     assert "subscription" not in model_routing.available_routes(codex, access["routes"])
     descriptor = describe_route_choice("planning", "claude-opus", "subscription",
                                        access_config=access, registry=registry, environ={})
     assert descriptor["applicable"] is True and descriptor["compatible"] is True
+    assert descriptor["capabilities"] == ["text"]
     unsupported = describe_route_choice("developer", "claude-opus", "subscription",
                                         access_config=access, registry=registry, environ={})
     assert unsupported["applicable"] is True and unsupported["compatible"] is False
+    assert unsupported["status"] == "runtime_verification_required"
     wrong_provider = describe_route_choice("planning", "claude-opus", "codex_subscription",
                                            access_config=access, registry=registry, environ={})
     assert wrong_provider["applicable"] is False and wrong_provider["compatible"] is False

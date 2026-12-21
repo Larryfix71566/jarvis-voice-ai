@@ -5,9 +5,7 @@ import json
 import math
 import sqlite3
 from types import SimpleNamespace
-from unittest.mock import patch
 
-import anthropic
 import httpx
 import openai
 import pytest
@@ -16,7 +14,6 @@ from jarvis import usage_ledger
 from jarvis import model_budget
 from jarvis.agents import base
 from jarvis.agents.base import SubAgent
-from jarvis.anthropic_shim import AsyncAnthropicChatShim
 from jarvis.bot.sensitive_turn import SensitiveTurn, current_sensitive_turn
 from jarvis.model_budget import (
     ModelBudgetUnavailable, TaskBudget, begin_model_task_budget, remaining_seconds,
@@ -25,6 +22,7 @@ from jarvis.model_execution import ModelExecutionRequest, ModelOutputRequirement
 from jarvis.model_preferences import confirm_preference, stage_preference
 from jarvis.model_routing import AccessRoute, ResolvedModelRoute, WorkloadLimits
 from jarvis.privacy_policy import DataPolicy
+from jarvis.provider_access import ProviderAccessError
 
 
 @pytest.fixture
@@ -35,8 +33,8 @@ def isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "0")
     monkeypatch.setenv("JARVIS_WORKFLOWS_ENABLED", "0")
     monkeypatch.setattr(usage_ledger, "load_price_map", lambda: {"models": {
-        "openai/review-model": {"input_per_m": 1, "output_per_m": 1,
-                                "cache_write_mult": 1, "cache_read_mult": 1},
+        "fixture_gateway/review-model": {"input_per_m": 1, "output_per_m": 1,
+                                         "cache_write_mult": 1, "cache_read_mult": 1},
         "anthropic/claude-review-model": {"input_per_m": 1, "output_per_m": 1,
                                            "cache_write_mult": 1.25, "cache_read_mult": .1},
     }})
@@ -49,15 +47,16 @@ def isolation(tmp_path, monkeypatch):
 
 def route(limits=WorkloadLimits(), *, native=False, anthropic=False):
     model = "claude-review-model" if anthropic else "review-model"
-    provider = "subscription" if native else "anthropic" if anthropic else "openai"
+    provider = "subscription" if native else "anthropic" if anthropic else "fixture_gateway"
+    endpoint = None if native else "https://review.invalid/v1"
     access = AccessRoute(
         "subscription" if native else "direct_api",
         "subscription_runtime" if native else "openai_compatible",
         "subscription" if native else "provider_api", None,
-        "approved_external", capabilities=("text",),
+        "approved_external", base_url=endpoint, capabilities=("text",),
     )
     return ResolvedModelRoute("developer", "review-profile", model, provider,
-                              "" if native else "https://review.invalid/v1", access,
+                              "subscription://claude" if native else endpoint, access,
                               None, f"{provider}/{model}", limits=limits)
 
 
@@ -171,7 +170,14 @@ async def test_unknown_client_retry_attribute_does_not_establish_supported_admis
     assert called == []
 
 
-async def test_actual_anthropic_sdk_keeps_cap_and_failed_attempt_without_hidden_retries(isolation):
+async def test_retired_provider_refused_before_reservation_or_client(isolation):
+    with pytest.raises(ProviderAccessError, match="retired"):
+        await execute_chat(request(), route(WorkloadLimits(31, None, .003), anthropic=True),
+                           client_factory=lambda _: pytest.fail("retired provider constructed"))
+    assert not isolation.exists()
+
+
+async def test_gateway_sdk_keeps_cap_and_failed_attempt_without_hidden_retries(isolation):
     sent = []
 
     def reject(req):
@@ -180,21 +186,12 @@ async def test_actual_anthropic_sdk_keeps_cap_and_failed_attempt_without_hidden_
             "type": "api_error", "message": "synthetic transient refusal",
         }})
 
-    http = httpx.AsyncClient(transport=httpx.MockTransport(reject))
-    sdk_class = anthropic.AsyncAnthropic
-    # Scope the constructor seam narrowly; admission sees the real SDK type
-    # and retry configuration after the patch has been removed.
-    with patch("jarvis.anthropic_shim.anthropic.AsyncAnthropic", side_effect=lambda **kwargs:
-               sdk_class(**kwargs, http_client=http)):
-        client = AsyncAnthropicChatShim(api_key="synthetic-unused-key", max_retries=0)
-    try:
-        resolved = route(WorkloadLimits(31, None, .003), anthropic=True)
+    async with sdk(reject) as client:
+        resolved = route(WorkloadLimits(31, None, .002))
         with pytest.raises(openai.APIStatusError):
             await execute_chat(request(), resolved, client_factory=lambda _route: client)
         with pytest.raises(ModelBudgetUnavailable, match="^budget_spend_exhausted$"):
             await execute_chat(request(task="next-review-task"), resolved, client_factory=lambda _route: client)
-    finally:
-        await http.aclose()
     assert len(sent) == 1
     assert sent[0]["max_tokens"] == 31
     with sqlite3.connect(isolation) as conn:
@@ -319,7 +316,7 @@ async def test_expired_run_association_never_calls_factory_or_creates_client(iso
 async def test_confirmed_saved_selection_is_used_after_agent_creation_with_actual_sdk_transport(isolation, monkeypatch):
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "1")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-unused-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-unused-key")
     monkeypatch.setattr("jarvis.agents.base.record_execution_result", lambda *_args, **_kwargs: None)
 
     def save(profile):
@@ -334,15 +331,15 @@ async def test_confirmed_saved_selection_is_used_after_agent_creation_with_actua
         return client
 
     monkeypatch.setattr("jarvis.agents.base.make_route_client", factory)
-    save("claude-sonnet-5")
+    save("or-grok-4.3")
     subject = SubAgent("developer", "Developer", "review fixture", [], settings(), SimpleNamespace(),
-                       model_profile="claude-sonnet-5", on_profile_fallback="refuse")
+                       model_profile="or-grok-4.3", on_profile_fallback="refuse")
     try:
-        save("claude-opus")
+        save("or-grok-4.6")
         result = await subject.run("public synthetic review task", tool_specs_override=[])
     finally:
         for client in clients:
             await client.close()
-    assert result == "claude-opus-5"
+    assert result == "x-ai/grok-4.6"
     assert len(sent) == 1
-    assert sent[0]["model"] == "claude-opus-5"
+    assert sent[0]["model"] == "x-ai/grok-4.6"

@@ -10,6 +10,9 @@ import pytest
 
 from scripts import run_model_use_pilot as pilot
 
+# Exercise paid-route safeguards with a mid-tier OpenRouter profile.
+PAID_PROFILE = "or-grok-4.3"
+
 
 def fake_client(text, *, error=None, usage=None):
     async def create(**kwargs):
@@ -52,19 +55,24 @@ def test_memory_scorer_inspects_provider_metadata_not_input_text():
     assert not pilot.score_case(case, json.dumps(payload))["schema_valid"]
 
 
-async def test_default_dry_uses_real_policy_guards_without_clients(monkeypatch):
+@pytest.mark.parametrize("selection,expected_route", [
+    ({}, "subscription"),
+    ({"profile": PAID_PROFILE, "route": "direct_api"}, "direct_api"),
+])
+async def test_default_dry_uses_real_policy_guards_without_clients(monkeypatch, selection, expected_route):
     import jarvis.model_routing as routing
     monkeypatch.setattr(routing, "make_route_client", lambda *a, **k: pytest.fail("provider client created"))
     monkeypatch.setattr(routing, "resolve_model_route_checked", lambda *a, **k: pytest.fail("live/catalog resolver called"))
-    report = await pilot.run_pilot()
+    report = await pilot.run_pilot(**selection)
     assert all(row["status"] == "dry_ready_unverified" for row in report["trials"])
+    assert all(row["selection"]["route"] == expected_route for row in report["trials"])
     assert report["provider_requests_attempted"] == 0
     assert report["summary"]["completed"] == 0
     assert report["mar_i_complete"] is False
 
 
 async def test_offline_research_crosses_actual_execution_boundary_with_unknown_usage():
-    report = await pilot.run_pilot(mode="offline", group="research")
+    report = await pilot.run_pilot(mode="offline", group="research", profile=PAID_PROFILE, route="direct_api")
     assert report["summary"]["completed"] == report["summary"]["passed"] == 3
     for row in report["trials"]:
         assert row["execution_route"] == "direct_api"
@@ -77,7 +85,7 @@ async def test_offline_research_crosses_actual_execution_boundary_with_unknown_u
 
 
 async def test_confidential_memory_is_blocked_before_client_on_external_route():
-    report = await pilot.run_pilot(mode="offline", group="memory",
+    report = await pilot.run_pilot(mode="offline", group="memory", profile=PAID_PROFILE, route="direct_api",
                                    client_factory=lambda *a: pytest.fail("confidential payload leaked"))
     assert all(row["status"] == "unavailable" for row in report["trials"])
     assert report["summary"]["completed"] == 0
@@ -100,10 +108,12 @@ async def test_offline_subscription_still_enforces_required_tool_capability():
 
 async def test_provider_output_and_error_text_never_enter_receipt():
     marker = "secret-provider-output-sentinel"
-    result = await pilot.run_pilot(mode="offline", client_factory=lambda *a: fake_client(marker))
+    result = await pilot.run_pilot(mode="offline", profile=PAID_PROFILE, route="direct_api",
+                                   client_factory=lambda *a: fake_client(marker))
     assert marker not in json.dumps(result)
     assert result["summary"]["passed"] == 0
-    result = await pilot.run_pilot(mode="offline", client_factory=lambda *a: fake_client("", error=RuntimeError(marker)))
+    result = await pilot.run_pilot(mode="offline", profile=PAID_PROFILE, route="direct_api",
+                                   client_factory=lambda *a: fake_client("", error=RuntimeError(marker)))
     assert marker not in json.dumps(result)
     assert all(row["error_category"] == "RuntimeError" for row in result["trials"])
 
@@ -122,7 +132,8 @@ async def test_inherited_production_db_paths_and_preferences_are_overwritten(mon
         assert os.environ["JARVIS_COSTS_DB"] == "/production/costs.db"
         assert os.environ["JARVIS_MODEL_PREFERENCES_ENABLED"] == "1"
         return fake_client(pilot._golden_response(case))
-    await pilot.run_pilot(mode="offline", client_factory=factory)
+    await pilot.run_pilot(mode="offline", profile=PAID_PROFILE, route="direct_api", client_factory=factory)
+    assert len(observed) == 3
     assert all("/production/" not in db and "/production/" not in cost and prefs is False for db, cost, prefs in observed)
     assert os.environ["JARVIS_DB_PATH"] == "/production/jarvis.db"
     assert os.environ["JARVIS_MODEL_PREFERENCES_ENABLED"] == "1"
@@ -131,7 +142,8 @@ async def test_inherited_production_db_paths_and_preferences_are_overwritten(mon
 @pytest.mark.parametrize("kwargs", [
     {"repetitions": 6}, {"max_calls": 2}, {"max_calls": 33}, {"deadline_s": 301},
     {"timeout_s": 61}, {"max_input_bytes": 0}, {"max_output_tokens": 2001},
-    {"max_spend_usd": float("nan")}, {"max_output_tokens": None},
+    {"max_spend_usd": float("nan")},
+    {"max_output_tokens": None, "profile": PAID_PROFILE, "route": "direct_api"},
     {"mode": "live"},
 ])
 async def test_invalid_or_insufficient_budget_rejected_before_execution(kwargs, monkeypatch):
@@ -143,9 +155,9 @@ async def test_invalid_or_insufficient_budget_rejected_before_execution(kwargs, 
 
 async def test_live_paid_route_without_budget_never_calls_provider(monkeypatch):
     import jarvis.model_routing as routing
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "credential-sentinel")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "credential-sentinel")
     monkeypatch.setattr(routing, "make_route_client", lambda *a, **k: pytest.fail("unbudgeted paid request"))
-    report = await pilot.run_pilot(mode="live", profile="claude-sonnet-5")
+    report = await pilot.run_pilot(mode="live", profile=PAID_PROFILE, route="direct_api")
     assert all(row["status"] == "unavailable" for row in report["trials"])
     assert report["provider_requests_attempted"] == 0
     assert "credential-sentinel" not in json.dumps(report)
@@ -153,11 +165,11 @@ async def test_live_paid_route_without_budget_never_calls_provider(monkeypatch):
 
 async def test_live_spend_reservation_stops_before_over_budget_request(monkeypatch):
     import jarvis.model_routing as routing
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "credential-sentinel")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "credential-sentinel")
     monkeypatch.setattr(pilot, "_reserve_cost", lambda *a: 0.1)
     monkeypatch.setattr(routing, "make_route_client", lambda *a, **k: fake_client(
         '{"year":2026,"margin_percent":40,"source_id":"B","unknown_customer_count":null}'))
-    report = await pilot.run_pilot(mode="live", profile="claude-sonnet-5", max_spend_usd=0.15)
+    report = await pilot.run_pilot(mode="live", profile=PAID_PROFILE, route="direct_api", max_spend_usd=0.15)
     assert report["provider_requests_attempted"] == 1
     assert report["trials"][1]["reason"] == "configured_price_reservation_exceeds_budget"
     assert report["budget"]["configured_price_reserved_usd"] == 0.1
@@ -176,7 +188,7 @@ async def test_timeout_discards_late_response_and_records_no_response_text():
         await asyncio.sleep(0.1)
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="late private sentinel", tool_calls=[]))])
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=slow)))
-    report = await pilot.run_pilot(mode="offline", timeout_s=0.01, deadline_s=1,
+    report = await pilot.run_pilot(mode="offline", profile=PAID_PROFILE, route="direct_api", timeout_s=0.01, deadline_s=1,
                                    client_factory=lambda *a: client)
     assert report["summary"]["completed"] == 0
     assert all(row["error_category"] == "TimeoutError" for row in report["trials"])
@@ -191,7 +203,7 @@ async def test_failed_confidential_catalog_preflight_is_cached_once(monkeypatch)
         raise routing.ModelRouteError("provider catalog secret sentinel")
     monkeypatch.setattr(routing, "resolve_model_route_checked", unavailable)
     monkeypatch.setattr(routing, "make_route_client", lambda *a, **k: pytest.fail("unqualified confidential inference"))
-    report = await pilot.run_pilot(mode="live", group="memory", profile="claude-sonnet-5", route="saygm")
+    report = await pilot.run_pilot(mode="live", group="memory", profile=PAID_PROFILE, route="saygm")
     assert calls == [1]
     assert report["catalog_preflight_attempts"] == 1
     assert report["provider_requests_attempted"] == 0
@@ -237,7 +249,7 @@ async def test_actual_unverified_storage_cleanup_is_reported_and_comparison_refu
             yield scope
     monkeypatch.setattr(pilot, 'isolated_state', isolation)
     try:
-        report = await pilot.run_pilot()
+        report = await pilot.run_pilot(profile=PAID_PROFILE, route="direct_api")
         assert report['storage_cleanup']['verified'] is False
         assert report['storage_cleanup']['duration_ms'] >= 10
         assert report['error'] == 'storage_cleanup_unverified'
@@ -300,7 +312,7 @@ def test_unavailable_baseline_does_not_discard_completed_candidate_receipt(tmp_p
         return comparison_receipt()
     monkeypatch.setattr(pilot, "run_pilot", measured)
     destination = tmp_path / "candidate.json"
-    assert pilot.main(["--mode", "live", "--profile", "claude-sonnet-5",
+    assert pilot.main(["--mode", "live", "--profile", PAID_PROFILE, "--route", "direct_api",
                        "--baseline-receipt", str(tmp_path / "missing-private-sentinel.json"),
                        "--output", str(destination)]) == 0
     result = json.loads(destination.read_bytes())

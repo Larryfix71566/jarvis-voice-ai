@@ -153,11 +153,11 @@ def test_judge_failure_log_omits_exception_message(monkeypatch, caplog):
 
 
 def test_stricter_council_policy_rejects_external_route(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("FIXTURE_API_KEY", "synthetic-key")
     monkeypatch.delenv("JARVIS_MODEL_ROUTING_ENABLED", raising=False)
     profile = {
         "name": "test-profile", "model": "test-model",
-        "api_key_env": "OPENAI_API_KEY", "base_url": "https://example.invalid/v1",
+        "api_key_env": "FIXTURE_API_KEY", "base_url": "https://example.invalid/v1",
     }
     with pytest.raises(ModelRouteError, match="requires 'local_only'"):
         asyncio.run(council_mod._call_profile(
@@ -171,12 +171,12 @@ def test_routed_council_call_uses_shared_execution_boundary(monkeypatch):
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     route = ResolvedModelRoute(
         workload="council", profile_name="test-profile", model="test-model",
-        provider="openai", base_url="https://example.invalid/v1/",
+        provider="fixture_gateway", base_url="https://example.invalid/v1/",
         route=AccessRoute(
-            "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
+            "direct_api", "openai_compatible", "provider_api", "FIXTURE_API_KEY",
             "approved_external", capabilities=("text",),
         ),
-        api_key_env="OPENAI_API_KEY", identity="openai/test-model",
+        api_key_env="FIXTURE_API_KEY", identity="fixture_gateway/test-model",
         priority="background",
     )
     monkeypatch.setattr(council_mod, "resolve_model_route_checked", lambda *a, **k: route)
@@ -222,15 +222,15 @@ def test_routed_council_protected_policy_rejects_external_before_client(monkeypa
         lambda workload, **kwargs: SimpleNamespace(privacy="confidential"),
     )
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
-    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("FIXTURE_API_KEY", "synthetic-key")
     route = ResolvedModelRoute(
         workload="council", profile_name="test-profile", model="test-model",
-        provider="openai", base_url="https://example.invalid/v1/",
+        provider="fixture_gateway", base_url="https://example.invalid/v1/",
         route=AccessRoute(
-            "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
+            "direct_api", "openai_compatible", "provider_api", "FIXTURE_API_KEY",
             "approved_external", capabilities=("text",),
         ),
-        api_key_env="OPENAI_API_KEY", identity="openai/test-model",
+        api_key_env="FIXTURE_API_KEY", identity="fixture_gateway/test-model",
         priority="background",
     )
     monkeypatch.setattr(council_mod, "resolve_model_route_checked", lambda *a, **k: route)

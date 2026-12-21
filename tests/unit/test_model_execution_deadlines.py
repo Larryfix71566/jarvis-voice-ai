@@ -19,10 +19,11 @@ from jarvis.privacy_policy import DataPolicy
 
 def route(limits=WorkloadLimits()):
     return ResolvedModelRoute(
-        "developer", "fixture", "fixture", "openai", "",
+        "developer", "fixture", "fixture", "fixture_gateway", "https://fixture.invalid/v1",
         AccessRoute("direct_api", "openai_compatible", "provider_api", None,
-                    "approved_external", capabilities=("text", "streaming")),
-        None, "openai/fixture", "interactive", limits=limits,
+                    "approved_external", base_url="https://fixture.invalid/v1",
+                    capabilities=("text", "streaming")),
+        None, "fixture_gateway/fixture", "interactive", limits=limits,
     )
 
 
@@ -254,7 +255,7 @@ async def test_late_real_sdk_response_retains_admitted_spend_reservation(
     events = []
     entered = asyncio.Event()
     monkeypatch.setattr(usage_ledger, "load_price_map", lambda: {"models": {
-        "openai/fixture": {"input_per_m": 1, "output_per_m": 1,
+        "fixture_gateway/fixture": {"input_per_m": 1, "output_per_m": 1,
                            "cache_write_mult": 1, "cache_read_mult": 1},
     }})
 

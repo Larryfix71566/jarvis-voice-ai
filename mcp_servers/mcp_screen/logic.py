@@ -331,13 +331,15 @@ def _default_vision_client(profile: dict[str, Any]) -> tuple[Any, str]:
     profiles (jarvis/agents/base.py) — one client-construction pattern,
     not a second one. Sync client (screen_view is a sync MCP tool,
     matching mcp_web's convention)."""
-    from jarvis.provider_access import require_api_access
-    require_api_access()
-    from openai import OpenAI
+    from jarvis.llm_client import make_sync_client
+    from jarvis.provider_access import require_not_retired, require_api_access
 
-    key_env = profile.get("api_key_env", "OPENAI_API_KEY")
+    require_not_retired(model=profile.get("identity"))
+    require_not_retired(model=profile.get("model"))
+    require_api_access(provider=profile.get("provider"), base_url=profile.get("base_url"))
     return (
-        OpenAI(api_key=os.environ[key_env], base_url=profile["base_url"]),
+        make_sync_client(api_key=os.environ[profile["api_key_env"]], base_url=profile["base_url"],
+                         model=profile["model"], provider=profile.get("provider")),
         profile["model"],
     )
 

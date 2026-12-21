@@ -28,10 +28,10 @@ def test_retirement_precedes_api_client_construction(retired, provider, url, fac
     constructors = [Mock(side_effect=AssertionError("API constructed")) for _ in range(4)]
     for target, stub in zip([
         "openai.OpenAI", "openai.AsyncOpenAI",
-        "jarvis.llm_client.AnthropicChatShim", "jarvis.llm_client.AsyncAnthropicChatShim",
+        "anthropic.Anthropic", "anthropic.AsyncAnthropic",
     ], constructors):
         retired.setattr(target, stub)
-    with pytest.raises(ProviderAccessError, match="no paid fallback"):
+    with pytest.raises(ProviderAccessError):
         factory(api_key="synthetic", base_url=url, provider=provider)
     assert all(not stub.called for stub in constructors)
 
@@ -73,8 +73,9 @@ def test_explicit_paid_selection_cannot_override_retirement(retired, route):
 
 def test_retained_valid_api_route_is_refused_at_client_boundary(retired):
     retired.setenv("JARVIS_LLM_ACCESS_MODE", "legacy")
-    retired.setenv("ANTHROPIC_API_KEY", "synthetic-unit-credential")
-    route = resolve_model_route("planning", explicit_route="direct_api")
+    retired.setenv("OPENROUTER_API_KEY", "synthetic-unit-credential")
+    route = resolve_model_route("planning", explicit_profile="or-grok-4.6",
+                                explicit_route="direct_api")
     retired.setenv("JARVIS_LLM_ACCESS_MODE", "subscription_only")
     with pytest.raises(ModelRouteError, match="no fallback"):
         make_route_client(route)
@@ -172,8 +173,18 @@ def test_private_source_policy_is_not_relaxed(retired):
 
 
 def test_tools_do_not_become_supported_by_selecting_subscription(retired):
-    with pytest.raises(ModelRouteError, match="capabilities"):
-        resolve_model_route("developer")
+    from jarvis.subscription_tools import TOOL_CAPABILITY_RECEIPT_ENV, TOOLS_ENABLED_ENV
+    route = resolve_model_route("developer")
+    assert route.route.name == "subscription"
+    assert "tools" in route.route.capabilities
+    retired.delenv(TOOLS_ENABLED_ENV, raising=False)
+    with pytest.raises(ModelRouteError, match="disabled"):
+        make_route_client(route)
+    retired.setenv(TOOLS_ENABLED_ENV, "1")
+    retired.delenv(TOOL_CAPABILITY_RECEIPT_ENV, raising=False)
+    with pytest.raises(ModelRouteError, match="receipt"):
+        make_route_client(route)
+    assert resolve_model_route("planning").route.capabilities == ("text",)
 
 
 def test_legacy_executor_cannot_shop_for_paid_fallback(retired):

@@ -461,6 +461,7 @@ def _cmd_verify(_args: argparse.Namespace) -> int:
         return 0
 
     bad = 0
+    blocked = False
     for (key_env, base), g in sorted(groups.items()):
         used_by = ", ".join(g["names"])
         if key_env not in secrets:
@@ -468,7 +469,11 @@ def _cmd_verify(_args: argparse.Namespace) -> int:
             continue
         outcome, detail = check_env.model_key_probe(
             base, secrets[key_env], g["model"])
-        tag = {"ok": "OK  ", "rejected": "DEAD", "unreachable": "??  "}[outcome]
+        if outcome == "blocked":
+            blocked = True
+            print(f"  --  {key_env:22} probe disabled by billing policy")
+            continue
+        tag = {"ok": "OK  ", "rejected": "DEAD", "unfunded": "402 "}.get(outcome, "??  ")
         print(f"  {tag} {key_env:22} {base}")
         print(f"       {detail}")
         print(f"       used by: {used_by}")
@@ -477,7 +482,7 @@ def _cmd_verify(_args: argparse.Namespace) -> int:
     if bad:
         print(f"\n{bad} credential(s) were REFUSED by their own endpoint. "
               f"Rotate with `python -m jarvis.vault set NAME`.")
-    return 0
+    return 1 if blocked else 0
 
 
 def _cmd_set(args: argparse.Namespace) -> int:

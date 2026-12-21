@@ -27,7 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
-from openai import AsyncOpenAI
+from jarvis import llm_client
+from jarvis.provider_access import require_api_access, require_not_retired
 
 from jarvis.agents.base import SubAgent, load_sub_agents
 from jarvis.agents.base import _assistant_message as _base_assistant_message
@@ -116,10 +117,11 @@ class Orchestrator:
         if client_factory is not None:
             self._client = client_factory(settings)
         else:
-            from jarvis.provider_access import require_api_access
-            require_api_access(getattr(settings, "jarvis_llm_access_mode", None))
-            self._client = AsyncOpenAI(
-                api_key=settings.openai_api_key, base_url=settings.openai_base_url
+            require_api_access(getattr(settings, "jarvis_llm_access_mode", None),
+                               base_url=settings.openai_base_url)
+            self._client = llm_client.make_async_client(
+                api_key=settings.openai_api_key, base_url=settings.openai_base_url,
+                model=settings.openai_model,
             )
         if mode == "delegating":
             if sub_agents is None:
@@ -277,8 +279,10 @@ class Orchestrator:
         tool_calls_total = 0
         reply = STUCK_MESSAGE
         for _ in range(MAX_TOOL_ITERATIONS):
-            from jarvis.provider_access import require_api_access
-            require_api_access(getattr(self._settings, "jarvis_llm_access_mode", None))
+            require_api_access(getattr(self._settings, "jarvis_llm_access_mode", None),
+                               base_url=self._settings.openai_base_url)
+            require_not_retired(model=self._settings.openai_model,
+                                base_url=str(getattr(self._client, "base_url", "")))
             extra: dict[str, Any] = {}
             if self._temperature is not None:
                 extra["temperature"] = self._temperature
