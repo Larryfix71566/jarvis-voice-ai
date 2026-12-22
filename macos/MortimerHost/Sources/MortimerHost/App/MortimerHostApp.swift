@@ -124,7 +124,13 @@ struct MortimerHostApp: App {
                 // content on screen = window open. Drives the topbar's
                 // ⧉ Display active state + ↩︎ pop-in.
                 .onAppear { displayWindow.setWindowOpen(true) }
-                .onDisappear { displayWindow.setWindowOpen(false) }
+                .onDisappear {
+                    if let supporting = consoleCoordinator?.supportingDisplay {
+                        supporting.displayDidDisappear()
+                    } else {
+                        displayWindow.setWindowOpen(false)
+                    }
+                }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 900, height: 700)
@@ -322,13 +328,7 @@ struct MortimerHostApp: App {
         // WS-21 D1: one route to the supporting display for voice and menus.
         let supportingDisplay = SupportingDisplayCoordinator(
             workspace: workspace, display: displayWindow,
-            environment: .live(placement: placement))
-        let notices = self.notices
-        supportingDisplay.onPointerFailure = { outcome in
-            notices.showConsoleResult(ConsoleResult(
-                sessionID: UUID(), generation: UUID(), requestID: UUID(),
-                status: outcome.status, code: outcome.code, summary: outcome.summary))
-        }
+            environment: .live(placement: placement), notices: notices)
         self.consoleCoordinator = ConsoleActionCoordinator(workspace: workspace, display: displayWindow,
                                                             placement: placement, atlas: atlas,
                                                             panels: panels, drawer: drawer,
@@ -336,6 +336,9 @@ struct MortimerHostApp: App {
                                                             client: client, notices: notices,
                                                             skills: skills,
                                                             supportingDisplay: supportingDisplay)
+        supportingDisplay.publishWithoutConsole = { [weak consoleCoordinator] in
+            consoleCoordinator?.publishInventory()
+        }
         let router = UICommandRouter(drawer: drawer, overlay: overlay, windows: windowActions,
                                      placement: placement, displayWindow: displayWindow,
                                      workspace: workspace)

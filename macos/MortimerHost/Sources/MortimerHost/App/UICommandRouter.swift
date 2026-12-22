@@ -181,8 +181,26 @@ final class ConsoleNoticeState {
     var captionExpanded = true
     var statusOpen = true
 
+    // Only a pointer failure owns a notice that a later pointer success may clear.
+    @ObservationIgnored private var pointerErrorID: UUID?
+
     func showConsoleResult(_ result: ConsoleResult) {
+        pointerErrorID = nil
         consoleResult = result
+    }
+
+    func finishPointerDisplayRequest(_ outcome: SupportingDisplayCoordinator.Outcome, replacing priorID: UUID?) {
+        guard consoleResult?.requestID == priorID, outcome.code != "superseded" else { return }
+        if outcome.succeeded {
+            guard let priorID, pointerErrorID == priorID else { return }
+            consoleResult = nil
+            pointerErrorID = nil
+        } else {
+            let result = ConsoleResult(sessionID: UUID(), generation: UUID(), requestID: UUID(),
+                                       status: outcome.status, code: outcome.code, summary: outcome.summary)
+            consoleResult = result
+            pointerErrorID = result.requestID
+        }
     }
 
     func showAudioInputNotice(_ text: String) {

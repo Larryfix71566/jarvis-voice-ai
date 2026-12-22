@@ -105,24 +105,44 @@ final class SupportingDisplayCoordinator {
         let priorSelection: SupportingDisplayContent?
         let windowWasOpen: Bool
     }
-    /// Reports pointer-initiated failures, which have no voice reply.
-    var onPointerFailure: (@MainActor (Outcome) -> Void)?
 
-    init(workspace: WorkspaceStore, display: DisplayWindowStore, environment: Environment) {
+    private let notices: ConsoleNoticeState?
+    var publishWithoutConsole: (@MainActor () -> Void)?
+
+    init(workspace: WorkspaceStore, display: DisplayWindowStore, environment: Environment,
+         notices: ConsoleNoticeState? = nil) {
         self.workspace = workspace
         self.display = display
         self.environment = environment
+        self.notices = notices
     }
 
     // MARK: Transfer
 
-    /// Pointer entry point: the menus' "Show … on display". Runs the same
-    /// transfer and reports a failure on screen, since there is no reply.
-    func show(_ content: SupportingDisplayContent) {
+    /// Only a confirmed change should advance the revision observed by ConsoleView.
+    /// A refusal while another transfer is pending still owns its own error notice.
+    @discardableResult
+    func show(_ content: SupportingDisplayContent) -> Task<Void, Never> {
         Task { @MainActor in
+            let priorID = notices?.consoleResult?.requestID
             let outcome = await transfer(content, screenID: nil)
-            if !outcome.succeeded { onPointerFailure?(outcome) }
+            if case .presented = outcome { displayInventoryChanged() }
+            notices?.finishPointerDisplayRequest(outcome, replacing: priorID)
         }
+    }
+
+    /// The scene going away is the common edge for Return, manual close and unplug.
+    func displayDidDisappear() {
+        guard display.isWindowOpen else { return }
+        display.setWindowOpen(false)
+        displayInventoryChanged()
+    }
+
+    private func displayInventoryChanged() {
+        workspace.noteConsoleMutation()
+        // ConsoleView normally publishes the revision. A supporting window
+        // can outlive that view, including when the monitor is unplugged.
+        if environment.windowScreenID(.console) == nil { publishWithoutConsole?() }
     }
 
     func transfer(_ content: SupportingDisplayContent, screenID requested: String?) async -> Outcome {
