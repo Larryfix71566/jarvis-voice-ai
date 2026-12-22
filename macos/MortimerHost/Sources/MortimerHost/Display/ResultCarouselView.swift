@@ -4,6 +4,13 @@ import JarvisKit
 /// A is the quiet results area beside the transcript. B is an explicitly
 /// summoned sheet with the identical canonical set, not a second history.
 struct ResultCarouselView: View {
+    /// The other monitor's name when there is one, so the button says where
+    /// the result will go.
+    static func displayButtonTitle(screenName: String?) -> String {
+        guard let screenName, !screenName.isEmpty else { return "Show on display" }
+        return "Show on \(screenName)"
+    }
+
     let coordinator: ConsoleActionCoordinator?
     var showsActions = true
     /// Voice activity colour source for the front card's follow glow.
@@ -191,7 +198,27 @@ private struct ResultCarouselFrontView: View {
     var glowColor: Color = AppTheme.mortimer
     var glowSuppressed = false
     @Environment(WorkspaceStore.self) private var workspace
+    @Environment(DisplayWindowStore.self) private var display: DisplayWindowStore?
+    @Environment(DrawerState.self) private var drawer: DrawerState?
     @State private var pinLimitNotice = false
+
+    private var isOnDisplay: Bool {
+        display?.isPresented(.result(result.id), selection: workspace.supportingContent) ?? false
+    }
+
+    /// Always on the card (Larry, 2026-12-22: "I am unable to move any of the
+    /// results to the external monitor"): until now the command was only in a
+    /// toolbar menu, for a pinned or active result. With one screen connected
+    /// it explains that instead of doing nothing.
+    @ViewBuilder
+    private var displayButton: some View {
+        if let drawer, let route = drawer.supportingDisplayRef, !result.payload.isProtectedLocal, !isOnDisplay {
+            let title = ResultCarouselView.displayButtonTitle(screenName: route.defaultResultScreen()?.name)
+            Button { route.show(.result(result.id)) } label: { Label(title, systemImage: "display") }
+                .help(title)
+                .accessibilityIdentifier("result-show-on-display")
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -204,6 +231,7 @@ private struct ResultCarouselFrontView: View {
                     Label("Updated", systemImage: "arrow.clockwise").font(.caption).foregroundStyle(AppTheme.mortimer)
                 }
                 Spacer()
+                displayButton
                 if showsActions {
                 Button(workspace.pinnedIDs.contains(result.id) ? "Unpin" : "Pin") { togglePin() }
                 Button("Close") {

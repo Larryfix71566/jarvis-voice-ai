@@ -374,6 +374,13 @@ class _ClaudeNativeSession:
         # when that message ends (see _flush_batch), never after one block.
         self.unpublished: list[_Pending] = []
         self.batch_message_id: Any = None
+        # 2026-12-22: the CLI starts a tool as soon as its block is complete,
+        # while the model is still writing the next one. A later call of the
+        # SAME assistant message therefore arrives while the first one runs.
+        # It waits here and is published as its own batch once the host has
+        # answered the published one; it is not a new, overlapping request.
+        self.published_message_id: Any = None
+        self.deferred: list[_Pending] = []
         self.queue: asyncio.Queue[Any] = asyncio.Queue()
         self.pending_ready = asyncio.Condition()
         self.closed = False
@@ -586,16 +593,36 @@ class _ClaudeNativeSession:
         # only a published batch still awaiting results blocks a new call.
         staged_ids = {item.call_id for item in self.unpublished}
         in_flight = [item for item in self.pending.values() if item.call_id not in staged_ids]
-        if in_flight or (self.unpublished and message_id != self.batch_message_id):
+        if self.unpublished and message_id != self.batch_message_id:
             return "pending_in_flight"
+        if (in_flight or self.deferred) and not self._joins_published_message(message_id):
+            return "pending_in_flight"
+        # The gateway matches a call by name and arguments, so two identical
+        # calls open at once cannot be told apart.
         if any(item.name == name and item.arguments == arguments
-               for item in [*self.unpublished, *staged]):
+               for item in [*in_flight, *self.deferred, *self.unpublished, *staged]):
             return "duplicate_call"
         return None
+
+    def _joins_published_message(self, message_id: Any) -> bool:
+        return isinstance(message_id, str) and message_id == self.published_message_id
+
+    async def _release_deferred(self) -> None:
+        """Publish calls that waited for the batch before them to be answered."""
+        if self.pending or self.unpublished or not self.deferred or self.closed or self.failure:
+            return
+        waiting, self.deferred = self.deferred, []
+        for item in waiting:
+            self.pending[item.call_id] = item
+        self.unpublished = waiting
+        self.batch_message_id = self.published_message_id
+        await self._flush_batch()
 
     async def _flush_batch(self) -> None:
         """Publish the staged calls of one assistant message as one batch."""
         staged, self.unpublished = self.unpublished, []
+        if staged:
+            self.published_message_id = self.batch_message_id
         self.batch_message_id = None
         if not staged:
             return
@@ -692,17 +719,23 @@ class _ClaudeNativeSession:
                             staged.append(_Pending(call_id, name, copy.deepcopy(arguments),
                                                    asyncio.get_running_loop().create_future(), self.task_id))
                     if staged:
-                        # Stage only; publication waits for the end of this
-                        # assistant message so a second call in it can join.
-                        for pending in staged:
-                            self.seen_ids.add(pending.call_id)
-                            self.pending[pending.call_id] = pending
-                            self.unpublished.append(pending)
                         self.call_count += len(staged)
-                        self.batch_message_id = message_id
+                        self.seen_ids.update(pending.call_id for pending in staged)
+                        if self.deferred or (self.pending and not self.unpublished):
+                            # The CLI is already running an earlier call of
+                            # this message (checked in _refusal_condition).
+                            self.deferred.extend(staged)
+                            _logger.info("native_tool_deferred calls=%d", len(staged))
+                        else:
+                            # Stage only; publication waits for the end of this
+                            # assistant message so a second call in it can join.
+                            for pending in staged:
+                                self.pending[pending.call_id] = pending
+                                self.unpublished.append(pending)
+                            self.batch_message_id = message_id
                 elif event.get("type") == "result":
                     if (event.get("is_error") is not False or event.get("subtype") != "success"
-                            or self.pending or any(not item.hook_done for item in self.completed.values())):
+                            or self.pending or self.deferred or any(not item.hook_done for item in self.completed.values())):
                         raise SubscriptionRuntimeError("native runtime did not finish successfully")
                     result = event.get("result")
                     if not isinstance(result, str) or not result.strip():
@@ -783,6 +816,7 @@ class _ClaudeNativeSession:
                 await writer.drain()
                 self.pending.pop(pending.call_id, None)
                 pending.delivery.set_result(True)
+                await self._release_deferred()
         except Exception:  # noqa: BLE001 — IPC returns only a fixed refusal, never private exception text
             if pending is not None:
                 self.completed.pop(pending.call_id, None)
@@ -907,7 +941,7 @@ class _ClaudeNativeSession:
             self.initialized.cancel()
         async with self.pending_ready:
             self.pending_ready.notify_all()
-        for item in self.pending.values():
+        for item in [*self.pending.values(), *self.deferred]:
             if not item.result.done():
                 item.result.cancel()
         try:

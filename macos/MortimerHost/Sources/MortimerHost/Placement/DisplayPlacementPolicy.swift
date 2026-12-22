@@ -14,12 +14,16 @@ struct PlacementScreen: Equatable {
     /// The screen's own name (`NSScreen.localizedName`), for the console
     /// inventory and spoken replies only. Never an identity (WS-21 D2).
     let name: String
+    /// The Mac's own panel. New results open by default only on a screen that
+    /// is not this one (Larry, 2026-12-22).
+    let isBuiltIn: Bool
 
-    init(id: String, visibleFrame: CGRect, isMain: Bool = false, name: String = "") {
+    init(id: String, visibleFrame: CGRect, isMain: Bool = false, name: String = "", isBuiltIn: Bool = false) {
         self.id = id
         self.visibleFrame = visibleFrame
         self.isMain = isMain
         self.name = name
+        self.isBuiltIn = isBuiltIn
     }
 }
 

@@ -249,7 +249,8 @@ final class ScreenPlacement {
             let id = uuid.map { CFUUIDCreateString(nil, $0) as String } ?? "display-\(identity)"
             return PlacementScreen(id: id, visibleFrame: screen.visibleFrame,
                                   isMain: identity == mainDisplay,
-                                  name: String(screen.localizedName.prefix(120)))
+                                  name: String(screen.localizedName.prefix(120)),
+                                  isBuiltIn: CGDisplayIsBuiltin(display) != 0)
         }
     }
 

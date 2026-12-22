@@ -557,6 +557,15 @@ final class WorkspaceStore {
     /// thread and the Results menu.
     func dismissArrivalNotice() { arrivalNoticeID = nil }
 
+    /// The other display confirmed it is showing this result, so it is read
+    /// and needs no "New" line here. The main selection does not change.
+    func noteShownOnDisplay(_ id: UUID) {
+        guard results.contains(where: { $0.id == id }) else { return }
+        unreadIDs.remove(id)
+        updatedIDs.remove(id)
+        if arrivalNoticeID == id { arrivalNoticeID = nil }
+    }
+
     @discardableResult
     func selectAdjacentResult(step: Int) -> Bool {
         let cards = carouselResults

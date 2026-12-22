@@ -112,6 +112,35 @@ final class AppMessageRouter {
         let locator = self.locator
         let runClock = self.runClock
         let currentRequests = self.currentRequests
+        // Larry, 2026-12-22: an answer opens on the external monitor when one
+        // is available. Nil (no monitor, or a protected result) keeps the
+        // main-window route. If the display does not confirm, the same answer
+        // opens in the main window instead, while it is still the current one.
+        // Every answer to the current request opens there, the newest in
+        // front; "first answer wins" only protects the conversation, which
+        // the other monitor does not cover.
+        let externalScreen: @MainActor (UUID?, String?, DisplayPayload) -> PlacementScreen? = { origin, tool, payload in
+            guard !payload.isProtectedLocal, currentRequests.isCurrent(origin, tool: tool) else { return nil }
+            return consoleCoordinator?.supportingDisplay?.defaultResultScreen()
+        }
+        let openExternally: @MainActor (SupportingDisplayContent, UUID, PlacementScreen, UUID?, String?) -> Void = {
+            content, ownerID, screen, origin, tool in
+            consoleCoordinator?.supportingDisplay?.present(content, on: screen) { outcome in
+                if outcome.succeeded {
+                    workspace?.noteShownOnDisplay(ownerID)
+                    currentRequests.didPresent(origin, resultID: ownerID)
+                } else if outcome.code != "superseded", let workspace,
+                          currentRequests.canPresent(origin, tool: tool) {
+                    if case .memoryGraph = content {
+                        workspace.openMemoryGraph()
+                    } else {
+                        Self.presentRequestedMainFallback(ownerID, in: workspace, display: displayWindow)
+                    }
+                    currentRequests.didPresent(origin, resultID: ownerID)
+                }
+                consoleCoordinator?.publishInventory()
+            }
+        }
         task = Task {
             for await message in messageStream {
                 switch message {
@@ -193,16 +222,24 @@ final class AppMessageRouter {
                         let now = Date()
                         let origin = request.args["origin_request_id"]?.stringValue.flatMap(UUID.init(uuidString:))
                         let answers = currentRequests.canPresent(origin, tool: request.args["tool"]?.stringValue)
-                        let answersOnMain = request.target.flatMap(UUID.init(uuidString:)).map {
+                        let external = request.target.flatMap(UUID.init(uuidString:))
+                            .flatMap { id in workspace?.results.first { $0.id == id } }
+                            .flatMap { externalScreen(origin, request.args["tool"]?.stringValue, $0.payload) }
+                        let answersOnMain = external == nil && (request.target.flatMap(UUID.init(uuidString:)).map {
                             Self.canSelectMainAnswer(answers, ownerID: $0, in: workspace, display: displayWindow)
-                        } ?? false
+                        } ?? false)
                         if let result = consoleCoordinator.executeWeatherReuse(request, now: now,
                             answersCurrentRequest: answersOnMain) {
-                            if answers, result.status == "ok", result.code == "cache_hit",
+                            if answers || external != nil, result.status == "ok", result.code == "cache_hit",
                                let id = request.target.flatMap(UUID.init(uuidString:)), let workspace,
                                let retained = workspace.results.first(where: { $0.id == id }),
                                let fetchedAt = result.data?["ts"]?.doubleValue {
-                                Self.presentRequestedMainFallback(id, in: workspace, display: displayWindow)
+                                if let external {
+                                    openExternally(.result(id), id, external, origin,
+                                                   request.args["tool"]?.stringValue)
+                                } else {
+                                    Self.presentRequestedMainFallback(id, in: workspace, display: displayWindow)
+                                }
                                 let presentation = Self.arrivalPresentation(of: .result(id), ownerID: id,
                                     in: workspace, display: displayWindow)
                                 if presentation.main || presentation.supporting {
@@ -328,9 +365,16 @@ final class AppMessageRouter {
                         // request may present it through its actual renderer.
                         let applied = workspace?.refreshRoadmap(existingID, payload: payload) == true
                         if !applied { workspace?.setRoadmapRefreshStatus(existingID, "Refresh failed; previous snapshot is stale.") }
-                        if applied, let workspace,
-                           currentRequests.canPresent(payload.originRequestID, tool: payload.tool) {
-                            Self.presentRequestedMainFallback(existingID, in: workspace, display: displayWindow)
+                        let external = applied
+                            ? externalScreen(payload.originRequestID, payload.tool, payload) : nil
+                        if applied, let workspace, external != nil
+                            || currentRequests.canPresent(payload.originRequestID, tool: payload.tool) {
+                            if let external {
+                                openExternally(.result(existingID), existingID, external,
+                                               payload.originRequestID, payload.tool)
+                            } else {
+                                Self.presentRequestedMainFallback(existingID, in: workspace, display: displayWindow)
+                            }
                             let presentation = Self.arrivalPresentation(of: .result(existingID), ownerID: existingID,
                                 in: workspace, display: displayWindow)
                             if presentation.main || presentation.supporting {
@@ -356,8 +400,10 @@ final class AppMessageRouter {
                     // CC7a.2b (Larry 10-03; Codex review of #169): only a
                     // result that answers what Larry just asked may open on
                     // the conversation. See ArrivalIntent.
-                    let answers = currentRequests.canPresent(payload.originRequestID, tool: payload.tool)
-                    let answersOnMain = Self.canSelectMainAnswer(answers, ownerID: result.id,
+                    let external = externalScreen(payload.originRequestID, payload.tool, payload)
+                    let answers = external != nil
+                        || currentRequests.canPresent(payload.originRequestID, tool: payload.tool)
+                    let answersOnMain = external == nil && Self.canSelectMainAnswer(answers, ownerID: result.id,
                         in: workspace, display: displayWindow)
                     var presentedOwnerID = result.id
                     var presentedContent: SupportingDisplayContent = .result(result.id)
@@ -375,16 +421,19 @@ final class AppMessageRouter {
                     // display is open; while the display is live its view
                     // yields through the locator in WorkspaceView.
                     // WS-15 PR 2 (Larry, 2026-09-29: "they should be on one
-                    // window"): a weather card lives in the main window only
-                    // and comes to the front, instead of going to the
-                    // supporting display or waiting unread behind the
-                    // spoken reply (G-2 found both).
+                    // window"): a weather card is one card and never a
+                    // transport panel. With no external monitor it comes to
+                    // the front of the main window; with one it opens there
+                    // whole (Larry, 2026-12-22).
                     if Self.showsInMainWindowOnly(payload) {
                         workspace?.receive(result, answersCurrentRequest: answersOnMain)
                         // Only the attested current answer may use the main
                         // fallback. Quiet upserts and cached owners follow the
                         // same actual-renderer rule; other arrivals stay cards.
-                        if answers, let workspace {
+                        if let external {
+                            openExternally(.result(result.id), result.id, external,
+                                           payload.originRequestID, payload.tool)
+                        } else if answers, let workspace {
                             Self.presentRequestedMainFallback(result.id, in: workspace, display: displayWindow)
                         }
                         consoleCoordinator?.publishInventory()
@@ -443,20 +492,30 @@ final class AppMessageRouter {
                         if let workspace {
                             if Self.isMemoryGraphPayload(payload) {
                                 presentedContent = .memoryGraph
-                                workspace.openMemoryGraph()
+                                // The other monitor shows it; the main
+                                // window keeps the conversation.
+                                if external == nil { workspace.openMemoryGraph() }
                                 _ = workspace.sendToDisplay(.memoryGraph)
                             } else if let ownerID = displayWindow.workspaceID(for: panelID) {
                                 _ = workspace.sendToDisplay(.result(ownerID))
                             } else {
                                 _ = workspace.sendToDisplay(.result(result.id))
                             }
-                            if !Self.isMemoryGraphPayload(payload) && !displayWindow.isWindowOpen {
+                            // The panel is queued; the window may still have to
+                            // open. An open one there is already rendering it.
+                            if let external {
+                                openExternally(presentedContent, presentedOwnerID, external,
+                                               payload.originRequestID, payload.tool)
+                            } else if !Self.isMemoryGraphPayload(payload) && !displayWindow.isWindowOpen {
                                 Self.presentRequestedMainFallback(presentedOwnerID, in: workspace, display: displayWindow)
                             }
                         }
                     case .drawer:
                         workspace?.receive(result, answersCurrentRequest: answersOnMain)
-                        if answers, let workspace {
+                        if let external {
+                            openExternally(.result(result.id), result.id, external,
+                                           payload.originRequestID, payload.tool)
+                        } else if answers, let workspace {
                             Self.presentRequestedMainFallback(result.id, in: workspace, display: displayWindow)
                         }
                         displayResults.apply(payload, workspaceID: result.id)
