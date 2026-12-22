@@ -72,19 +72,21 @@ def _resolved(name, adapter, billing):
     return SimpleNamespace(route=AccessRoute(name, adapter, billing, None, "approved_external"))
 
 
-@pytest.mark.parametrize(("name", "adapter"), [
-    ("subscription", "subscription_runtime"),
-    ("codex_subscription", "codex_subscription_runtime"),
-])
-def test_agent_gate_blocks_protected_turns_on_external_subscriptions(turn, name, adapter):
+def test_agent_gate_lets_private_turns_through_the_claude_subscription_only(turn):
+    """Larry, 2026-12-22: only account details stay local. No other provider is widened."""
     from jarvis.agents.base import _protected_turn_blocks
     from jarvis.privacy_policy import DataPolicy
-
-    external = _resolved(name, adapter, "subscription")
-    assert not _protected_turn_blocks(external, False, DataPolicy("approved_external", "synthetic"))
-    assert _protected_turn_blocks(external, False, DataPolicy("local_only", "synthetic"))
+    claude = _resolved("subscription", "subscription_runtime", "subscription")
+    codex = _resolved("codex_subscription", "codex_subscription_runtime", "subscription")
+    public, floor = DataPolicy("approved_external", "synthetic"), DataPolicy("local_only", "synthetic")
+    assert not _protected_turn_blocks(claude, False, public)
+    assert not _protected_turn_blocks(codex, False, public)
+    assert not _protected_turn_blocks(claude, False, floor)
+    assert _protected_turn_blocks(codex, False, floor)
     turn.arm("balance")
-    assert _protected_turn_blocks(external, False)
+    assert not _protected_turn_blocks(claude, False)
+    assert _protected_turn_blocks(codex, False)
     turn.arm("account")
-    assert _protected_turn_blocks(external, False)
+    assert _protected_turn_blocks(claude, False)
+    assert _protected_turn_blocks(codex, False)
     assert not _protected_turn_blocks(None, True)

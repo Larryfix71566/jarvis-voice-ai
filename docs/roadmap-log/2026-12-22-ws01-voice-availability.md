@@ -2,7 +2,7 @@
 date: 2026-12-22
 system: claude
 rows: [WS-01, WS-40, WS-44]
-prs: []
+prs: [565]
 ---
 
 # Mortimer answers ordinary requests again; the voice model can be chosen by voice
@@ -37,8 +37,8 @@ For model dispatch this supersedes the broader local-only wording of 2026-12-06 
 ## Not covered
 
 - With cloud hearing on, Deepgram receives the audio before there is text to check, account numbers included. Only `JARVIS_STT_PROVIDER=local` changes that.
-- Detection is pattern matching and can miss unusual wording.
-- Swift was not compiled in the cloud session; hosted CI is the first compile.
+- Detection is pattern matching and can miss unusual wording. A money amount inside a tool result, such as a balance in an email, is not blanked; account numbers are.
+- Swift was compiled and tested only by hosted CI, not on the Mac.
 - Nothing has run on the Mac yet.
 
 ## Next actor

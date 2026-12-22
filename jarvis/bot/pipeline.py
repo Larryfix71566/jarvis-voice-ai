@@ -591,8 +591,8 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
         await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
         await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
         return tag.startswith("typed:")  # An approval must remain pending.
-    if (tag.startswith("typed:") and runtime.model_request is not None
-            and await runtime.model_request(text)):
+    model_request = getattr(runtime, "model_request", None)
+    if tag.startswith("typed:") and model_request is not None and await model_request(text):
         _log_transcript("USER:", text)
         await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
         return True

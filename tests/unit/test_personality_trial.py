@@ -4,7 +4,6 @@ import pytest
 
 from jarvis.bot import personality_trial as trial, pipeline, subscription_llm
 from jarvis.bot.personality_trial import PersonalityTrial
-from jarvis.model_routing import ModelRouteError
 from jarvis.privacy_policy import DataPolicy
 from jarvis.voice_sources import VoiceSources
 from tests.integration import test_bot_wiring as wiring
