@@ -44,24 +44,24 @@ def _write_agents(tmp_path, text):
 
 
 REGISTRY_YAML = """
-default: kimi-k3
+default: gemini-demo
 profiles:
-  - name: kimi-k3
-    provider: moonshot
-    model: kimi-k3
-    api_key_env: MOONSHOT_API_KEY
-  - name: claude-opus
-    provider: anthropic
-    model: claude-opus-5
-    api_key_env: ANTHROPIC_API_KEY
+  - name: gemini-demo
+    provider: google
+    model: gemini-demo
+    api_key_env: GOOGLE_API_KEY
+  - name: grok-demo
+    provider: x-ai
+    model: grok-4.6
+    api_key_env: GROK_API_KEY
 """
 
 
 class TestProfileReporting:
     def test_present_key_reports_pass(self, check_env, monkeypatch, tmp_path, capsys):
         _write_registry(tmp_path, REGISTRY_YAML)
-        monkeypatch.setenv("MOONSHOT_API_KEY", "x")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "y")
+        monkeypatch.setenv("GOOGLE_API_KEY", "x")
+        monkeypatch.setenv("GROK_API_KEY", "y")
         check_env.check_model_registry()
         out = capsys.readouterr().out
         assert "[PASS]" in out
@@ -70,8 +70,8 @@ class TestProfileReporting:
 
     def test_missing_key_reports_warn_not_fail(self, check_env, monkeypatch, tmp_path, capsys):
         _write_registry(tmp_path, REGISTRY_YAML)
-        monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        monkeypatch.delenv("GROK_API_KEY", raising=False)
         check_env.check_model_registry()
         out = capsys.readouterr().out
         assert "[WARN]" in out
@@ -80,11 +80,11 @@ class TestProfileReporting:
 
     def test_default_profile_labeled_as_registry_default(self, check_env, monkeypatch, tmp_path, capsys):
         _write_registry(tmp_path, REGISTRY_YAML)
-        monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
         check_env.check_model_registry()
         out = capsys.readouterr().out
-        assert "kimi-k3 (registry default)" in out
-        assert "claude-opus (registry default)" not in out
+        assert "gemini-demo (registry default)" in out
+        assert "grok-demo (registry default)" not in out
 
     def test_missing_registry_file_warns_and_returns(self, check_env, capsys):
         # no upgrade_models.yaml written
@@ -108,41 +108,41 @@ class TestAgentCrossReference:
         _write_agents(tmp_path, """
 sub_agents:
   - name: developer
-    model_profile: kimi-k3
+    model_profile: gemini-demo
     on_profile_fallback: refuse
 """)
-        monkeypatch.setenv("MOONSHOT_API_KEY", "x")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "y")
+        monkeypatch.setenv("GOOGLE_API_KEY", "x")
+        monkeypatch.setenv("GROK_API_KEY", "y")
         check_env.check_model_registry()
         out = capsys.readouterr().out
-        assert "developer's model_profile (kimi-k3, on_profile_fallback=refuse)" in out
-        assert "MOONSHOT_API_KEY present" in out
+        assert "developer's model_profile (gemini-demo, on_profile_fallback=refuse)" in out
+        assert "GOOGLE_API_KEY present" in out
 
     def test_refuse_mode_missing_key_gets_refuse_wording(self, check_env, monkeypatch, tmp_path, capsys):
         _write_registry(tmp_path, REGISTRY_YAML)
         _write_agents(tmp_path, """
 sub_agents:
   - name: developer
-    model_profile: kimi-k3
+    model_profile: gemini-demo
     on_profile_fallback: refuse
 """)
-        monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
         check_env.check_model_registry()
         out = capsys.readouterr().out
         assert "developer will REFUSE every delegation until this is fixed" in out
         assert check_env.failures == []
 
-    def test_warn_mode_missing_key_gets_silent_fallback_wording(self, check_env, monkeypatch, tmp_path, capsys):
+    def test_warn_mode_missing_key_does_not_promise_paid_fallback(self, check_env, monkeypatch, tmp_path, capsys):
         _write_registry(tmp_path, REGISTRY_YAML)
         _write_agents(tmp_path, """
 sub_agents:
   - name: scheduler
-    model_profile: claude-opus
+    model_profile: grok-demo
 """)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("GROK_API_KEY", raising=False)
         check_env.check_model_registry()
         out = capsys.readouterr().out
-        assert "scheduler will silently fall back to the voice model" in out
+        assert "no API fallback assumed" in out
         assert "REFUSE" not in out
 
     def test_agent_without_model_profile_is_skipped(self, check_env, monkeypatch, tmp_path, capsys):
@@ -162,7 +162,7 @@ sub_agents:
         out = capsys.readouterr().out
         assert "[WARN]" in out or "[PASS]" in out
 
-    def test_unknown_profile_falls_back_to_openai_api_key_env(self, check_env, monkeypatch, tmp_path, capsys):
+    def test_unknown_profile_does_not_request_openai_key(self, check_env, monkeypatch, tmp_path, capsys):
         _write_registry(tmp_path, REGISTRY_YAML)
         _write_agents(tmp_path, """
 sub_agents:
@@ -173,4 +173,5 @@ sub_agents:
         check_env.check_model_registry()
         out = capsys.readouterr().out
         assert "analyst's model_profile (nonexistent-profile" in out
-        assert "OPENAI_API_KEY missing" in out
+        assert "unknown model profile" in out
+        assert "OPENAI_API_KEY" not in out

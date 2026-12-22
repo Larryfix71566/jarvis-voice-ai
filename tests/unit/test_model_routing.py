@@ -6,6 +6,7 @@ import yaml
 from jarvis.model_routing import (
     ModelRouteError,
     available_routes,
+    load_access_config,
     load_skill_evaluation_limits,
     model_profile_for_workload,
     resolve_model_route,
@@ -24,7 +25,7 @@ def _skill_eval_policy(tmp_path, *, enabled=True, spend_ceiling=1.0,
         "routes": {},
         "workloads": {
             "skill_eval": {
-                "profile": "claude-opus", "route": "direct_api",
+                "profile": "or-grok-4.6", "route": "direct_api",
                 "privacy": "approved_external", "priority": priority,
                 "fallback_routes": fallbacks or [], "capabilities": ["text"],
             },
@@ -41,45 +42,59 @@ def _skill_eval_policy(tmp_path, *, enabled=True, spend_ceiling=1.0,
     return path
 
 
+@pytest.mark.parametrize("mode", [None, "legacy", "direct_apis_disabled", "subscription_only"])
+def test_defaults_have_no_paid_route_or_fallback(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("JARVIS_LLM_ACCESS_MODE", raising=False)
+    else:
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+    config = load_access_config()
+    assert config["defaults"]["route"] == "subscription"
+    for workload in config["workloads"]:
+        monkeypatch.delenv(f"JARVIS_MODEL_ROUTE_{workload.upper()}", raising=False)
+        policy = resolve_policy(workload, access_config=config, include_preferences=False)
+        assert policy.route == "subscription", workload
+        assert not policy.fallback_routes, workload
+
+
 def test_policy_selection_is_deterministic_and_explicit_override_wins(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    policy = resolve_policy("developer", explicit_route="direct_api")
-    route = resolve_model_route("developer", explicit_route="direct_api")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    policy = resolve_policy("developer", explicit_profile="or-grok-4.6", explicit_route="direct_api")
+    route = resolve_model_route("developer", explicit_profile="or-grok-4.6", explicit_route="direct_api")
     assert policy.route == "direct_api"
-    assert route.profile_name == "claude-opus"
+    assert route.profile_name == "or-grok-4.6"
     assert route.route.name == "direct_api"
-    assert route.identity == "anthropic/claude-opus-5"
+    assert route.identity == "x-ai/grok-4.6"
     assert route.priority == "interactive"
 
 
-def test_streaming_capability_is_explicit_to_verified_direct_profiles(monkeypatch):
-    route = resolve_model_route(
-        "developer", environ={"ANTHROPIC_API_KEY": "synthetic-key"}
-    )
-    assert "streaming" in route.route.capabilities
+def test_direct_profile_streaming_does_not_transfer_to_another_route():
+    route = resolve_model_route("developer", environ={})
+    assert route.route.name == "subscription"
+    assert "streaming" not in route.route.capabilities
     saygm_route = resolve_model_route(
-        "memory", explicit_route="saygm",
+        "memory", explicit_profile="or-grok-4.6", explicit_route="saygm",
         environ={"SAYGM_API_KEY": "synthetic-key"},
         saygm_model=parse_catalog({"data": [{
-            "id": "claude-sonnet-5-TEE", "tier": "confidential",
+            "id": "x-ai/grok-4.6-TEE", "tier": "confidential",
             "api_shapes": ["chat.completions"],
         }]})[0],
     )
     assert "streaming" not in saygm_route.route.capabilities
 
 
-def test_voice_haiku_is_resolved_as_voice_only_builtin(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+def test_voice_haiku_is_resolved_as_voice_only_builtin():
     profile = model_profile_for_workload("voice_supervisor")
     assert profile["model"] == "claude-haiku-4-5"
     assert profile["identity"] == "anthropic/claude-haiku-4-5"
+    voice = resolve_model_route("voice_supervisor", environ={})
+    assert voice.route.name == "subscription"
+    assert voice.api_key_env is None
 
 
-def test_vision_workload_requires_image_capability(monkeypatch):
-    route = resolve_model_route(
-        "vision", environ={"ANTHROPIC_API_KEY": "synthetic-key"}
-    )
-    assert "images" in route.route.capabilities
+def test_vision_workload_requires_image_capability():
+    with pytest.raises(ModelRouteError, match="images"):
+        resolve_model_route("vision", environ={"ANTHROPIC_API_KEY": "synthetic-key"})
 
 
 def test_unknown_workload_fails_closed():
@@ -87,16 +102,19 @@ def test_unknown_workload_fails_closed():
         resolve_policy("not-a-workload")
 
 
-def test_confidential_workload_cannot_use_external_default(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    with pytest.raises(ModelRouteError, match="requires confidential"):
-        resolve_model_route("memory", explicit_route="direct_api")
+@pytest.mark.parametrize("workload,privacy", [
+    ("memory", "confidential"), ("librarian", "confidential"),
+    ("background", "confidential"), ("systems", "local_only"),
+])
+def test_protected_workload_cannot_use_external_default(workload, privacy):
+    with pytest.raises(ModelRouteError, match=f"requires {privacy}"):
+        resolve_model_route(workload, environ={})
 
 
-def test_missing_route_credential_fails_closed(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    with pytest.raises(ModelRouteError, match="requires ANTHROPIC_API_KEY"):
-        resolve_model_route("developer")
+def test_missing_route_credential_fails_closed():
+    with pytest.raises(ModelRouteError, match="requires OPENROUTER_API_KEY"):
+        resolve_model_route("developer", explicit_profile="or-grok-4.6",
+                            explicit_route="direct_api", environ={})
 
 
 def test_profile_routes_are_reported_without_credentials():
@@ -107,24 +125,24 @@ def test_profile_routes_are_reported_without_credentials():
 def test_saygm_catalog_can_upgrade_route_to_confidential(monkeypatch):
     monkeypatch.setenv("SAYGM_API_KEY", "gm-key")
     catalog = parse_catalog({"data": [{
-        "id": "claude-opus-5-TEE", "tier": "confidential",
+        "id": "x-ai/grok-4.6-TEE", "tier": "confidential",
         "gateway_provider": "chutes",
         "api_shapes": ["chat.completions"],
     }]})
-    route = resolve_model_route("planning", explicit_profile="claude-opus", explicit_route="saygm",
+    route = resolve_model_route("planning", explicit_profile="or-grok-4.6", explicit_route="saygm",
                                saygm_model=catalog[0])
     assert route.route.privacy == "confidential"
-    assert route.model == "claude-opus-5-TEE"
+    assert route.model == "x-ai/grok-4.6-TEE"
     assert route.route.capabilities == ("text",)
 
 
 def test_confidential_memory_requires_catalog_proof(monkeypatch):
     monkeypatch.setenv("SAYGM_API_KEY", "gm-key")
     catalog = parse_catalog({"data": [{
-        "id": "claude-sonnet-5-TEE", "tier": "confidential",
+        "id": "x-ai/grok-4.3-TEE", "tier": "confidential",
         "api_shapes": ["chat.completions"],
     }]})
-    route = resolve_model_route("memory", explicit_route="saygm",
+    route = resolve_model_route("memory", explicit_profile="or-grok-4.3", explicit_route="saygm",
                                saygm_model=catalog[0])
     assert route.route.privacy == "confidential"
     assert route.priority == "background"
@@ -132,11 +150,11 @@ def test_confidential_memory_requires_catalog_proof(monkeypatch):
 
 def test_checked_route_fetches_catalog_only_for_confidential_saygm(monkeypatch):
     monkeypatch.setenv("SAYGM_API_KEY", "gm-key")
-    catalog = parse_catalog({"data": [{"id": "claude-sonnet-5-TEE", "tier": "confidential",
+    catalog = parse_catalog({"data": [{"id": "x-ai/grok-4.3-TEE", "tier": "confidential",
                                        "api_shapes": ["chat.completions"]}]})
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: catalog)
     route = __import__("jarvis.model_routing", fromlist=["resolve_model_route_checked"]).resolve_model_route_checked(
-        "memory", explicit_route="saygm")
+        "memory", explicit_profile="or-grok-4.3", explicit_route="saygm")
     assert route.route.privacy == "confidential"
 
 
@@ -155,7 +173,7 @@ def test_checked_route_does_not_fall_back_to_process_key_for_explicit_environmen
 
     with pytest.raises(ModelRouteError, match="requires SAYGM_API_KEY"):
         resolve_model_route_checked(
-            "memory", explicit_route="saygm", environ={}
+            "memory", explicit_profile="or-grok-4.3", explicit_route="saygm", environ={}
         )
 
     assert catalog_calls == []
@@ -199,7 +217,7 @@ def test_skill_evaluation_route_requires_budget_and_background_no_fallback(
     with pytest.raises(ModelRouteError, match="requires an explicit spend ceiling"):
         resolve_model_route(
             "skill_eval", policy_path=missing_spend,
-            environ={"ANTHROPIC_API_KEY": "synthetic-key"},
+            environ={"OPENROUTER_API_KEY": "synthetic-key"},
         )
 
     interactive = _skill_eval_policy(tmp_path, priority="interactive")
@@ -207,7 +225,7 @@ def test_skill_evaluation_route_requires_budget_and_background_no_fallback(
         resolve_policy("skill_eval", path=interactive)
 
     fallback = _skill_eval_policy(tmp_path, fallbacks=["saygm"])
-    with pytest.raises(ModelRouteError, match="background priority with no fallback"):
+    with pytest.raises(ModelRouteError, match="fallback"):
         resolve_policy("skill_eval", path=fallback)
 
     monkeypatch.setenv("JARVIS_MODEL_ROUTE_SKILL_EVAL", "saygm")
@@ -225,9 +243,9 @@ def test_skill_evaluation_uses_only_its_reviewed_background_route(
     path = _skill_eval_policy(tmp_path)
     route = resolve_model_route(
         "skill_eval", policy_path=path,
-        environ={"ANTHROPIC_API_KEY": "synthetic-key"},
+        environ={"OPENROUTER_API_KEY": "synthetic-key"},
     )
-    assert route.profile_name == "claude-opus"
+    assert route.profile_name == "or-grok-4.6"
     assert route.route.billing == "provider_api"
     assert route.priority == "background"
     assert route.workload == "skill_eval"

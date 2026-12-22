@@ -8,10 +8,10 @@ from jarvis.agents import upgrade_agent as ua
 from jarvis.council import config as council_config
 
 
-def _profile(name, model, *, provider="openai", tier="economy", identity=None):
+def _profile(name, model, *, provider="fixture_gateway", tier="economy", identity=None):
     profile = {
         "name": name, "model": model, "provider": provider, "tier": tier,
-        "base_url": "https://api.openai.com/v1", "api_key_env": "FIXTURE_MODEL_KEY",
+        "base_url": "https://fixture.invalid/v1", "api_key_env": "FIXTURE_MODEL_KEY",
     }
     if identity is not None:
         profile["identity"] = identity
@@ -37,7 +37,7 @@ def routing_off(monkeypatch):
 
 
 @pytest.mark.parametrize("left,right", [
-    (_profile("direct", "gpt-5.1", identity="openai/gpt-5.1"),
+    (_profile("direct", "gpt-5.1", provider="openai", identity="openai/gpt-5.1"),
      _profile("proxy", "openai/gpt-5.1", provider="openrouter", identity="openai/gpt-5.1")),
     (_profile("first", "same-model"), _profile("alias", "same-model")),
     (_profile("direct", "kimi-k3", provider="moonshot"),
@@ -134,7 +134,7 @@ def test_identity_exclusions_and_seeded_tier_partition_keep_independent_roles():
         assert proposers and judges
         assert not {ids[name] for name in proposers} & {ids[name] for name in judges}
     assert council_config.resolve_tier_name_members(
-        "economy", registry=registry, exclude={"openai/economy-1"},
+        "economy", registry=registry, exclude={"fixture_gateway/economy-1"},
     ) == ["economy-two"]
     assert registry == before
 

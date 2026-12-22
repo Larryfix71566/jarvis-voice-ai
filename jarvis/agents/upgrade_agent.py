@@ -33,10 +33,9 @@ live in the environment, never in config. A profile
 with ``temperature: null`` OMITS the parameter entirely (DEVIATIONS.md D-003:
 kimi-k2.x rejects any value other than 1).
 
-If no registry file exists, the agent falls back to the legacy single-slot
-config in ``config/upgrade_agent.yaml`` (provider/model/base_url/temperature,
-with JARVIS_UPGRADE_MODEL / JARVIS_UPGRADE_BASE_URL env overrides) —
-byte-identical behavior to before the registry existed.
+An unrouted client needs an eligible API profile with an explicit endpoint
+and credential. A missing registry or unavailable subscription never selects
+a different provider.
 
 The client factory is injectable for tests.
 """
@@ -81,6 +80,7 @@ from jarvis.privacy_policy import (
     DataPolicy, ToolResultEnvelope, ToolResultBindingError, assert_route_allowed,
     make_tool_execution_scope, strictest, validate_tool_result,
 )
+from jarvis.provider_access import ProviderAccessError, require_api_request, require_route_access
 from jarvis.repo_map import load_architecture_suffix, load_repo_map_suffix
 from jarvis.selfedit.service import SelfEditService
 from jarvis.usage_ledger import (
@@ -114,27 +114,9 @@ DEFAULT_REGISTRY_PATH = DEFAULT_CONFIG_DIR / LEGACY_REGISTRY_FILENAME
 REGISTRY_PATH_ENV = "JARVIS_UPGRADE_MODELS"
 PROFILE_ENV = "JARVIS_UPGRADE_PROFILE"
 
-# Planner call bounds + model failover (Larry 2026-08-22: "if we are going
-# to choose a model that ends up unreachable then we need a way to kill the
-# request so that it can be delegated to another model — spin on a dead
-# model is not a great look").
-#
-# 120s matches COUNCIL_MEMBER_TIMEOUT_S deliberately: the council already
-# solved this exact problem (bound the call, drop the member, keep going)
-# and one number is better than two that drift. Calibration note from the
-# same day: a measured kimi-k3 planner call took 112.2s for a two-sentence
-# answer (always-on thinking, 1,369 completion tokens), so kimi-k3 sits
-# just inside this bound and WILL trip it under any additional load. That
-# is the correct outcome, not a mis-set threshold — a planner that needs
-# ~2 minutes per round cannot finish a 25-round session inside
-# max_session_minutes anyway, so failing over is strictly better than
-# spinning.
+# Bound each call independently of the between-iteration session deadline.
+# A timeout ends the call without selecting another provider.
 PLANNER_CALL_TIMEOUT_S = 120.0
-
-# At most two failovers per session: three distinct models failing
-# unreachably is an outage, not a bad pick, and continuing to shop makes
-# the user wait longer for the same bad news.
-MAX_PLANNER_FAILOVERS = 2
 
 SYSTEM_PROMPT = """You are the Jarvis Upgrade Agent. You develop upgrades to the
 Jarvis interface by proposing code edits, under these NON-NEGOTIABLE rules:
@@ -288,11 +270,11 @@ def load_agent_config(path: str | Path | None = None, section: str | None = None
     if not isinstance(bounds, dict):
         bounds = {}
     return {
-        "provider": data.get("provider", "openai"),
+        "provider": data.get("provider", ""),
         "model": os.environ.get("JARVIS_UPGRADE_MODEL")
-                 or data.get("model", "gpt-4.1-mini"),
+                 or data.get("model", ""),
         "base_url": os.environ.get("JARVIS_UPGRADE_BASE_URL")
-                    or data.get("base_url", "https://api.openai.com/v1"),
+                    or data.get("base_url", ""),
         "temperature": float(data.get("temperature", 0.2)),
         "max_iterations": int(bounds.get("max_iterations", data.get("max_iterations", 10))),
         "max_session_minutes": int(
@@ -769,6 +751,13 @@ def available_models(registry_path: str | os.PathLike[str] | None = None, *,
     out: list[dict[str, Any]] = []
     for name, prof in sorted(registry.get("profiles", {}).items()):
         key_env = prof.get("api_key_env", "")
+        if key_env:
+            try:
+                require_route_access("direct_api", resolved=True, provider=prof.get("provider"),
+                                     base_url=prof.get("base_url"), model=prof.get("model"),
+                                     identity=prof.get("identity"))
+            except ProviderAccessError:
+                key_env = ""
         out.append(
             {
                 "name": name,
@@ -887,8 +876,7 @@ class UpgradeAgent:
         # Registry mode overlays the planner slot; loop bounds always come
         # from the agent config.
         self.profile_name: str | None = None
-        # Kept so _next_failover_profile resolves against the SAME registry
-        # this agent was constructed from (tests point it elsewhere).
+        self._legacy_identity = None
         self._registry_path = registry_path
         registry = load_model_registry(registry_path)
         if registry.get("profiles"):
@@ -901,7 +889,7 @@ class UpgradeAgent:
             self.profile_name = prof["name"]
             self.cfg["provider"] = prof.get("provider", self.cfg["provider"])
             self.cfg["model"] = prof.get("model", self.cfg["model"])
-            self.cfg["base_url"] = prof.get("base_url") or self.cfg["base_url"]
+            self.cfg["base_url"] = prof.get("base_url") or ""
             if "temperature" in prof:
                 # null means: omit the parameter entirely (D-003)
                 self.cfg["temperature"] = prof["temperature"]
@@ -912,7 +900,8 @@ class UpgradeAgent:
             # entry with no `effort:` field.
             if "effort" in prof:
                 self.cfg["effort"] = prof["effort"]
-            self._api_key_env = prof.get("api_key_env", "OPENAI_API_KEY")
+            self._api_key_env = prof.get("api_key_env", "")
+            self._legacy_identity = prof.get("identity")
             self._resolved_route = None
             if not self._client_factory_injected and os.environ.get("JARVIS_MODEL_ROUTING_ENABLED") == "1":
                 try:
@@ -926,7 +915,7 @@ class UpgradeAgent:
                 except ModelRouteError as exc:
                     self._resolved_route = exc
         else:
-            self._api_key_env = "OPENAI_API_KEY"
+            self._api_key_env = ""
             self._resolved_route = None
 
         # Uniform attribute view for status lines and tests.
@@ -963,34 +952,24 @@ class UpgradeAgent:
             and self._resolved_route.route.adapter in subscription_adapters
         )
         self._missing_access_reason = None
-        if client_factory is not None:
-            pass
+        if self._resolved_route is None:
+            self._missing_access_reason = self._legacy_access_reason()
         elif route_is_subscription and os.environ.get("JARVIS_SUBSCRIPTION_TEXT_ENABLED") != "1":
             self._missing_access_reason = "the subscription text adapter is disabled"
-        elif (self._resolved_route is not None
-              and not isinstance(self._resolved_route, ModelRouteError)
+        elif (not isinstance(self._resolved_route, ModelRouteError)
               and not route_is_subscription
               and (not self._api_key_env or not os.environ.get(self._api_key_env))):
             self._missing_access_reason = f"{self._api_key_env or 'route credential'} is not set"
         elif isinstance(self._resolved_route, ModelRouteError):
             self._missing_access_reason = str(self._resolved_route)
-        elif (self._resolved_route is None
-              and (not self._api_key_env or not os.environ.get(self._api_key_env))):
-            self._missing_access_reason = f"{self._api_key_env or 'route credential'} is not set"
         self._key_missing = self._missing_access_reason is not None
-        # Failover state (Larry 2026-08-22: "spin on a dead model is not a
-        # great look"). Profiles that have already failed UNREACHABLY this
-        # session are never selected again by _completion_with_failover.
-        self._failed_profiles: set[str] = set()
-        self._failover_notes: list[str] = []
 
         self._client: Any = None
-        if client_factory is not None:
+        if client_factory is not None and not self._key_missing:
             self._client = client_factory()
-        elif not self._key_missing:
-            if self._resolved_route is None:
-                self._client = self._build_client(
-                    self._api_key_env, self.cfg["base_url"], self.cfg.get("provider"))
+        elif not self._key_missing and self._resolved_route is None:
+            self._client = self._build_client(
+                self._api_key_env, self.cfg["base_url"], self.cfg.get("provider"))
 
     def _prepare_run_snapshot(self, *, data_policy: DataPolicy | None = None,
                               plan: str | None = None, plan_policy: DataPolicy | None = None) -> None:
@@ -1069,7 +1048,8 @@ class UpgradeAgent:
         self.cfg.update(self._legacy_base_cfg)
         registry = load_model_registry(self._registry_path)
         self.profile_name = None
-        self._api_key_env = "OPENAI_API_KEY"
+        self._legacy_identity = None
+        self._api_key_env = ""
         if registry.get("profiles"):
             requested = self._explicit_profile
             if requested is None and self._workload == "app_builder":
@@ -1079,12 +1059,13 @@ class UpgradeAgent:
             for key in ("model", "provider", "temperature", "effort"):
                 if key in profile:
                     self.cfg[key] = profile[key]
-            self.cfg["base_url"] = profile.get("base_url") or self.cfg["base_url"]
-            self._api_key_env = profile.get("api_key_env", "OPENAI_API_KEY")
+            self.cfg["base_url"] = profile.get("base_url") or ""
+            self._api_key_env = profile.get("api_key_env", "")
+            self._legacy_identity = profile.get("identity")
         self._resolved_route = None
         self.model, self.base_url = self.cfg["model"], self.cfg["base_url"]
-        self._key_missing = not self._api_key_env or not os.environ.get(self._api_key_env)
-        self._missing_access_reason = f"{self._api_key_env or 'route credential'} is not set" if self._key_missing else None
+        self._missing_access_reason = self._legacy_access_reason()
+        self._key_missing = self._missing_access_reason is not None
         self._client = None if self._key_missing else self._build_client(
             self._api_key_env, self.cfg["base_url"], self.cfg.get("provider"))
 
@@ -1187,33 +1168,32 @@ class UpgradeAgent:
             return "development_council_budget_unavailable"
         return exc.code if isinstance(exc, ModelBudgetUnavailable) and exc.code in allowed else default
 
+    def _legacy_access_reason(self) -> str | None:
+        """Verify the entire profile before checking even credential presence."""
+        try:
+            require_route_access("direct_api", resolved=True, provider=self.cfg.get("provider"),
+                                 base_url=self.base_url, model=self.model,
+                                 identity=self._legacy_identity)
+        except ProviderAccessError as exc:
+            return str(exc)
+        if not self.base_url or not self._api_key_env:
+            return "the planner requires a configured model route"
+        if not self._client_factory_injected and not os.environ.get(self._api_key_env):
+            return f"{self._api_key_env} is not set"
+        return None
+
     def _build_client(self, api_key_env: str, base_url: str | None,
                       provider: str | None = None) -> Any:
-        """Construct the planner client with a BOUNDED call timeout.
-
-        Before 2026-08-22 this passed no `timeout`, so the openai SDK's
-        default applied: a 600-second read timeout. `max_session_minutes`
-        could not save it — that bound is checked BETWEEN iterations, and a
-        hung call blocks inside the HTTP read where the loop never regains
-        control. One unreachable kimi-k3 call therefore spun for up to ten
-        minutes. `max_retries=0` is deliberate and load-bearing: the SDK's
-        default of 2 would silently turn a 120s bound into a 360s one, and
-        retrying a model that just proved unreachable is strictly worse
-        than failing over to one that answers.
-
-        `provider` (MORTIMER_OPTIMIZATION_PLAN.md Phase 1, Rev 3.2, landing
-        step (ii), 2026-09-02): optional so every existing caller and test
-        that only ever passed two positional args keeps working — falls
-        back to base_url-detection inside llm_client.make_sync_client
-        itself when omitted. Routes to jarvis/anthropic_shim.py (prompt
-        caching) instead of the plain OpenAI-compat client when the
-        resolved provider is "anthropic" and JARVIS_ANTHROPIC_NATIVE is
-        not "0".
-        """
+        """Recheck the selected API before reading the key and constructing the SDK."""
+        require_route_access("direct_api", resolved=True, provider=provider,
+                             base_url=base_url, model=self.model, identity=self._legacy_identity)
+        if not api_key_env or not base_url:
+            raise ModelRouteError("the planner requires a configured model route")
         return llm_client.make_sync_client(
             api_key=os.environ[api_key_env],
             base_url=base_url,
             provider=provider,
+            model=self.model,
             timeout=PLANNER_CALL_TIMEOUT_S,
             max_retries=0,
         )
@@ -1224,194 +1204,44 @@ class UpgradeAgent:
             return f"{self.profile_name} ({self.model})"
         return self.model
 
-    @staticmethod
-    def _is_unreachable(exc: Exception) -> bool:
-        """Is this failure the UNREACHABLE class, i.e. worth failing over?
-
-        Deliberately narrow, mirroring `jarvis/keyhealth.py`'s three-verdict
-        discipline (rejected / unfunded / unreachable): only a timeout, a
-        connection failure, or a 5xx means "this endpoint isn't answering,
-        try another one." A 4xx is a REAL error that would repeat
-        identically on every profile — and worse, failing over on 4xx would
-        MASK it. That is not hypothetical: on 2026-08-22 `claude-opus` sent
-        a `temperature` the model rejects, 400ing every self-edit in ~38ms;
-        had failover been triggered by 4xx, it would have burned through
-        every profile in the registry and reported an outage instead of the
-        one-line config bug it actually was.
-        """
-        from openai import APIConnectionError, APIStatusError, APITimeoutError
-
-        if isinstance(exc, (APITimeoutError, APIConnectionError)):
-            return True
-        if isinstance(exc, APIStatusError):
-            return getattr(exc, "status_code", 0) >= 500
-        return False
-
-    def _next_failover_profile(self) -> dict[str, Any] | None:
-        """The next key-present registry profile that has not failed yet.
-
-        Registry order, skipping the current profile, anything already
-        failed this session, and anything whose key is absent. Returns the
-        resolved profile dict, or None when nothing is left to try.
-        """
-        from jarvis.provider_access import subscription_only
-        if subscription_only():
-            return None
-        try:
-            registry = load_model_registry(self._registry_path)
-        except Exception:  # noqa: BLE001 — failover must never itself raise
-            return None
-        for entry in available_models(self._registry_path):
-            name = entry["name"]
-            if name == self.profile_name or name in self._failed_profiles:
-                continue
-            try:
-                candidate = resolve_profile(registry, name)
-                if os.environ.get("JARVIS_MODEL_ROUTING_ENABLED") == "1":
-                    resolve_model_route(
-                        self._workload, explicit_profile=name,
-                        registry_path=self._registry_path,
-                    )
-                elif not entry.get("key_present"):
-                    continue
-                return candidate
-            except Exception:  # noqa: BLE001 — try the next candidate
-                continue
+    def _next_failover_profile(self) -> None:
+        """An outage never grants permission to try another API profile."""
         return None
 
     def _completion(self, request: dict[str, Any]) -> Any:
-        """One bounded completion call; failover belongs to legacy execution.
+        """Make one bounded call to the selected route with no paid failover."""
+        provider = (
+            self._run_snapshot.route.provider if self._run_snapshot is not None
+            else self._resolved_route.provider if isinstance(self._resolved_route, ResolvedModelRoute)
+            else provider_from_base_url(str(getattr(self._client, "base_url", "")))
+        )
+        extra_body = effort.extra_body_for(
+            rung=f"{self._council_workflow}_executor", provider=provider,
+            explicit=(self._run_snapshot.effort if self._run_snapshot is not None else self.cfg.get("effort")),
+            model=(self._run_snapshot.route.model if self._run_snapshot is not None else self.model),
+        )
+        call_request = {**request, "extra_body": extra_body} if extra_body else request
+        if self._run_snapshot is not None or isinstance(self._resolved_route, ResolvedModelRoute):
+            if self._execution_loop is None:
+                raise RuntimeError("routed planner execution loop is unavailable")
+            return self._execution_loop.run_until_complete(self._routed_completion(call_request))
 
-        On an UNREACHABLE-class failure the current profile is retired for
-        this session and the next key-present profile takes over mid-run —
-        the conversation so far (`request["messages"]`) carries across
-        unchanged, so the new model resumes rather than restarting.
-
-        Larry chose announce-then-failover (2026-08-22) over ask-first even
-        for an explicitly NAMED model. That is a deliberate, recorded
-        narrowing of the F6-F9 rule ("an explicit request always REFUSES
-        rather than silently falling back"): F6-F9 governs RESOLUTION
-        failure — an unknown profile or missing key, knowable BEFORE any
-        work starts — whereas this is a runtime timeout on a model that
-        resolved fine and may have already done half the session. The
-        no-silent-substitution half of that rule is preserved by
-        `_failover_notes`, which the run summary appends mechanically, so
-        Mortimer can never report work as done by a model that did not do
-        it.
-        """
-        attempts = 0
-        while True:
-            # Phase 1b -- recomputed on EVERY iteration, not just once
-            # before the loop: unlike SubAgent._loop (client/model fixed
-            # for the whole run), a failover below can reassign
-            # self._client mid-loop, and output_config.effort must track
-            # whatever profile actually ends up making the request.
-            # `request` itself is never mutated with this -- an ephemeral
-            # copy per attempt, so a failover onto a non-Anthropic profile
-            # drops it cleanly rather than leaving a stale key behind.
-            # getattr(..., "") rather than a bare attribute access: the
-            # record_completion call below already tolerated a test double
-            # with no .base_url (it sat inside a bare try/except Exception
-            # before this Phase 1b change moved the access earlier) -- a
-            # fake client missing base_url now resolves to
-            # provider="unknown" (never "anthropic"), so extra_body_for()
-            # cleanly returns {} instead of the whole call raising.
-            provider = (
-                self._run_snapshot.route.provider if self._run_snapshot is not None
-                else self._resolved_route.provider if isinstance(self._resolved_route, ResolvedModelRoute)
-                else provider_from_base_url(str(getattr(self._client, "base_url", "")))
+        require_route_access("direct_api", resolved=True, provider=self.cfg.get("provider"),
+                             base_url=self.base_url, model=self.model, identity=self._legacy_identity)
+        require_api_request(call_request, provider=self.cfg.get("provider"),
+                            base_url=str(getattr(self._client, "base_url", self.base_url)))
+        response = self._client.chat.completions.create(**call_request)
+        try:
+            record_completion(
+                rung=f"{self._council_workflow}_executor",
+                provider=provider,
+                model=self.model,
+                response=response,
+                plan_state=self._plan_state,
             )
-            extra_body = effort.extra_body_for(
-                rung=f"{self._council_workflow}_executor", provider=provider,
-                explicit=(self._run_snapshot.effort if self._run_snapshot is not None else self.cfg.get("effort")),
-                model=(self._run_snapshot.route.model if self._run_snapshot is not None else self.model),
-            )
-            call_request = {**request, "extra_body": extra_body} if extra_body else request
-            try:
-                if self._run_snapshot is not None or isinstance(self._resolved_route, ResolvedModelRoute):
-                    if self._execution_loop is None:
-                        raise RuntimeError("routed planner execution loop is unavailable")
-                    response = self._execution_loop.run_until_complete(
-                        self._routed_completion(call_request)
-                    )
-                else:
-                    response = self._client.chat.completions.create(**call_request)
-                    try:
-                        record_completion(
-                            rung=f"{self._council_workflow}_executor",
-                            provider=provider,
-                            model=self.model,
-                            response=response,
-                            plan_state=self._plan_state,
-                        )
-                    except Exception:
-                        pass
-                return response
-            except Exception as exc:  # noqa: BLE001 — classified immediately below
-                if self._run_snapshot is not None:
-                    # Enabled selections are task contracts. An outage is
-                    # unavailable, never permission to buy a different model.
-                    raise
-                if not self._is_unreachable(exc) or attempts >= MAX_PLANNER_FAILOVERS:
-                    raise
-                failed_name = self.profile_name or self.model
-                self._failed_profiles.add(failed_name)
-                nxt = self._next_failover_profile()
-                if nxt is None:
-                    logger.warning(
-                        "planner_failover_exhausted failed=%s error=%s",
-                        failed_name, type(exc).__name__[:80],
-                    )
-                    raise
-                note = (
-                    f"{failed_name} did not respond "
-                    f"({type(exc).__name__}); continued on {nxt['name']}"
-                )
-                logger.warning("planner_failover from=%s to=%s error=%s",
-                               failed_name, nxt["name"], type(exc).__name__[:80])
-                self._failover_notes.append(note)
-
-                self.profile_name = nxt["name"]
-                self.cfg["model"] = nxt.get("model", self.cfg["model"])
-                self.cfg["base_url"] = nxt.get("base_url") or self.cfg["base_url"]
-                self.cfg["temperature"] = nxt.get("temperature")
-                # Phase 1 Rev 3.2 fix (2026-09-02): this line's four
-                # siblings above already refresh from `nxt` on every
-                # failover; `provider` was the one field nothing consumed
-                # until now, so it went stale silently. A native-vs-compat
-                # client-construction decision now reads it, and a
-                # failover FROM an Anthropic profile TO a differently-
-                # provided one (or vice versa) must not build the wrong
-                # kind of client on the new profile's base_url.
-                self.cfg["provider"] = nxt.get("provider", self.cfg["provider"])
-                # Phase 1b -- mirrors the provider refresh immediately
-                # above: a failover profile's own effort setting (or its
-                # absence) must replace the old profile's, not linger.
-                if "effort" in nxt:
-                    self.cfg["effort"] = nxt["effort"]
-                self._api_key_env = nxt.get("api_key_env", "OPENAI_API_KEY")
-                self.model = self.cfg["model"]
-                self.base_url = self.cfg["base_url"]
-                if os.environ.get("JARVIS_MODEL_ROUTING_ENABLED") == "1":
-                    if self._execution_loop is not None:
-                        self._execution_loop.run_until_complete(self._close_routed_client())
-                    self._resolved_route = resolve_model_route(
-                        self._workload, explicit_profile=self.profile_name,
-                        registry_path=self._registry_path,
-                    )
-                    self._api_key_env = self._resolved_route.api_key_env or ""
-                    self._client = None
-                else:
-                    self._client = self._build_client(
-                        self._api_key_env, self.cfg["base_url"], self.cfg.get("provider"))
-
-                # The retry must carry the NEW model and its temperature
-                # rule (D-003), not the dead profile's.
-                request["model"] = self.cfg["model"]
-                request.pop("temperature", None)
-                if self.cfg["temperature"] is not None:
-                    request["temperature"] = self.cfg["temperature"]
-                attempts += 1
+        except Exception:
+            pass
+        return response
 
     async def _close_routed_client(self) -> None:
         client = self._routed_client
@@ -1671,8 +1501,6 @@ class UpgradeAgent:
         self._pending_council_round_id = None
         self._last_council_winner = None  # V1 — clean slate per session
         self._scope_council_used = False  # V14 — clean slate per session
-        self._failed_profiles = set()     # failover — clean slate per session
-        self._failover_notes = []
         self._plan_state = "planned" if plan else "planless"  # Rev 3.3 ledger tag
         # 2026-09-07 (review F6): a run "ended" is not a run "submitted".
         # The loop's `ok` means the planner stopped cleanly — including by
@@ -1984,19 +1812,11 @@ class UpgradeAgent:
                 "files would likely narrow this"
             )
 
-        # Failover disclosure — a MECHANICAL backstop, not a prompt
-        # instruction, mirroring the `[ran on <model>]` suffix delegate.py
-        # appends: grounded by construction, so Mortimer can never report
-        # work as done by a model that did not do it. This is what keeps
-        # announce-then-failover honest for an explicitly NAMED model.
-        if self._failover_notes:
-            summary = (summary or "") + " [" + "; ".join(self._failover_notes) + "]"
-
         self._close_pending_round(end_reason)
         self._emit_done(on_event, {"type": "agent_done", "ok": ok})
         return {
             "ok": ok, "summary": summary, "status": self._result_status(),
-            "failovers": list(self._failover_notes),
+            "failovers": [],
             "final_profile": self.profile_name,
             "cancelled": cancelled,
             "submitted": self._submit_result is not None,

@@ -76,32 +76,42 @@ def test_model_routes_exposes_policy_without_secret_values(client, monkeypatch):
 
 def test_model_routes_stage_and_confirm(client):
     c, _ = client
-    draft = c.post("/api/model-routes/stage", json={
+    refused = c.post("/api/model-routes/stage", json={
         "workload": "developer", "profile": "claude-opus", "route": "direct_api",
+    }).json()
+    assert refused["ok"] is False and "draft_id" not in refused
+    draft = c.post("/api/model-routes/stage", json={
+        "workload": "developer", "profile": "or-grok-4.6", "route": "direct_api",
     }).json()
     assert draft["ok"] is True
     confirmed = c.post("/api/model-routes/confirm", json={
         "draft_id": draft["draft_id"],
     }).json()
     assert confirmed["ok"] is True
-    assert any(item["workload"] == "developer" for item in c.get("/api/model-routes").json()["preferences"])
+    assert any(item["workload"] == "developer" and item["profile"] == "or-grok-4.6"
+               and item["route"] == "direct_api" for item in c.get("/api/model-routes").json()["preferences"])
 
 
 def test_model_routes_has_profile_specific_direct_api_and_voice_only_haiku(client, monkeypatch):
     c, _ = client
     monkeypatch.setenv("ANTHROPIC_API_KEY", "private-api-key-canary")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "private-router-key-canary")
     body = c.get("/api/model-routes").json()
     assert body["ok"] is True
     assert body["routes"]["direct_api"]["per_profile"] is True
     voice = next(p for p in body["profiles"] if p["name"] == "claude-haiku-4-5")
     assert voice["supported_workloads"] == ["voice_supervisor"]
     assert "claude-haiku-4-5" not in body["choices"]["developer"]
-    direct = body["choices"]["developer"]["claude-opus"]["direct_api"]
-    assert direct["credential_env"] == "ANTHROPIC_API_KEY"
+    assert "direct_api" not in voice["routes"]
+    assert "direct_api" not in body["choices"]["developer"]["claude-opus"]
+    direct = body["choices"]["developer"]["or-grok-4.6"]["direct_api"]
+    assert direct["credential_env"] == "OPENROUTER_API_KEY"
     assert direct["key_present"] is True
-    assert "images" in direct["capabilities"]
+    assert "tools" in direct["capabilities"]
+    assert "images" not in direct["capabilities"]
     assert "subscription" in next(p for p in body["profiles"] if p["name"] == "claude-opus")["routes"]
     assert "private-api-key-canary" not in str(body)
+    assert "private-router-key-canary" not in str(body)
 
 
 def test_model_routes_is_local_catalog_and_does_not_claim_bot_activation(client, monkeypatch):
@@ -113,7 +123,10 @@ def test_model_routes_is_local_catalog_and_does_not_claim_bot_activation(client,
     assert body["ok"] is True
     assert body["routing_enabled"] is False
     assert body["routing_process"] == "admin"
-    assert body["choices"]["memory"]["claude-sonnet-5"]["saygm"]["compatible"] is False
+    assert "saygm" not in body["choices"]["memory"]["claude-sonnet-5"]
+    candidate = body["choices"]["memory"]["or-grok-4.3"]["saygm"]
+    assert candidate["compatible"] is False
+    assert candidate["verification_required"] is True
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     assert c.get("/api/model-routes").json()["routing_enabled"] is True
 

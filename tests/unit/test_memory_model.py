@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 import jarvis.memory_model as memory_model
@@ -11,26 +13,53 @@ class Settings:
     openai_base_url = "https://supervisor.invalid/v1"
 
 
-def test_memory_route_is_independent_of_supervisor_settings(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "memory-key")
+@pytest.fixture(params=["memory", "background"])
+def legacy_factory(request, monkeypatch):
+    monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "0")
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "legacy")
+    return getattr(memory_model, f"make_{request.param}_async_client")
+
+
+@pytest.mark.parametrize("key_present", [False, True])
+def test_retired_profile_refused_before_key_lookup_or_client(legacy_factory, monkeypatch, key_present):
+    class GuardedEnvironment(dict):
+        def get(self, key, default=None):
+            if key == "ANTHROPIC_API_KEY":
+                pytest.fail("retired credential lookup")
+            return super().get(key, default)
+
+    env = GuardedEnvironment()
+    if key_present:
+        env["ANTHROPIC_API_KEY"] = "synthetic-unused"
+    monkeypatch.setattr(memory_model, "os", SimpleNamespace(environ=env))
+    monkeypatch.setattr(memory_model, "make_async_client",
+                        lambda **kwargs: pytest.fail("retired API client constructed"))
+    with pytest.raises(memory_model.MemoryModelUnavailable, match="retired"):
+        legacy_factory(Settings())
+
+
+@pytest.mark.parametrize("changed", [
+    {"provider": "anthropic"}, {"base_url": "https://api.moonshot.ai/v1"},
+    {"model": "openai/gpt-5.1"}, {"identity": "deepseek/alias"},
+])
+def test_gateway_cannot_hide_retired_vendor(legacy_factory, monkeypatch, changed):
+    profile = dict(memory_model.load_model_registry()["profiles"]["or-grok-4.6"], **changed)
+    monkeypatch.setattr(memory_model, "resolve_profile", lambda *_: profile)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-unused")
+    monkeypatch.setattr(memory_model, "make_async_client",
+                        lambda **kwargs: pytest.fail("retired API client constructed"))
+    with pytest.raises(memory_model.MemoryModelUnavailable, match="retired"):
+        legacy_factory(Settings())
+
+
+class EligibleSettings(Settings):
+    jarvis_memory_profile = "or-grok-4.6"
+    jarvis_background_profile = "or-grok-4.6"
+
+
+def test_legacy_factory_uses_only_its_own_model_and_credential(legacy_factory, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-key")
     monkeypatch.setenv("OPENAI_MODEL", "supervisor-haiku")
-    route = memory_model.resolve_memory_route(Settings())
-    assert route.profile == "claude-sonnet-5"
-    assert route.model == "claude-sonnet-5"
-    assert route.provider == "anthropic"
-    assert route.api_key_env == "ANTHROPIC_API_KEY"
-    assert route.model != Settings.openai_model
-    assert route.base_url != Settings.openai_base_url
-
-
-def test_memory_route_fails_closed_when_its_credential_is_missing(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    with pytest.raises(memory_model.MemoryModelUnavailable, match="ANTHROPIC_API_KEY"):
-        memory_model.resolve_memory_route(Settings())
-
-
-def test_memory_client_factory_uses_resolved_route(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "memory-key")
     seen = {}
 
     def fake_factory(**kwargs):
@@ -38,32 +67,30 @@ def test_memory_client_factory_uses_resolved_route(monkeypatch):
         return object()
 
     monkeypatch.setattr(memory_model, "make_async_client", fake_factory)
-    client, route = memory_model.make_memory_async_client(Settings())
+    client, route = legacy_factory(EligibleSettings())
     assert client is not None
+    assert route.profile == "or-grok-4.6"
+    assert route.model == "x-ai/grok-4.6"
+    assert route.provider == "openrouter"
+    assert route.api_key_env == "OPENROUTER_API_KEY"
+    assert route.model != Settings.openai_model
+    assert route.base_url != Settings.openai_base_url
     assert seen == {
-        "api_key": "memory-key",
-        "base_url": "https://api.anthropic.com/v1/",
-        "provider": "anthropic",
-        "model": "claude-sonnet-5",
+        "api_key": "synthetic-key",
+        "base_url": "https://openrouter.ai/api/v1",
+        "provider": "openrouter",
+        "model": "x-ai/grok-4.6",
         "timeout": 60,
         "max_retries": 0,
     }
-    assert route.profile == "claude-sonnet-5"
 
 
-def test_background_route_is_independent_of_supervisor_settings(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "background-key")
-    route = memory_model.resolve_background_route(Settings())
-    assert route.profile == "claude-sonnet-5"
-    assert route.model == "claude-sonnet-5"
-    assert route.model != Settings.openai_model
-    assert route.api_key_env == "ANTHROPIC_API_KEY"
-
-
-def test_background_route_fails_closed_when_its_credential_is_missing(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    with pytest.raises(memory_model.MemoryModelUnavailable, match="background model profile"):
-        memory_model.resolve_background_route(Settings())
+def test_missing_credential_never_uses_supervisor_key(legacy_factory, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(memory_model, "make_async_client",
+                        lambda **kwargs: pytest.fail("client without approved credential"))
+    with pytest.raises(memory_model.MemoryModelUnavailable, match="requires OPENROUTER_API_KEY"):
+        legacy_factory(EligibleSettings())
 
 
 @pytest.mark.parametrize("purpose", ["memory", "background"])

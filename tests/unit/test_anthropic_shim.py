@@ -1,18 +1,10 @@
-"""Unit tests for jarvis/anthropic_shim.py (MORTIMER_OPTIMIZATION_PLAN.md
-Phase 1, Rev 3.2, Path B, landing step (i), task 2).
-
-Fixtures only — no network. Every test either exercises pure translation
-logic directly, or drives `_ChatCompletionsShim`/`_AsyncChatCompletionsShim`
-against a fake `.messages.create` (never the real `anthropic.Anthropic`
-client's network path). `anthropic`/`openai` real types ARE used throughout
-(this is the whole point: catching a translation bug means comparing
-against the real SDK's classes, not a hand-rolled stand-in for them).
-"""
+"""Pure SDK translation fixtures and offline refusal tests for retired clients."""
 
 from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import anthropic
 import httpx
@@ -28,6 +20,7 @@ from jarvis.model_execution import (
 )
 from jarvis.model_routing import AccessRoute, ResolvedModelRoute
 from jarvis.privacy_policy import DataPolicy
+from jarvis.provider_access import ProviderAccessError
 
 # ---------------------------------------------------------------------------
 # S1 — tools
@@ -525,33 +518,8 @@ class TestBuildRequest:
 
 
 # ---------------------------------------------------------------------------
-# Full create() round-trip against a fake native client (no network)
+# Streaming conversion stays independently testable without a native client.
 # ---------------------------------------------------------------------------
-
-class _FakeMessages:
-    def __init__(self, response=None, to_raise=None):
-        self._response = response
-        self._to_raise = to_raise
-        self.last_kwargs = None
-        self.stream_manager = None
-
-    def create(self, **kwargs):
-        self.last_kwargs = kwargs
-        if self._to_raise is not None:
-            raise self._to_raise
-        return self._response
-
-    def stream(self, **kwargs):
-        self.last_kwargs = kwargs
-        if self.stream_manager is None:
-            raise AssertionError("unexpected streaming request")
-        return self.stream_manager
-
-
-class _FakeClient:
-    def __init__(self, response=None, to_raise=None):
-        self.messages = _FakeMessages(response=response, to_raise=to_raise)
-
 
 class _SyncStreamManager:
     def __init__(self, events, final_message):
@@ -570,72 +538,6 @@ class _SyncStreamManager:
 
     def get_final_message(self):
         return self.final_message
-
-
-class TestChatCompletionsShimSync:
-    def test_create_round_trips_request_and_response(self):
-        fake_response = _msg(content=[TextBlock(type="text", text="hi back")])
-        client = _FakeClient(response=fake_response)
-        shim_completions = shim._ChatCompletionsShim(client, {})
-
-        cc = shim_completions.create(
-            model="claude-haiku-4-5",
-            messages=[{"role": "system", "content": "BASE"}, {"role": "user", "content": "hi"}],
-        )
-
-        assert client.messages.last_kwargs["model"] == "claude-haiku-4-5"
-        assert cc.choices[0].message.content == "hi back"
-
-    def test_create_translates_errors(self):
-        req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-        resp = httpx.Response(529, request=req, json={"error": {"message": "overloaded"}})
-        to_raise = anthropic.APIStatusError("overloaded", response=resp, body={"error": {"message": "overloaded"}})
-        client = _FakeClient(to_raise=to_raise)
-        shim_completions = shim._ChatCompletionsShim(client, {})
-
-        with pytest.raises(openai.APIStatusError) as excinfo:
-            shim_completions.create(
-                model="claude-haiku-4-5",
-                messages=[{"role": "system", "content": "BASE"}, {"role": "user", "content": "hi"}],
-            )
-        assert excinfo.value.status_code == 529
-
-    def test_stream_emits_openai_shaped_text_and_terminal_chunks(self):
-        events = [
-            SimpleNamespace(type="message_start", message=SimpleNamespace(id="sync-stream")),
-            SimpleNamespace(type="content_block_delta", index=0,
-                             delta=SimpleNamespace(type="text_delta", text="sync answer")),
-            SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason="end_turn")),
-        ]
-        manager = _SyncStreamManager(events, _msg(content=[TextBlock(type="text", text="sync answer")]))
-        client = _FakeClient()
-        client.messages.stream_manager = manager
-        chunks = shim._ChatCompletionsShim(client, {}).create(
-            model="claude-sonnet-5", messages=[{"role": "user", "content": "hello"}],
-            stream=True,
-        )
-        emitted = list(chunks)
-        assert emitted[0].choices[0].delta.content == "sync answer"
-        assert emitted[-1].choices[0].finish_reason == "stop"
-        assert emitted[-1].usage.completion_tokens == 50
-        assert manager.closed
-
-
-class _FakeAsyncMessages:
-    def __init__(self, response):
-        self._response = response
-        self.last_kwargs = None
-        self.stream_manager = None
-
-    async def create(self, **kwargs):
-        self.last_kwargs = kwargs
-        return self._response
-
-    def stream(self, **kwargs):
-        self.last_kwargs = kwargs
-        if self.stream_manager is None:
-            raise AssertionError("unexpected streaming request")
-        return self.stream_manager
 
 
 class _AsyncStreamManager:
@@ -660,25 +562,21 @@ class _AsyncStreamManager:
         return self.final_message
 
 
-class _FakeAsyncClient:
-    def __init__(self, response):
-        self.messages = _FakeAsyncMessages(response)
-
-
-class TestChatCompletionsShimAsync:
-    @pytest.mark.asyncio
-    async def test_create_round_trips(self):
-        fake_response = _msg(content=[TextBlock(type="text", text="async hi")])
-        client = _FakeAsyncClient(fake_response)
-        shim_completions = shim._AsyncChatCompletionsShim(client)
-
-        cc = await shim_completions.create(
-            model="claude-sonnet-5",
-            messages=[{"role": "system", "content": "BASE"}, {"role": "user", "content": "hi"}],
-        )
-
-        assert client.messages.last_kwargs["model"] == "claude-sonnet-5"
-        assert cc.choices[0].message.content == "async hi"
+class TestStreamConversion:
+    def test_stream_emits_openai_shaped_text_and_terminal_chunks(self):
+        events = [
+            SimpleNamespace(type="message_start", message=SimpleNamespace(id="sync-stream")),
+            SimpleNamespace(type="content_block_delta", index=0,
+                             delta=SimpleNamespace(type="text_delta", text="sync answer")),
+            SimpleNamespace(type="message_delta", delta=SimpleNamespace(stop_reason="end_turn")),
+        ]
+        manager = _SyncStreamManager(events, _msg(content=[TextBlock(type="text", text="sync answer")]))
+        with manager as stream:
+            emitted = list(shim._openai_chunks(stream, model="claude-sonnet-5"))
+        assert emitted[0].choices[0].delta.content == "sync answer"
+        assert emitted[-1].choices[0].finish_reason == "stop"
+        assert emitted[-1].usage.completion_tokens == 50
+        assert manager.closed
 
     @pytest.mark.asyncio
     async def test_stream_translates_text_and_tool_deltas_to_openai_chunks(self):
@@ -701,17 +599,9 @@ class TestChatCompletionsShimAsync:
                           ToolUseBlock(type="tool_use", id="call-1", name="search",
                                        input={"query": "orb"})], stop_reason="tool_use"),
         )
-        client = _FakeAsyncClient(response=None)
-        client.messages.stream_manager = manager
-        chunks = await shim._AsyncChatCompletionsShim(client).create(
-            model="claude-sonnet-5",
-            messages=[{"role": "user", "content": "search"}],
-            tools=[{"type": "function", "function": {"name": "search",
-                    "parameters": {"type": "object"}}}],
-            stream=True,
-        )
-        emitted = [chunk async for chunk in chunks]
-        assert client.messages.last_kwargs["model"] == "claude-sonnet-5"
+        async with manager as stream:
+            emitted = [chunk async for chunk in shim._async_openai_chunks(
+                stream, model="claude-sonnet-5")]
         assert emitted[0].choices[0].delta.content == "Hello"
         tool_start = next(chunk for chunk in emitted
                           if chunk.choices[0].delta.tool_calls)
@@ -724,22 +614,45 @@ class TestChatCompletionsShimAsync:
         assert emitted[-1].usage.prompt_tokens == 100
         assert manager.closed
 
-    @pytest.mark.asyncio
-    async def test_execution_boundary_collects_native_anthropic_stream(self):
-        manager = _AsyncStreamManager(
-            [
-                SimpleNamespace(type="message_start", message=SimpleNamespace(id="msg_123")),
-                SimpleNamespace(type="content_block_delta", index=0,
-                                 delta=SimpleNamespace(type="text_delta", text="streamed answer")),
-                SimpleNamespace(type="message_delta",
-                                 delta=SimpleNamespace(stop_reason="end_turn")),
-            ],
-            _msg(content=[TextBlock(type="text", text="streamed answer")]),
-        )
-        native_client = _FakeAsyncClient(response=None)
-        native_client.messages.stream_manager = manager
-        completions = shim._AsyncChatCompletionsShim(native_client)
-        client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+
+@pytest.mark.parametrize("mode", ["legacy", "direct_apis_disabled", "subscription_only"])
+class TestRetiredNativeClients:
+    @pytest.mark.parametrize("factory", [shim.AnthropicChatShim, shim.AsyncAnthropicChatShim])
+    @pytest.mark.parametrize("url", [None, "https://api.anthropic.com/v1/", "https://example.invalid"])
+    def test_public_shim_refuses_before_sdk(self, monkeypatch, mode, factory, url):
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+        ctor = Mock(side_effect=AssertionError("unexpected Anthropic SDK constructor"))
+        monkeypatch.setattr(anthropic, "Anthropic", ctor)
+        monkeypatch.setattr(anthropic, "AsyncAnthropic", ctor)
+        with pytest.raises(ProviderAccessError):
+            factory(api_key="synthetic", base_url=url, timeout=30, max_retries=0)
+        ctor.assert_not_called()
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_cached_shim_refuses_before_messages(self, monkeypatch, mode, stream):
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+        client = Mock()
+        args = dict(model="claude-sonnet-5", messages=[{"role": "user", "content": "hi"}],
+                    stream=stream)
+        with pytest.raises(ProviderAccessError):
+            shim._ChatCompletionsShim(client, {}).create(**args)
+        with pytest.raises(ProviderAccessError):
+            await shim._AsyncChatCompletionsShim(client).create(**args)
+        client.messages.create.assert_not_called()
+        client.messages.stream.assert_not_called()
+
+    async def test_direct_stream_refuses_before_open(self, monkeypatch, mode):
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+        client = Mock()
+        with pytest.raises(ProviderAccessError):
+            next(shim._ChatCompletionsShim(client, {})._stream({}, model="claude-sonnet-5"))
+        with pytest.raises(ProviderAccessError):
+            await anext(shim._AsyncChatCompletionsShim(client)._stream({}, model="claude-sonnet-5"))
+        client.messages.stream.assert_not_called()
+
+    async def test_execution_boundary_refuses_native_stream_before_factory(self, monkeypatch, mode):
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+        factory = Mock(side_effect=AssertionError("unexpected client"))
         route = ResolvedModelRoute(
             workload="developer", profile_name="test", model="claude-sonnet-5",
             provider="anthropic", base_url="https://api.anthropic.com/v1",
@@ -748,54 +661,18 @@ class TestChatCompletionsShimAsync:
             api_key_env=None, identity="anthropic/claude-sonnet-5",
         )
         events = []
-        result = await execute_chat(
-            ModelExecutionRequest(
-                "developer", "task-anthropic-stream", "parent-anthropic-stream",
-                "Answer", data_policy=DataPolicy("approved_external", "test"),
-                stream_text=True,
-            ), route, client_factory=lambda _: client, event_sink=events.append,
-            event_sink_policy=DataPolicy("local_only", "local-test"),
-            admission=ModelAdmissionController(),
-        )
-        assert result.text == "streamed answer"
-        assert result.response_id == "msg_123"
-        assert [event.text_delta for event in events if event.event_type == "text_delta"] == [
-            "streamed answer",
-        ]
-        assert events[-1].event_type == "completed"
-        assert manager.closed
-
-
-# ---------------------------------------------------------------------------
-# Public client wrappers — construction only (no network call is triggered
-# by constructing the underlying anthropic.Anthropic/AsyncAnthropic client).
-# ---------------------------------------------------------------------------
-
-class TestPublicShims:
-    def test_sync_shim_exposes_chat_completions_create(self):
-        client = shim.AnthropicChatShim(api_key="sk-test-dummy")
-        assert hasattr(client.chat.completions, "create")
-        assert isinstance(client._anthropic, anthropic.Anthropic)
-
-    def test_async_shim_exposes_chat_completions_create(self):
-        client = shim.AsyncAnthropicChatShim(api_key="sk-test-dummy")
-        assert hasattr(client.chat.completions, "create")
-        assert isinstance(client._anthropic, anthropic.AsyncAnthropic)
-
-    def test_base_url_is_plain_string(self):
-        client = shim.AnthropicChatShim(api_key="sk-test-dummy", base_url="https://api.anthropic.com/v1/")
-        assert client.base_url == "https://api.anthropic.com/v1/"
-        assert str(client.base_url) == client.base_url
-
-    def test_base_url_defaults_to_empty_string(self):
-        client = shim.AnthropicChatShim(api_key="sk-test-dummy")
-        assert client.base_url == ""
-
-    def test_timeout_and_max_retries_passed_through_when_given(self):
-        # Construction must not raise when these are supplied — this is
-        # what jarvis/agents/base.py's client construction sends today.
-        shim.AnthropicChatShim(api_key="sk-test-dummy", timeout=30.0, max_retries=2)
-        shim.AsyncAnthropicChatShim(api_key="sk-test-dummy", timeout=30.0, max_retries=2)
+        with pytest.raises(ProviderAccessError):
+            await execute_chat(
+                ModelExecutionRequest(
+                    "developer", "task-anthropic-stream", "parent-anthropic-stream",
+                    "Answer", data_policy=DataPolicy("approved_external", "test"),
+                    stream_text=True,
+                ), route, client_factory=factory, event_sink=events.append,
+                event_sink_policy=DataPolicy("local_only", "local-test"),
+                admission=ModelAdmissionController(),
+            )
+        factory.assert_not_called()
+        assert not events
 
 
 # ---------------------------------------------------------------------------
@@ -824,34 +701,3 @@ class TestNativeBaseUrl:
     ])
     def test_strips_trailing_v1(self, given, expected):
         assert shim.native_base_url(given) == expected
-
-    def test_shim_base_url_attribute_keeps_the_original_unstripped_string(self):
-        # provider_from_base_url(str(client.base_url)) is what every
-        # existing record_completion() call site does — it must keep
-        # seeing exactly what was passed in, /v1/ and all.
-        client = shim.AnthropicChatShim(api_key="sk-test-dummy", base_url="https://api.anthropic.com/v1/")
-        assert client.base_url == "https://api.anthropic.com/v1/"
-
-    def test_real_sdk_does_not_double_up_v1_when_base_url_has_the_compat_suffix(self):
-        # The rigorous version of the test above: construct the REAL
-        # anthropic.Anthropic client the shim builds internally (not a
-        # reimplementation of its URL logic) and drive its own private
-        # _prepare_url the same way messages.create() does, to prove the
-        # final request path is /v1/messages, never /v1/v1/messages.
-        client = shim.AnthropicChatShim(
-            api_key="sk-test-dummy", base_url="https://api.anthropic.com/v1/",
-        )
-        prepared = client._anthropic._prepare_url("/v1/messages")
-        assert str(prepared) == "https://api.anthropic.com/v1/messages"
-
-    def test_real_sdk_url_unaffected_when_base_url_omitted(self):
-        client = shim.AnthropicChatShim(api_key="sk-test-dummy")
-        prepared = client._anthropic._prepare_url("/v1/messages")
-        assert str(prepared) == "https://api.anthropic.com/v1/messages"
-
-    def test_async_shim_same_url_fix_applies(self):
-        client = shim.AsyncAnthropicChatShim(
-            api_key="sk-test-dummy", base_url="https://api.anthropic.com/v1/",
-        )
-        prepared = client._anthropic._prepare_url("/v1/messages")
-        assert str(prepared) == "https://api.anthropic.com/v1/messages"

@@ -133,7 +133,7 @@ def _agent(service: SelfEditService, client: ScriptedClient) -> UpgradeAgent:
     return UpgradeAgent(
         service,
         config_path=service.repo_root / "config/upgrade_agent.yaml",
-        client_factory=lambda: client,
+        profile="or-grok-4.6", client_factory=lambda: client,
     )
 
 
@@ -161,15 +161,15 @@ class TestPlannerFailover:
     """
 
     def _registry(self, tmp_path, monkeypatch):
-        """Two key-present profiles so failover has somewhere to go."""
+        """Two eligible profiles with keys. Neither grants implicit failover."""
         reg = {
             "default": "alpha",
             "profiles": [
-                {"name": "alpha", "label": "Alpha", "provider": "openai",
-                 "model": "alpha-model", "base_url": "https://alpha.example/v1",
+                {"name": "alpha", "label": "Alpha", "provider": "openrouter",
+                 "model": "x-ai/grok-4.3", "base_url": "https://openrouter.ai/api/v1",
                  "api_key_env": "ALPHA_KEY", "temperature": None, "tier": "mid"},
-                {"name": "beta", "label": "Beta", "provider": "openai",
-                 "model": "beta-model", "base_url": "https://beta.example/v1",
+                {"name": "beta", "label": "Beta", "provider": "openrouter",
+                 "model": "x-ai/grok-4.6", "base_url": "https://openrouter.ai/api/v1",
                  "api_key_env": "BETA_KEY", "temperature": None, "tier": "mid"},
             ],
         }
@@ -196,99 +196,71 @@ class TestPlannerFailover:
 
         agent = UpgradeAgent(
             service, config_path=service.repo_root / "config/upgrade_agent.yaml",
-            client_factory=lambda: object(),
+            profile="or-grok-4.3", client_factory=lambda: object(),
         )
         import openai
         original = openai.OpenAI
         openai.OpenAI = FakeOpenAI
         try:
-            agent._build_client("ALPHA_KEY", "https://alpha.example/v1")
+            agent._build_client("ALPHA_KEY", "https://openrouter.ai/api/v1", provider="openrouter")
         finally:
             openai.OpenAI = original
         assert captured["timeout"] == PLANNER_CALL_TIMEOUT_S
         assert captured["max_retries"] == 0
 
-    def test_only_unreachable_class_triggers_failover(self, service) -> None:
-        """A 4xx must NOT fail over — it would repeat identically on every
-        profile AND mask a real config bug (the 2026-08-22 claude-opus
-        `temperature` 400 is the worked example)."""
+    @pytest.mark.parametrize("failure", ["timeout", 400, 401, 429, 503])
+    def test_error_cannot_switch_to_another_paid_profile(
+        self, service: SelfEditService, tmp_path, monkeypatch, failure,
+    ) -> None:
+        """No error authorizes a second purchase, even with a valid key."""
         import httpx
         from openai import APIStatusError, APITimeoutError
 
-        req = httpx.Request("POST", "https://x.example/v1/chat/completions")
-        bad_request = APIStatusError(
-            "temperature is deprecated",
-            response=httpx.Response(400, request=req), body=None,
-        )
-        server_error = APIStatusError(
-            "upstream boom",
-            response=httpx.Response(503, request=req), body=None,
-        )
-        assert UpgradeAgent._is_unreachable(bad_request) is False
-        assert UpgradeAgent._is_unreachable(server_error) is True
-        assert UpgradeAgent._is_unreachable(APITimeoutError(request=req)) is True
-        assert UpgradeAgent._is_unreachable(ValueError("nope")) is False
-
-    def test_timeout_fails_over_and_announces(
-        self, service: SelfEditService, tmp_path, monkeypatch
-    ) -> None:
-        """The headline behaviour Larry chose: kill, switch, and SAY SO."""
-        import httpx
-        from openai import APITimeoutError
-
         registry_path = self._registry(tmp_path, monkeypatch)
-        req = httpx.Request("POST", "https://alpha.example/v1/chat/completions")
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        error = (APITimeoutError(request=req) if failure == "timeout" else
+                 APIStatusError("synthetic failure", response=httpx.Response(failure, request=req),
+                                body=None))
+        calls = []
 
-        class FailingThenWorkingClient:
-            def __init__(self):
-                self.calls = 0
-                self.chat = SimpleNamespace(
-                    completions=SimpleNamespace(create=self._create))
+        def request(**kwargs):
+            calls.append(kwargs["model"])
+            raise error
 
-            def _create(self, **kwargs):
-                self.calls += 1
-                if self.calls == 1:
-                    raise APITimeoutError(request=req)
-                return _response(_msg(content="done on the second model"))
-
-        client = FailingThenWorkingClient()
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=request)))
         agent = UpgradeAgent(
-            service,
-            config_path=service.repo_root / "config/upgrade_agent.yaml",
-            registry_path=registry_path,
-            client_factory=lambda: client,
+            service, config_path=service.repo_root / "config/upgrade_agent.yaml",
+            registry_path=registry_path, client_factory=lambda: client,
         )
-        # Failover rebuilds the client; keep the same fake so the retry is
-        # observable rather than reaching the network.
-        monkeypatch.setattr(agent, "_build_client", lambda *a, **k: client)
+        monkeypatch.setattr(agent, "_build_client",
+                            lambda *a, **k: pytest.fail("unexpected paid fallback"))
 
         assert agent.profile_name == "alpha"
-        result = agent.run("do a small thing")
+        with pytest.raises(type(error)) as raised:
+            agent.run("do a small thing")
+        assert raised.value is error
+        assert calls == ["x-ai/grok-4.3"]
+        assert agent.profile_name == "alpha"
+        assert agent._next_failover_profile() is None
 
-        assert result["ok"] is True
-        assert agent.profile_name == "beta"          # switched
-        assert "alpha" not in (agent.model or "")     # really on beta now
-        assert result["failovers"], "failover must be reported, never silent"
-        assert "alpha" in result["failovers"][0]
-        assert "beta" in result["failovers"][0]
-        # Mechanical disclosure in the spoken summary (never prompt-reliant).
-        assert "continued on beta" in result["summary"]
-
-    def test_failed_profile_is_never_retried_in_the_same_session(
-        self, service: SelfEditService, tmp_path, monkeypatch
-    ) -> None:
-        registry_path = self._registry(tmp_path, monkeypatch)
+    @pytest.mark.parametrize("profile", ["claude-opus", "kimi-k3", "or-codex-max", "or-deepseek"])
+    def test_retired_planner_profile_refuses_before_client_construction(
+        self, service: SelfEditService, monkeypatch, profile,
+    ):
+        monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "0")
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "legacy")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic")
+        monkeypatch.setenv("MOONSHOT_API_KEY", "synthetic")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic")
+        monkeypatch.setattr("jarvis.llm_client.make_sync_client",
+                            lambda **kwargs: pytest.fail("retired planner constructed a client"))
         agent = UpgradeAgent(
-            service,
-            config_path=service.repo_root / "config/upgrade_agent.yaml",
-            registry_path=registry_path,
-            client_factory=lambda: ScriptedClient([_msg(content="x")]),
+            service, config_path=service.repo_root / "config/upgrade_agent.yaml",
+            profile=profile,
         )
-        agent._failed_profiles.add("alpha")
-        nxt = agent._next_failover_profile()
-        assert nxt is not None and nxt["name"] == "beta"
-        agent._failed_profiles.add("beta")
-        assert agent._next_failover_profile() is None  # nothing left
+        result = agent.run("public fixture")
+        assert not result["ok"] and not result["session_started"]
+        assert "retired" in result["summary"]
 
     def test_profile_without_key_is_not_a_failover_candidate(
         self, service: SelfEditService, tmp_path, monkeypatch
@@ -1222,16 +1194,7 @@ def test_routed_planner_uses_shared_boundary_and_preserves_tool_history(
     monkeypatch.setitem(sys.modules, "jarvis.development_sources", fixture_sources)
 
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
-    route = ResolvedModelRoute(
-        workload="developer", profile_name="test-profile", model="routed-model",
-        provider="openai", base_url="https://example.invalid/v1/",
-        route=AccessRoute(
-            "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
-            "approved_external", capabilities=("text", "tools"),
-        ),
-        api_key_env="OPENAI_API_KEY", identity="openai/routed-model",
-        priority="interactive",
-    )
+    route = _routed_planner_route()
     agent = _agent(service, ScriptedClient([]))
     agent._resolved_route = route
     agent.cfg["temperature"] = 0.2
@@ -1255,7 +1218,7 @@ def test_routed_planner_uses_shared_boundary_and_preserves_tool_history(
         contexts.append(request)
         if calls == 1:
             return SimpleNamespace(
-                text="", provider="openai", model="routed-model",
+                text="", provider=resolved.provider, model=resolved.model,
                 route="direct_api", billing="provider_api", prompt_tokens=10,
                 completion_tokens=3, total_tokens=13, cache_read_tokens=None,
                 cache_write_tokens=None, duration_ms=2.0, response_id="response-1",
@@ -1265,7 +1228,7 @@ def test_routed_planner_uses_shared_boundary_and_preserves_tool_history(
                 ),),
             )
         return SimpleNamespace(
-            text="done", provider="openai", model="routed-model",
+            text="done", provider=resolved.provider, model=resolved.model,
             route="direct_api", billing="provider_api", prompt_tokens=15,
             completion_tokens=2, total_tokens=17, cache_read_tokens=None,
             cache_write_tokens=None, duration_ms=1.0, response_id="response-2",
@@ -1290,13 +1253,13 @@ def test_routed_planner_uses_shared_boundary_and_preserves_tool_history(
 
 def _routed_planner_route() -> ResolvedModelRoute:
     return ResolvedModelRoute(
-        workload="developer", profile_name="test-profile", model="routed-model",
-        provider="openai", base_url="https://example.invalid/v1/",
+        workload="developer", profile_name="or-grok-4.6", model="x-ai/grok-4.6",
+        provider="openrouter", base_url="https://openrouter.ai/api/v1",
         route=AccessRoute(
-            "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
-            "approved_external", capabilities=("text", "tools"),
+            "direct_api", "openai_compatible", "provider_api", "OPENROUTER_API_KEY",
+            "approved_external", base_url="https://openrouter.ai/api/v1", capabilities=("text", "tools"),
         ),
-        api_key_env="OPENAI_API_KEY", identity="openai/routed-model",
+        api_key_env="OPENROUTER_API_KEY", identity="x-ai/grok-4.6",
         priority="interactive",
     )
 
@@ -1370,10 +1333,10 @@ def test_routed_planner_discards_completion_if_cancel_wins_before_record_or_tool
     )
     agent._dispatch = lambda name, args: dispatched.append((name, args)) or {"ok": True}
 
-    async def fake_execute(*args, **kwargs):
+    async def fake_execute(request, resolved, **kwargs):
         agent.request_cancel()
         return SimpleNamespace(
-            text="", provider="openai", model="routed-model", route="direct_api",
+            text="", provider=resolved.provider, model=resolved.model, route="direct_api",
             billing="provider_api", prompt_tokens=1, completion_tokens=1,
             total_tokens=2, cache_read_tokens=None, cache_write_tokens=None,
             duration_ms=1.0, response_id="late-response", provider_extras={},

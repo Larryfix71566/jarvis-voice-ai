@@ -18,11 +18,20 @@ from tests.unit.test_memory_settle import _pair, _status
 CANARY = "PRIVATE_REPLAY_REVIEW_CANARY"
 
 
-def route(privacy="confidential"):
+def route():
     return ResolvedModelRoute(
-        "memory", "fixture", "fixture-model", "local", "local://fixture",
-        AccessRoute("local", "openai_compatible", "local", None, privacy, capabilities=("text",)),
+        "memory", "fixture", "fixture-model", "local", "",
+        AccessRoute("local", "local_runtime", "local", None, "local_only", capabilities=("text",)),
         None, "local/fixture", "background",
+    )
+
+
+def external_route():
+    return ResolvedModelRoute(
+        "memory", "fixture", "fixture-model", "subscription", "subscription://claude",
+        AccessRoute("subscription", "subscription_runtime", "subscription", None,
+                    "approved_external", capabilities=("text",)),
+        None, "anthropic/fixture-model", "background",
     )
 
 
@@ -121,7 +130,7 @@ async def test_confidential_sources_refuse_external_route_before_provider(kind, 
     conn, _controller = setup_calls
     review = _pair(conn)
     client = Client("{}")
-    install(monkeypatch, client, route("approved_external"))
+    install(monkeypatch, client, external_route())
     if kind == "replay":
         with pytest.raises(ModelRouteError, match="requires 'confidential'"):
             await call(kind, conn, CANARY)

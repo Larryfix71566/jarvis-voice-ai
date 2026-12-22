@@ -1,4 +1,4 @@
-"""Synthetic-only proof: direct OpenAI/Anthropic off, eligible other APIs on."""
+"""Synthetic-only proof: subscription vendors blocked, eligible other APIs on."""
 from dataclasses import replace
 from contextvars import copy_context
 from types import SimpleNamespace
@@ -21,10 +21,10 @@ URL = 'https://openrouter.ai/api/v1'
 
 
 def route():
-    return ResolvedModelRoute('developer', 'synthetic', 'openai/synthetic', 'openrouter',
+    return ResolvedModelRoute('developer', 'synthetic', 'x-ai/grok-4.6', 'openrouter',
         URL, AccessRoute('direct_api', 'openai_compatible', 'provider_api',
         'OPENROUTER_API_KEY', 'approved_external', base_url=URL),
-        'OPENROUTER_API_KEY', 'synthetic/fixture')
+        'OPENROUTER_API_KEY', 'x-ai/grok-4.6')
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +61,7 @@ def test_no_fallback_or_voice_private_context_bypass():
 
 
 def test_exact_request_scope_resets_and_rejects_mutation():
-    args={'model':'synthetic','messages':[{'role':'user','content':'public fixture'}]}
+    args={'model':'x-ai/grok-4.6','messages':[{'role':'user','content':'public fixture'}]}
     with validated_api_request(route(),DataPolicy('approved_external','synthetic'),args):
         require_api_request(args,provider='openrouter',base_url=URL)
         with pytest.raises(ProviderAccessError):
@@ -71,7 +71,7 @@ def test_exact_request_scope_resets_and_rejects_mutation():
 
 
 def test_copied_context_cannot_keep_admission_after_exit():
-    args={'model':'synthetic','messages':[]}
+    args={'model':'x-ai/grok-4.6','messages':[]}
     with validated_api_request(route(),DataPolicy('approved_external','synthetic'),args):
         copied=copy_context()
     with pytest.raises(ProviderAccessError):
@@ -79,7 +79,7 @@ def test_copied_context_cannot_keep_admission_after_exit():
 
 
 def test_admission_is_single_use_and_resets_on_failure():
-    args={'model':'synthetic','messages':[]}
+    args={'model':'x-ai/grok-4.6','messages':[]}
     with pytest.raises(RuntimeError):
         with validated_api_request(route(),DataPolicy('approved_external','synthetic'),args):
             require_api_request(args,provider='openrouter',base_url=URL)
@@ -107,11 +107,14 @@ async def test_real_sdk_mock_transport_allows_only_validated_public_openrouter(m
     async def respond(request):
         seen.append(request.url.host)
         return httpx.Response(200,json={'id':'synthetic','object':'chat.completion',
-            'created':0,'model':'openai/synthetic','choices':[{'index':0,
+            'created':0,'model':'x-ai/grok-4.6','choices':[{'index':0,
             'message':{'role':'assistant','content':'synthetic result'},'finish_reason':'stop'}]})
     original=openai.AsyncOpenAI
+    sdk_clients = []
     def make(**kwargs):
-        return original(**kwargs,http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+        sdk = original(**kwargs,http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+        sdk_clients.append(sdk)
+        return sdk
     monkeypatch.setattr(openai,'AsyncOpenAI',make)
     client=llm_client.make_async_client(api_key='synthetic',base_url=URL,provider='openrouter')
     req=ModelExecutionRequest('developer','public-task','public-parent','public fixture',
@@ -122,8 +125,8 @@ async def test_real_sdk_mock_transport_allows_only_validated_public_openrouter(m
         assert result.billing=='provider_api'
         assert seen==['openrouter.ai']
         with pytest.raises(ProviderAccessError):
-            await client.chat.completions.create(model='synthetic',messages=[])
-        client._client.base_url='https://api.openai.com/v1'
+            await client.chat.completions.create(model='x-ai/grok-4.6',messages=[])
+        sdk_clients[0].base_url='https://api.openai.com/v1'
         with pytest.raises(ProviderAccessError):
             await execute_chat(req,route(),client_factory=lambda _:client)
         assert seen==['openrouter.ai']
@@ -148,7 +151,7 @@ def test_retained_direct_client_is_blocked_after_policy_change(monkeypatch):
     llm_client._instrument_completion(client,'openai',asynchronous=False)
     monkeypatch.setenv('JARVIS_LLM_ACCESS_MODE','direct_apis_disabled')
     with pytest.raises(ProviderAccessError):
-        client.chat.completions.create(model='synthetic',messages=[])
+        client.chat.completions.create(model='x-ai/grok-4.6',messages=[])
     call.assert_not_called()
 
 
@@ -187,7 +190,7 @@ def test_selective_diagnostics_cannot_make_paid_probe(monkeypatch):
 
 
 @pytest.mark.parametrize('provider,url', [
-    ('moonshot', 'https://api.moonshot.ai/v1'),
+    ('openrouter', URL),
     ('saygm', 'https://api.saygm.com/v1'),
 ])
 @pytest.mark.parametrize('asynchronous', [False, True])
@@ -197,7 +200,7 @@ async def test_other_provider_real_sdk_retains_exact_admission(monkeypatch, prov
     def respond(request):
         seen.append(request.url.host)
         return httpx.Response(200, json={'id':'synthetic','object':'chat.completion',
-            'created':0,'model':'synthetic','choices':[{'index':0,
+            'created':0,'model':'x-ai/grok-4.6','choices':[{'index':0,
             'message':{'role':'assistant','content':'fixture'},'finish_reason':'stop'}]})
     original = openai.AsyncOpenAI if asynchronous else openai.OpenAI
     transport = httpx.MockTransport(respond)
@@ -207,9 +210,12 @@ async def test_other_provider_real_sdk_retains_exact_admission(monkeypatch, prov
         lambda **kw: original(**kw, http_client=http))
     client = (llm_client.make_async_client if asynchronous else llm_client.make_sync_client)(
         api_key='synthetic', base_url=url, provider=provider)
-    r = replace(route(), provider=provider, base_url=url,
-        route=replace(route().route, name='saygm' if provider=='saygm' else 'direct_api',base_url=url))
-    args = {'model':'synthetic','messages':[{'role':'user','content':'public fixture'}]}
+    r = route()
+    if provider == 'saygm':
+        r = replace(r, provider=provider, base_url=url, api_key_env='SAYGM_API_KEY',
+            route=AccessRoute('saygm', 'saygm_gateway', 'saygm_credit',
+                              'SAYGM_API_KEY', 'approved_external', base_url=url))
+    args = {'model':'x-ai/grok-4.6','messages':[{'role':'user','content':'public fixture'}]}
     try:
         with validated_api_request(r, DataPolicy('approved_external','fixture'), args):
             response = client.chat.completions.create(**args)
@@ -233,9 +239,9 @@ def test_saygm_confidential_catalog_route_retains_source_floor(monkeypatch):
     from jarvis.model_routing import resolve_model_route
     from jarvis.saygm import parse_catalog
     monkeypatch.setenv('SAYGM_API_KEY','synthetic')
-    catalog = parse_catalog({'data':[{'id':'claude-sonnet-5-TEE','tier':'confidential',
+    catalog = parse_catalog({'data':[{'id':'x-ai/grok-4.3-TEE','tier':'confidential',
         'api_shapes':['chat.completions']}]})
-    r = resolve_model_route('memory',explicit_route='saygm',saygm_model=catalog[0])
+    r = resolve_model_route('memory',explicit_profile='or-grok-4.3',explicit_route='saygm',saygm_model=catalog[0])
     require_route_access('saygm',provider=r.provider,base_url=r.base_url,resolved=True)
     args = {'model':r.model,'messages':[]}
     with validated_api_request(r,DataPolicy('confidential','synthetic'),args):
@@ -244,10 +250,10 @@ def test_saygm_confidential_catalog_route_retains_source_floor(monkeypatch):
         with validated_api_request(r,DataPolicy('local_only','synthetic'),args):
             pytest.fail('local-only source admitted')
     with pytest.raises(ModelRouteError):
-        resolve_model_route('memory',explicit_route='saygm')
+        resolve_model_route('memory',explicit_profile='or-grok-4.3',explicit_route='saygm')
     monkeypatch.delenv('SAYGM_API_KEY')
     with pytest.raises(ModelRouteError,match='requires SAYGM_API_KEY'):
-        resolve_model_route('memory',explicit_route='saygm',saygm_model=catalog[0])
+        resolve_model_route('memory',explicit_profile='or-grok-4.3',explicit_route='saygm',saygm_model=catalog[0])
 
 
 @pytest.mark.parametrize('provider,url', [
@@ -285,7 +291,7 @@ async def test_gateway_redirect_cannot_contact_retired_provider(monkeypatch,asyn
         lambda **kw: original(**kw,http_client=http))
     client=(llm_client.make_async_client if asynchronous else llm_client.make_sync_client)(
         api_key='synthetic',base_url=URL,provider='openrouter',max_retries=0)
-    args={'model':'synthetic','messages':[{'role':'user','content':'public fixture'}]}
+    args={'model':'x-ai/grok-4.6','messages':[{'role':'user','content':'public fixture'}]}
     try:
         with validated_api_request(route(),DataPolicy('approved_external','fixture'),args):
             with pytest.raises(openai.APIStatusError):
@@ -324,5 +330,5 @@ def test_registry_cannot_relabel_retired_provider(monkeypatch,url):
 def test_confidential_label_cannot_promote_other_api():
     r=replace(route(),route=replace(route().route,privacy='confidential'))
     with pytest.raises(ProviderAccessError):
-        with validated_api_request(r,DataPolicy('confidential','synthetic'),{}):
+        with validated_api_request(r,DataPolicy('confidential','synthetic'),{'model':r.model,'messages':[]}):
             pytest.fail('forged external privacy promoted')

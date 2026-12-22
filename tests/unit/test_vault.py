@@ -27,6 +27,24 @@ def _vault_env(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.parametrize("mode", ["legacy", "direct_apis_disabled", "subscription_only"])
+def test_verify_reports_blocked_probe_without_calling_provider(monkeypatch, capsys, mode):
+    import urllib.request
+
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+    monkeypatch.setattr(vault, "_joined_model_registry", lambda: {"profiles": {"fixture": {
+        "name": "fixture", "model": "claude-sonnet-5", "api_key_env": "ANTHROPIC_API_KEY",
+        "base_url": "https://api.anthropic.com/v1",
+    }}})
+    monkeypatch.setattr(vault, "load_secrets", lambda: {"ANTHROPIC_API_KEY": "synthetic-no-key"})
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: pytest.fail("HTTP attempted"))
+    assert vault.main(["verify"]) == 1
+    output = capsys.readouterr().out
+    assert "probe disabled by billing policy" in output
+    assert "synthetic-no-key" not in output
+    assert "Rotate" not in output
+
+
 # ------------------------------------------------------------------ S1 core
 
 

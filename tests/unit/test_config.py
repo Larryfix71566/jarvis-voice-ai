@@ -7,7 +7,7 @@ import pytest
 
 from jarvis.config import expand_env_vars, load_settings
 
-REQUIRED = ("OPENAI_API_KEY", "DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")
+REQUIRED = ("DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY")
 
 
 @pytest.fixture
@@ -32,8 +32,10 @@ def _set_required(monkeypatch):
 
 
 def test_missing_required_key_raises_and_lists_it(clean_env):
-    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+    clean_env.setenv("DEEPGRAM_API_KEY", "test")
+    with pytest.raises(RuntimeError, match="ELEVENLABS_API_KEY") as excinfo:
         load_settings(env_file=None)
+    assert "OPENAI_API_KEY" not in str(excinfo.value)
 
 
 def test_missing_multiple_required_keys_all_listed(clean_env):
@@ -55,8 +57,12 @@ def test_valid_settings_load_with_defaults(clean_env):
     _set_required(clean_env)
     with pytest.warns(UserWarning, match="TAVILY_API_KEY"):
         settings = load_settings(env_file=None)
-    assert settings.openai_base_url == "https://api.openai.com/v1"
-    assert settings.openai_model == "gpt-4.1-mini"
+    assert settings.openai_api_key == ""
+    assert settings.openai_base_url == ""
+    assert settings.openai_model == ""
+    assert settings.jarvis_model_route_voice_supervisor == "subscription"
+    assert settings.jarvis_model_route_memory == "subscription"
+    assert settings.jarvis_model_route_background == "subscription"
     assert settings.jarvis_memory_profile == "claude-sonnet-5"
     assert settings.jarvis_background_profile == "claude-sonnet-5"
     assert settings.jarvis_bot_port == 7860

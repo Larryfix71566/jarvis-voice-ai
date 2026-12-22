@@ -133,6 +133,31 @@ def make_agent(script, registry=None, name="scheduler", settings=None, **kwargs)
     return agent, fake.chat.completions
 
 
+def use_confidential_gateway(agent, monkeypatch):
+    """Keep catalog revalidation and client creation on the scripted fixture."""
+    agent._resolved_route = ResolvedModelRoute(
+        workload=agent.name, profile_name="or-grok-4.6", model="x-ai/grok-4.6-TEE",
+        provider="saygm", base_url="https://api.saygm.com/v1",
+        route=AccessRoute("saygm", "saygm_gateway", "saygm_credit", "SAYGM_API_KEY",
+                          "confidential", capabilities=("text", "tools")),
+        api_key_env="SAYGM_API_KEY", identity="x-ai/grok-4.6", priority="interactive",
+    )
+    fake_client = agent._client
+    monkeypatch.setattr("jarvis.agents.base.resolve_model_route_checked",
+                        lambda *_a, **_k: agent._resolved_route)
+    monkeypatch.setattr("jarvis.agents.base.make_route_client", lambda _route: fake_client)
+
+
+def local_route(workload):
+    return ResolvedModelRoute(
+        workload=workload, profile_name="local", model="local-model",
+        provider="local", base_url="",
+        route=AccessRoute("local", "local_runtime", "local", None, "local_only",
+                          capabilities=("text", "tools")),
+        api_key_env=None, identity="local/local-model", priority="interactive",
+    )
+
+
 class TestSubAgentLoop:
     def test_v2_package_snapshot_is_prewarmed_only_when_both_gates_are_on(
         self, monkeypatch,
@@ -899,19 +924,7 @@ class TestSubAgentLoop:
             [("tool", "get_time", {}), ("text", "It is 3 PM.")],
             registry=registry,
         )
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="test", model="model",
-            provider="saygm", base_url="https://gateway.example/v1/",
-            route=AccessRoute(
-                "saygm", "saygm_gateway", "saygm_credit", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="saygm/model", priority="interactive",
-        )
-        fake_client = agent._client
-        monkeypatch.setattr("jarvis.agents.base.resolve_model_route_checked",
-                            lambda *_a, **_k: agent._resolved_route)
-        monkeypatch.setattr("jarvis.agents.base.make_route_client", lambda _route: fake_client)
+        use_confidential_gateway(agent, monkeypatch)
         recorded = []
         monkeypatch.setattr(
             "jarvis.agents.base.record_execution_result",
@@ -956,13 +969,13 @@ class TestSubAgentLoop:
         agent, completions = make_agent([("text", "private answer")])
         agent._settings.jarvis_model_routing_enabled = True
         agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="external", model="model",
-            provider="openai", base_url="https://api.example/v1/",
+            workload="scheduler", profile_name="or-grok-4.6", model="x-ai/grok-4.6",
+            provider="openrouter", base_url="https://openrouter.ai/api/v1",
             route=AccessRoute(
-                "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
-                "approved_external", capabilities=("text", "tools"),
+                "direct_api", "openai_compatible", "provider_api", "OPENROUTER_API_KEY",
+                "approved_external", base_url="https://openrouter.ai/api/v1", capabilities=("text", "tools"),
             ),
-            api_key_env="OPENAI_API_KEY", identity="openai/model", priority="interactive",
+            api_key_env="OPENROUTER_API_KEY", identity="x-ai/grok-4.6", priority="interactive",
         )
         holder = SensitiveTurn()
         holder.arm("financial", "turn-1")
@@ -993,17 +1006,9 @@ class TestSubAgentLoop:
         assert result.startswith("FAILED: no verified local route")
         assert completions.requests == []
 
-    async def test_confidential_result_is_delivered_locally_and_redacted_to_supervisor(self):
+    async def test_confidential_result_is_delivered_locally_and_redacted_to_supervisor(self, monkeypatch):
         agent, _ = make_agent([("text", "TOP SECRET RESULT")])
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        use_confidential_gateway(agent, monkeypatch)
         delivered = []
 
         async def sink(run_id, opaque_ref, body, data_policy):
@@ -1023,15 +1028,7 @@ class TestSubAgentLoop:
 
     async def test_private_route_without_local_sink_does_not_call_provider(self):
         agent, completions = make_agent([("text", "TOP SECRET RESULT")])
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "local_only",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        agent._resolved_route = local_route(agent.name)
 
         result = await agent.run("inspect protected data")
 
@@ -1083,13 +1080,13 @@ class TestSubAgentLoop:
         )
         agent._settings.jarvis_model_routing_enabled = True
         agent._resolved_route = ResolvedModelRoute(
-            workload="librarian", profile_name="external", model="external-model",
-            provider="openai", base_url="https://provider.invalid/v1/",
+            workload="librarian", profile_name="or-grok-4.6", model="x-ai/grok-4.6",
+            provider="openrouter", base_url="https://openrouter.ai/api/v1",
             route=AccessRoute(
-                "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
-                "approved_external", capabilities=("text", "tools"),
+                "direct_api", "openai_compatible", "provider_api", "OPENROUTER_API_KEY",
+                "approved_external", base_url="https://openrouter.ai/api/v1", capabilities=("text", "tools"),
             ),
-            api_key_env="OPENAI_API_KEY", identity="openai/external-model",
+            api_key_env="OPENROUTER_API_KEY", identity="x-ai/grok-4.6",
             priority="interactive",
         )
         # Simulate an in-process preference/config refresh that would report
@@ -1106,15 +1103,7 @@ class TestSubAgentLoop:
 
     async def test_confidential_result_sink_failure_never_returns_content(self):
         agent, _ = make_agent([("text", "TOP SECRET RESULT")])
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "local_only",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        agent._resolved_route = local_route(agent.name)
 
         async def failed_sink(*_args):
             raise RuntimeError("transport detail with secret TOP SECRET RESULT")
@@ -1133,15 +1122,7 @@ class TestSubAgentLoop:
              ("text", "FINAL SECRET")],
             registry=ProtectedRegistry(),
         )
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        use_confidential_gateway(agent, monkeypatch)
         monkeypatch.setattr("jarvis.agents.base.record_execution_result",
                             lambda *args, **kwargs: None)
         monkeypatch.setattr("jarvis.model_execution._PROCESS_ADMISSION",
@@ -1358,15 +1339,7 @@ class TestSubAgentLoop:
 
     async def test_system_prompt_from_appendix_a(self):
         agent, completions = make_agent([("text", "ok")], name="librarian")
-        agent._resolved_route = ResolvedModelRoute(
-            workload="librarian", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        agent._resolved_route = local_route(agent.name)
         await agent.run("hi", private_result_sink=lambda *_args: True)
         system = completions.requests[0]["messages"][0]["content"]
         assert system.startswith("You are the Librarian")
@@ -1786,18 +1759,21 @@ class TestModelProfile:
         import yaml
         p = tmp_path / "upgrade_models.yaml"
         p.write_text(yaml.safe_dump({
-            "default": "kimi-k2",
+            "default": "or-test",
             "profiles": [
-                {"name": "kimi-k2", "label": "Kimi K2", "provider": "moonshot",
-                 "model": "kimi-k2.7-code", "base_url": "https://api.moonshot.ai/v1",
-                 "api_key_env": "MOONSHOT_API_KEY"},
+                {"name": "or-test", "label": "OpenRouter test", "provider": "openrouter",
+                 "model": "x-ai/grok-4.3", "base_url": "https://openrouter.ai/api/v1",
+                 "api_key_env": "OPENROUTER_API_KEY"},
+                {"name": "retired", "label": "Retired gateway model", "provider": "openrouter",
+                 "model": "openai/gpt-5.1", "base_url": "https://openrouter.ai/api/v1",
+                 "api_key_env": "OPENROUTER_API_KEY"},
             ],
         }))
         monkeypatch.setenv("JARVIS_UPGRADE_MODELS", str(p))
         if key_present:
-            monkeypatch.setenv("MOONSHOT_API_KEY", "test-key")
+            monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
         else:
-            monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
+            monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         return p
 
     def test_resolved_profile_used_as_model(self, tmp_path, monkeypatch):
@@ -1805,49 +1781,59 @@ class TestModelProfile:
         agent = SubAgent(
             name="developer", display_name="Developer", description="d",
             mcp_servers=["mcp-repo"], settings=make_settings(),
-            registry=FakeRegistry(), model_profile="kimi-k2",
+            registry=FakeRegistry(), model_profile="or-test",
         )
-        assert agent._model == "kimi-k2.7-code"
+        assert agent._model == "x-ai/grok-4.3"
         assert agent._client.api_key == "test-key"
-        assert str(agent._client.base_url) == "https://api.moonshot.ai/v1/"
+        assert str(agent._client.base_url) == "https://openrouter.ai/api/v1/"
         # Larry 2026-08-19 — the public pair the Agents tab card reads.
-        assert agent.model == "kimi-k2.7-code"
+        assert agent.model == "x-ai/grok-4.3"
         assert agent.model_is_fallback is False
 
-    def test_unknown_profile_falls_back_with_warning(self, tmp_path, monkeypatch, caplog):
-        self._registry_file(tmp_path, monkeypatch)
+    @pytest.mark.parametrize("profile", ["does-not-exist", "or-test", "retired"])
+    async def test_unavailable_profile_cannot_buy_a_settings_fallback(
+        self, tmp_path, monkeypatch, profile,
+    ):
+        self._registry_file(tmp_path, monkeypatch, key_present=profile == "retired")
         settings = make_settings()
+        settings.openai_model = "x-ai/grok-4.6"
+        settings.openai_base_url = "https://openrouter.ai/api/v1"
+        monkeypatch.setattr("openai.AsyncOpenAI",
+                            lambda **kwargs: pytest.fail("unexpected fallback client"))
         agent = SubAgent(
             name="developer", display_name="Developer", description="d",
-            mcp_servers=["mcp-repo"], settings=settings,
-            registry=FakeRegistry(), model_profile="does-not-exist",
+            mcp_servers=["mcp-repo"], settings=settings, registry=FakeRegistry(),
+            model_profile=profile, on_profile_fallback="warn",
         )
-        assert agent._model == settings.openai_model  # fell back
-        assert "subagent_model_profile_fallback" in caplog.text
-        # The card must show the model actually in use AND mark it as a
-        # fallback — otherwise a silent misconfiguration reads on screen
-        # as a deliberate assignment.
-        assert agent.model == settings.openai_model
-        assert agent.model_is_fallback is True
+        assert agent.refuses
+        assert agent.model == "unavailable"
+        assert agent._client is None
+        assert (await agent.run("public fixture")).startswith("REFUSED:")
 
-    def test_missing_api_key_falls_back_with_warning(self, tmp_path, monkeypatch, caplog):
-        self._registry_file(tmp_path, monkeypatch, key_present=False)
+    async def test_no_profile_cannot_use_retired_settings_client(self, monkeypatch):
         settings = make_settings()
+        settings.openai_model = "gpt-5.1"
+        settings.openai_base_url = "https://api.openai.com/v1"
+        monkeypatch.setattr("openai.AsyncOpenAI",
+                            lambda **kwargs: pytest.fail("unexpected direct API client"))
         agent = SubAgent(
-            name="developer", display_name="Developer", description="d",
-            mcp_servers=["mcp-repo"], settings=settings,
-            registry=FakeRegistry(), model_profile="kimi-k2",
+            name="scheduler", display_name="Scheduler", description="d",
+            mcp_servers=["mcp-time"], settings=settings, registry=FakeRegistry(),
         )
-        assert agent._model == settings.openai_model
-        assert "subagent_model_profile_fallback" in caplog.text
+        assert agent._client is None
+        assert agent.model == "unavailable"
+        assert (await agent.run("public fixture")).startswith("REFUSED:")
 
-    def test_no_profile_uses_settings_client(self):
+    def test_no_profile_uses_explicitly_eligible_settings_client(self):
         settings = make_settings()
+        settings.openai_model = "x-ai/grok-4.6"
+        settings.openai_base_url = "https://openrouter.ai/api/v1"
         agent = SubAgent(
             name="scheduler", display_name="Scheduler", description="d",
             mcp_servers=["mcp-time"], settings=settings, registry=FakeRegistry(),
         )
         assert agent._model == settings.openai_model
+        assert agent._client is not None
 
     def test_client_factory_skips_profile_resolution_entirely(self, tmp_path, monkeypatch):
         """The test seam always wins — even a bogus profile name must not
@@ -1865,11 +1851,11 @@ class TestModelProfile:
 async def test_cached_saygm_attestation_is_rechecked_and_withdrawal_stops_the_run(monkeypatch):
     agent, completions = make_agent([("text", "must not be sent")], name="scheduler")
     agent._resolved_route = ResolvedModelRoute(
-        workload="scheduler", profile_name="claude-sonnet-5", model="claude-sonnet-5-TEE",
+        workload="scheduler", profile_name="or-grok-4.6", model="x-ai/grok-4.6-TEE",
         provider="saygm", base_url="https://api.saygm.com/v1",
         route=AccessRoute("saygm", "saygm_gateway", "saygm_credit", "SAYGM_API_KEY",
                           "confidential", capabilities=("text", "tools")),
-        api_key_env="SAYGM_API_KEY", identity="anthropic/claude-sonnet-5")
+        api_key_env="SAYGM_API_KEY", identity="x-ai/grok-4.6")
     checked = []
     def withdrawn(workload, **kwargs):
         checked.append((workload, kwargs))
@@ -1878,7 +1864,7 @@ async def test_cached_saygm_attestation_is_rechecked_and_withdrawal_stops_the_ru
     monkeypatch.setattr("jarvis.agents.base.make_route_client", lambda *_a: pytest.fail("stale client recreated"))
     result = await agent.run("public synthetic fixture")
     assert result.startswith("REFUSED: the current SAYGM catalog")
-    assert checked == [("scheduler", {"explicit_profile": "claude-sonnet-5"})]
+    assert checked == [("scheduler", {"explicit_profile": "or-grok-4.6"})]
     assert completions.requests == []
 
 
@@ -1902,19 +1888,19 @@ class TestRuntimeModelOverride:
         import yaml
         p = tmp_path / "upgrade_models.yaml"
         p.write_text(yaml.safe_dump({
-            "default": "kimi-k2",
+            "default": "grok",
             "profiles": [
-                {"name": "fable", "label": "Fable", "provider": "anthropic",
-                 "model": "claude-fable-5",
-                 "base_url": "https://api.anthropic.com/v1/",
-                 "api_key_env": "ANTHROPIC_API_KEY"},
+                {"name": "grok", "label": "Grok", "provider": "openrouter",
+                 "model": "x-ai/grok-4.3",
+                 "base_url": "https://openrouter.ai/api/v1/",
+                 "api_key_env": "OPENROUTER_API_KEY"},
             ],
         }))
         monkeypatch.setenv("JARVIS_UPGRADE_MODELS", str(p))
         if key_present:
-            monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+            monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
         else:
-            monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+            monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         return p
 
     def _agent_with_fake_override_client(self, tmp_path, monkeypatch, script):
@@ -1923,24 +1909,10 @@ class TestRuntimeModelOverride:
         override path builds is faked out so an override run never
         touches the real network.
 
-        Phase 1 (MORTIMER_OPTIMIZATION_PLAN.md, Rev 3.2, landing step
-        (ii), 2026-09-02): the override path now goes through
-        jarvis.llm_client.make_async_client, which — for this fixture's
-        "fable" profile (provider: anthropic) — builds a real
-        AsyncAnthropicChatShim when native routing is on. That's exactly
-        right in production (it's the whole point of this landing step),
-        but it means this fixture's FakeAsyncOpenAI is reached only with
-        native routing forced OFF; see
-        test_override_builds_native_shim_when_anthropic_native_enabled
-        below for the native-on case, which asserts the shim type
-        directly instead of faking the transport. `openai.AsyncOpenAI` is
-        patched (module attribute, looked up at call time inside
-        llm_client.py) rather than `base_module.AsyncOpenAI`, which no
-        longer exists — base.py imports llm_client now, not AsyncOpenAI
-        directly.
+        The override uses an eligible OpenRouter model. Fake the transport
+        while exercising the normal per-request billing checks.
         """
         self._registry_file(tmp_path, monkeypatch)
-        monkeypatch.setenv("JARVIS_ANTHROPIC_NATIVE", "0")
         import openai
 
         default_fake = FakeLLM([("text", "default reply")])
@@ -1965,41 +1937,42 @@ class TestRuntimeModelOverride:
         agent, _default, constructed = self._agent_with_fake_override_client(
             tmp_path, monkeypatch, [("text", "override reply")],
         )
-        reply = await agent.run("research radar", model_profile_override="fable")
+        reply = await agent.run("research radar", model_profile_override="grok")
         assert reply == "override reply"
         assert constructed["api_key"] == "test-key"
-        assert constructed["base_url"] == "https://api.anthropic.com/v1/"
+        assert constructed["base_url"] == "https://openrouter.ai/api/v1/"
 
-    async def test_override_builds_native_shim_when_anthropic_native_enabled(
-        self, tmp_path, monkeypatch
-    ) -> None:
-        """Phase 1 (Rev 3.2, landing step (ii)) mirror of the test above:
-        with JARVIS_ANTHROPIC_NATIVE left at its default (unset — on), the
-        SAME "fable" (provider: anthropic) override profile must resolve
-        to the real prompt-caching shim, not the OpenAI-compat client.
-        No network call is made — constructing AsyncAnthropicChatShim
-        never touches the network, only .create() would."""
-        self._registry_file(tmp_path, monkeypatch)
-        monkeypatch.delenv("JARVIS_ANTHROPIC_NATIVE", raising=False)
-        from jarvis.anthropic_shim import AsyncAnthropicChatShim
+    @pytest.mark.parametrize("native", ["0", "1"])
+    async def test_override_rejects_anthropic_with_a_key_in_both_sdk_modes(
+        self, tmp_path, monkeypatch, native,
+    ):
+        import yaml
 
-        default_fake = FakeLLM([("text", "default reply")])
-        agent = SubAgent(
-            name="developer", display_name="Developer", description="d",
-            mcp_servers=["mcp-repo"], settings=make_settings(),
-            registry=FakeRegistry(), client_factory=lambda s: default_fake,
-        )
-        client, model, refused_reason = agent.resolve_model_profile("fable")
-        assert refused_reason == ""
-        assert model == "claude-fable-5"
-        assert isinstance(client, AsyncAnthropicChatShim)
+        path = self._registry_file(tmp_path, monkeypatch)
+        registry = yaml.safe_load(path.read_text())
+        registry["profiles"].append({
+            "name": "fable", "label": "Fable", "provider": "anthropic",
+            "model": "claude-fable-5", "base_url": "https://api.anthropic.com/v1/",
+            "api_key_env": "ANTHROPIC_API_KEY",
+        })
+        path.write_text(yaml.safe_dump(registry))
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-credential")
+        monkeypatch.setenv("JARVIS_ANTHROPIC_NATIVE", native)
+        monkeypatch.setattr("openai.AsyncOpenAI",
+                            lambda **kwargs: pytest.fail("unexpected API client"))
+        agent, completions = make_agent([("text", "must not run")], name="developer")
+        client, model, reason = agent.resolve_model_profile("fable")
+        assert client is None and not model and reason
+        reply = await agent.run("public fixture", model_profile_override="fable")
+        assert reply.startswith("REFUSED:")
+        assert completions.requests == []
 
     async def test_override_failure_refuses_never_falls_back(self, tmp_path, monkeypatch):
         self._registry_file(tmp_path, monkeypatch, key_present=False)
         agent, completions = make_agent([("text", "should never run")], name="developer")
-        reply = await agent.run("research radar", model_profile_override="fable")
+        reply = await agent.run("research radar", model_profile_override="grok")
         assert reply.startswith("REFUSED:")
-        assert "fable" in reply
+        assert "grok" in reply
         # Named the agent's own (unaffected) default too — F7's rationale.
         assert make_settings().openai_model in reply
         assert completions.requests == []  # no model call attempted
@@ -2025,7 +1998,7 @@ class TestRuntimeModelOverride:
             [("text", "should never run")], name="scheduler",
             on_profile_fallback="warn",
         )
-        reply = await agent.run("research radar", model_profile_override="fable")
+        reply = await agent.run("research radar", model_profile_override="grok")
         assert reply.startswith("REFUSED:")
         assert completions.requests == []
 
@@ -2036,7 +2009,7 @@ class TestRuntimeModelOverride:
         before_client = agent._client
         before_model = agent._model
 
-        await agent.run("research radar", model_profile_override="fable")
+        await agent.run("research radar", model_profile_override="grok")
 
         assert agent._client is before_client
         assert agent._model == before_model
@@ -2065,8 +2038,8 @@ class TestRuntimeModelOverride:
 
         monkeypatch.setattr(base_module, "RunLogger", CapturingRunLogger)
 
-        await agent.run("research radar", model_profile_override="fable")
-        assert captured_models == ["claude-fable-5"]
+        await agent.run("research radar", model_profile_override="grok")
+        assert captured_models == ["x-ai/grok-4.3"]
 
     async def test_enabled_confidential_workload_redacts_run_log(self, monkeypatch):
         """MAR-D: route privacy applies even when the turn is unlabeled."""
@@ -2077,15 +2050,7 @@ class TestRuntimeModelOverride:
             mcp_servers=[], settings=settings, registry=FakeRegistry(),
             client_factory=lambda _settings: FakeLLM([("text", "private result")]),
         )
-        agent._resolved_route = ResolvedModelRoute(
-            workload="librarian", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        agent._resolved_route = local_route(agent.name)
         captured = []
         import jarvis.agents.base as base_module
 
@@ -2201,16 +2166,15 @@ class TestRefuseMode:
         assert "scripts/" not in result and "python " not in result
         assert "status tools" in result
 
-    async def test_warn_mode_still_falls_back_silently(
+    async def test_warn_mode_still_blocks_unavailable_selection(
             self, tmp_path, monkeypatch):
-        """The default must not change: voice has to boot on a fresh
-        checkout with one key."""
         agent, _ = self._agent(tmp_path, monkeypatch, "warn")
-        assert agent.refuses == ""
-        assert agent.model_is_fallback is True
+        assert agent.refuses
+        assert agent._client is None
+        assert (await agent.run("public fixture")).startswith("REFUSED:")
 
     async def test_a_resolved_profile_never_refuses(self, tmp_path, monkeypatch):
-        agent, _ = self._agent(tmp_path, monkeypatch, "refuse", profile="kimi-k2")
+        agent, _ = self._agent(tmp_path, monkeypatch, "refuse", profile="or-test")
         assert agent.refuses == ""
         assert agent.model_is_fallback is False
 

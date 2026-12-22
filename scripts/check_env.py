@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT = 10
 
-REQUIRED_VARS = ["OPENAI_API_KEY", "DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY"]
+REQUIRED_VARS = ["DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY"]
 
 failures: list[str] = []
 
@@ -62,7 +62,10 @@ def require_model_api_access(env: dict[str, str] | None = None) -> None:
     """Use the effective .env policy before any standalone LLM API probe."""
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
-    from jarvis.provider_access import require_api_access
+    try:
+        from jarvis.provider_access import require_api_access
+    except ImportError:
+        raise ValueError("Billing policy unavailable. API probes are disabled.") from None
     effective = load_env() if env is None else env
     require_api_access(effective.get("JARVIS_LLM_ACCESS_MODE"))
 
@@ -129,69 +132,8 @@ _GITHUB_TOKENS = [
 
 
 def model_key_probe(base_url: str, api_key: str, model: str) -> tuple[str, str]:
-    """Return (outcome, detail) where outcome is "ok" | "rejected" |
-    "unreachable". MORTIMER_KEY_VALIDITY_PLAN.md K1.
-
-    Same contract as github_probe above, and for the same reason: every
-    other LLM key check in this repo is `os.environ.get(name)`, a presence
-    test, and presence is not validity. github_probe exists because
-    check_env said PASS for two days against a dead GITHUB_TOKEN; nothing
-    carried that lesson to a single model key until this function.
-
-    WHY chat/completions AND NOT GET /models. The first cut of
-    scripts/check_keys.py probed `/models` because it is free and
-    read-only. Measured on Larry's machine 2026-08-19, it reported
-    ANTHROPIC_API_KEY and OPENAI_API_KEY as REJECTED (401) while Mortimer
-    was answering questions by voice on that exact key: Anthropic's
-    OpenAI-compatibility layer authenticates /chat/completions with a
-    Bearer token but does not serve /models the same way. A probe must
-    exercise the SAME call the consumers make, or its verdict answers a
-    different question than the one asked.
-
-    Auth is evaluated before request validity on every provider here, so a
-    status that is NOT 401/403 means the key was accepted — even a 400 for
-    a malformed request. That is reported as ok with the reason attached,
-    never as a failure.
-
-    Never logs, prints, or returns the key, not even a prefix: the value
-    appears only in the Authorization header of the request it makes.
-    """
-    try:
-        require_model_api_access()
-    except ValueError as exc:
-        return "blocked", str(exc)
-    body = json.dumps({
-        "model": model,
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": "ping"}],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/chat/completions",
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}",
-                 "Content-Type": "application/json",
-                 "User-Agent": "mortimer-check-env"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return "ok", f"chat/completions accepted the key (HTTP {resp.status})"
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return "rejected", f"HTTP {exc.code} {exc.reason} — key was refused"
-        if exc.code == 402:
-            # Observed on Larry's OpenRouter key 2026-08-19. Auth succeeded,
-            # so the key is genuinely valid — but every model call through it
-            # will fail until the account is funded. "Valid" and "usable" are
-            # not the same claim, and this is the one status where they
-            # diverge, so it gets its own verdict rather than being rounded
-            # to the nearer neighbour.
-            return "unfunded", (
-                f"HTTP 402 Payment Required — the key is VALID but the "
-                f"account has no credit, so every call through it will fail")
-        return "ok", (f"auth passed; the request itself failed "
-                      f"(HTTP {exc.code} {exc.reason}) — key is valid")
-    except Exception as exc:  # noqa: BLE001
-        return "unreachable", f"{type(exc).__name__}: {str(exc)[:100]}"
+    """Preserve the key-health callback contract without making a model call."""
+    return "blocked", "Live model-key probes are disabled by the billing policy."
 
 
 def secret_source(name: str, pre_vault_env: dict[str, str],
@@ -236,81 +178,8 @@ def _load_model_registry() -> dict:
 
 def check_model_keys(env: dict[str, str], pre_vault_env: set[str],
                      vault_names: set[str]) -> None:
-    """One live probe per distinct (api_key_env, base_url) — per KEY and
-    ENDPOINT, not per profile, so one dead Moonshot key reads as one
-    problem rather than two.
-
-    The endpoint is part of the question, not a detail: OPENAI_API_KEY may
-    hold an Anthropic credential when OPENAI_BASE_URL points at Anthropic
-    (which .env.example documents), and probing it against api.openai.com
-    returns 401 meaning only "not an OpenAI key." Grouping by key alone
-    made exactly that mistake and produced a false "renew this key."
-    """
-    try:
-        require_model_api_access(env)
-    except ValueError as exc:
-        report(None, "Model API probes disabled", str(exc))
-        return
-    try:
-        registry = _load_model_registry()
-    except FileNotFoundError:
-        return
-    except Exception as exc:  # noqa: BLE001
-        report(None, "Model key validity", f"could not read registry: {exc}")
-        return
-
-    groups: dict[tuple[str, str], dict] = {}
-    for prof in registry["profiles"].values():
-        if not isinstance(prof, dict):
-            continue
-        key_env = str(prof.get("api_key_env", "OPENAI_API_KEY"))
-        base = str(prof.get("base_url", ""))
-        g = groups.setdefault((key_env, base),
-                              {"model": str(prof.get("model", "")), "names": []})
-        g["names"].append(str(prof.get("name", "?")))
-
-    # The voice model is not in the registry but is the single most
-    # important credential in the system — omitting it would leave the one
-    # key whose failure silences Mortimer entirely unchecked.
-    # `env` (load_env()), NOT os.environ. OPENAI_BASE_URL lives in .env as
-    # plain configuration, and .env is NOT exported into os.environ by this
-    # script — only the vault's secrets are. Reading os.environ here fell
-    # back to the api.openai.com default and probed Larry's ANTHROPIC key
-    # against OpenAI's server, producing a required-check FAIL on a system
-    # whose voice loop was working perfectly. Third time this exact mistake
-    # has been made today: the endpoint a key is used against is part of the
-    # question, and it has to come from the same place production reads it.
-    voice_base = env.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    voice_model = env.get("OPENAI_MODEL", "gpt-4.1-mini")
-    groups.setdefault(("OPENAI_API_KEY", voice_base),
-                      {"model": voice_model, "names": []})["names"].append("voice model")
-
-    for (key_env, base), g in sorted(groups.items()):
-        used_by = ", ".join(g["names"])
-        source = secret_source(key_env, pre_vault_env, vault_names)
-        label = f"Key {key_env} -> {base}"
-        key = (os.environ.get(key_env) or env.get(key_env, "")).strip()
-        if not key:
-            report(False, label, f"MISSING (needed by {used_by})")
-            continue
-        outcome, detail = model_key_probe(base, key, g["model"])
-        if outcome == "ok":
-            report(True, label, f"{detail} [source: {source}]")
-        elif outcome == "unfunded":
-            # A valid credential with no balance is a THIRD state, and
-            # collapsing it into either neighbour misleads: reported as ok it
-            # says a model will answer when every call will fail, reported as
-            # rejected it sends you to rotate a perfectly good key. The
-            # action is neither "renew" nor "nothing" — it is "add credit".
-            report(False, label,
-                   f"{detail} — breaks {used_by} [source: {source}]")
-        elif outcome == "rejected":
-            report(False, label,
-                   f"{detail} — breaks {used_by} [source: {source}]")
-        else:
-            # Never "renew this key": a blocked network and a dead
-            # credential call for opposite responses.
-            report(None, label, f"{detail} — NOT proven bad [source: {source}]")
+    """Presence of an API key cannot verify a subscription."""
+    report(None, "Model API probes disabled", "Check subscription readiness separately.")
 
 
 def check_github(env: dict[str, str], env_file_values: dict[str, str]) -> None:
@@ -355,16 +224,21 @@ def check_github(env: dict[str, str], env_file_values: dict[str, str]) -> None:
                    "not a credential verdict")
 
 
+def _profile_api_key(profile: dict) -> str | None:
+    """Never advise installing a retired key, including for a gateway alias."""
+    from jarvis.provider_access import require_not_retired
+
+    try:
+        require_not_retired(provider=profile.get("provider"), base_url=profile.get("base_url"),
+                            model=profile.get("model"))
+        require_not_retired(model=profile.get("identity"))
+    except ValueError:
+        return None
+    return profile.get("api_key_env") or None
+
+
 def check_model_registry() -> None:
-    """H2 (MORTIMER_CONFIRMATION_AND_CAPABILITY_PLAN.md): report which
-    model profiles in the model registry actually have their API
-    key present, then cross-reference config/agents.yaml so a sub-agent
-    pinned to a profile whose key is missing is visible BEFORE a
-    delegation fails. WARN-only by design — a missing planner key must
-    never block preflight, since voice itself still boots on one key.
-    The refuse-mode wording is the point: developer with
-    on_profile_fallback=refuse and no key refuses every delegation.
-    """
+    """Report third-party credential presence without claiming route readiness."""
     try:
         import yaml
     except ImportError:
@@ -393,8 +267,11 @@ def check_model_registry() -> None:
         if not name:
             continue
         by_name[name] = profile
-        key_env = str(profile.get("api_key_env", "OPENAI_API_KEY"))
         label = f"{name} (registry default)" if name == default_name else name
+        key_env = _profile_api_key(profile)
+        if key_env is None:
+            report(None, f"Model profile {label}", "no eligible direct API key")
+            continue
         present = bool(os.environ.get(key_env, "").strip())
         report(
             True if present else None,
@@ -422,17 +299,20 @@ def check_model_registry() -> None:
             continue
         mode = str(agent.get("on_profile_fallback", "warn")).strip().lower()
         profile = by_name.get(str(profile_name)) or {}
-        key_env = str(profile.get("api_key_env", "OPENAI_API_KEY"))
-        present = bool(os.environ.get(key_env, "").strip())
+        key_env = _profile_api_key(profile)
         label = f"{name}'s model_profile ({profile_name}, on_profile_fallback={mode})"
-        if present:
+        if not profile:
+            report(None, label, "unknown model profile")
+        elif key_env is None:
+            report(None, label, "no eligible direct API key")
+        elif os.environ.get(key_env, "").strip():
             report(True, label, f"{key_env} present")
         elif mode == "refuse":
             report(None, label,
                    f"{key_env} missing — {name} will REFUSE every delegation until this is fixed")
         else:
             report(None, label,
-                   f"{key_env} missing — {name} will silently fall back to the voice model")
+                   f"{key_env} missing — no API fallback assumed")
 
 
 # Split plan §4a.2: the sync job runs daily, so an entry older than this has
@@ -552,14 +432,14 @@ def check_screen_vision() -> None:
         return
 
     vision = [p for p in registry["profiles"].values()
-              if isinstance(p, dict) and p.get("vision")]
+              if isinstance(p, dict) and p.get("vision") and _profile_api_key(p)]
     named = os.environ.get("JARVIS_VISION_PROFILE", "").strip()
     chosen = None
     if named:
         match = next((p for p in vision if str(p.get("name")) == named), None)
         if match is None:
             report(None, "Screen vision",
-                   f"JARVIS_VISION_PROFILE={named} is not a vision:true profile")
+                   f"JARVIS_VISION_PROFILE={named} is not an eligible API vision profile")
         elif not os.environ.get(str(match.get("api_key_env", "")), "").strip():
             report(None, "Screen vision", f"{named}'s {match.get('api_key_env')} is missing")
         else:
@@ -568,7 +448,7 @@ def check_screen_vision() -> None:
         chosen = next((p for p in vision
                        if os.environ.get(str(p.get("api_key_env", "")), "").strip()), None)
         if chosen is None:
-            report(None, "Screen vision", "no vision:true profile has its API key set")
+            report(None, "Screen vision", "no eligible API vision profile has a key")
     if chosen is not None:
         report(True, "Screen vision", f"will use profile {chosen.get('name')}")
     report(None, "Screen recording permission",
@@ -615,34 +495,12 @@ def main() -> int:
     v = sys.version_info
     report(v >= (3, 11), "Python >= 3.11", f"found {v.major}.{v.minor}.{v.micro}")
 
-    # 2. Required env vars present
-    api_blocked = False
-    try:
-        require_model_api_access(env)
-    except ValueError:
-        api_blocked = True
-    missing = [name for name in REQUIRED_VARS if not env.get(name)
-               and not (api_blocked and name == "OPENAI_API_KEY")]
+    # Subscription readiness cannot be inferred from a legacy API key.
+    missing = [name for name in REQUIRED_VARS if not env.get(name)]
     report(not missing, "Required env vars present",
            f"missing: {', '.join(missing)}" if missing else "all set")
-
-    # 3. LLM reachable
-    if api_blocked:
-        report(False, "LLM readiness", "API probes disabled; subscription readiness is not verified here")
-    elif env.get("OPENAI_API_KEY"):
-        base = env.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        headers = {"Authorization": f"Bearer {env['OPENAI_API_KEY']}"}
-        if "anthropic" in base:
-            # Anthropic's /v1/models expects native auth; Bearer only works
-            # on /chat/completions (the path the bot actually calls).
-            headers = {"x-api-key": env["OPENAI_API_KEY"],
-                       "anthropic-version": "2023-06-01"}
-        code, _ = http_status(f"{base}/models", headers)
-        report(code is not None and 200 <= code < 300,
-               "LLM reachable (GET {}/models)".format(base),
-               f"HTTP {code}" if code else "connection error")
-    else:
-        report(False, "LLM reachable", "skipped (no OPENAI_API_KEY)")
+    report(None, "LLM readiness",
+           "No direct API probe. Check subscription readiness separately.")
 
     # 4. Deepgram reachable
     if env.get("DEEPGRAM_API_KEY"):
@@ -728,8 +586,7 @@ def main() -> int:
 
     # 9.5/9.6 — planner-model and screen-vision preflight (WARN-only).
     check_model_registry()
-    # K1/K2 — presence is checked above; this is the only thing here that
-    # asks whether the credentials actually WORK.
+    # K1/K2 — a key's presence never authorizes an inference probe.
     check_model_keys(env, pre_vault_env, vault_names)
     check_model_catalog()
     check_screen_vision()

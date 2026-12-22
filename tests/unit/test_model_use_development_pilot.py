@@ -480,7 +480,7 @@ def test_public_live_entry_uses_fresh_exec_and_refuses_unbound_terminal_receipt(
         return SimpleNamespace(returncode=0, stdout=b'{"status":"substrate_passed"}')
     monkeypatch.setattr(pilot.subprocess, 'run', child)
     report = pilot.run_development_pilot(mode='live', source_ref='HEAD', image_id='a' * 64,
-        image_home=tmp_path, profile='claude-opus', route='direct_api', limits=WorkloadLimits(deadline_seconds=60))
+        image_home=tmp_path, profile='or-grok-4.6', route='direct_api', limits=WorkloadLimits(deadline_seconds=60))
     assert len(observed) == 1 and dict(os.environ) == original
     assert report['status'] == 'cleanup_unverified' and report['reason'] == 'pilot_worker_receipt_invalid'
     assert not report['substrate_passed'] and not report['cleanup']['verified']
@@ -494,8 +494,8 @@ def test_actual_fresh_child_merged_policy_receipt_matches_parent_without_inferen
     from jarvis.model_routing import WorkloadLimits
     registry = tmp_path / 'registry.json'
     registry.write_text(json.dumps({'default': 'frontier-one', 'profiles': [{
-        'name': 'frontier-one', 'model': 'frontier-one', 'identity': 'openai/frontier-one',
-        'provider': 'openai', 'api_key_env': 'OPENAI_API_KEY', 'base_url': 'https://fixture.invalid/v1',
+        'name': 'frontier-one', 'model': 'frontier-one', 'identity': 'fixture_gateway/frontier-one',
+        'provider': 'fixture_gateway', 'api_key_env': 'FIXTURE_API_KEY', 'base_url': 'https://fixture.invalid/v1',
         'tier': 'frontier', 'temperature': None}]}))
     policy = yaml.safe_load((pilot.ROOT / 'config/model_access.yaml').read_bytes())
     fields = ('max_output_tokens_per_call', 'deadline_seconds', 'max_estimated_spend_usd_per_task')
@@ -1040,7 +1040,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
             'created': 1, 'model': body['model'], 'choices': [{'index': 0, 'finish_reason': 'stop', 'message': message}],
             'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}})
     def factory(*args, **kwargs):
-        client = openai.AsyncOpenAI(api_key='synthetic-unused', max_retries=0,
+        client = openai.AsyncOpenAI(api_key='synthetic-unused', base_url='https://fixture.invalid/v1', max_retries=0,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(response)))
         clients.append(client)
         return client
@@ -1051,7 +1051,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
             path = Path(os.environ['JARVIS_UPGRADE_MODELS'])
             registry = json.loads(path.read_bytes())
             selected = next(row for row in registry['profiles'] if row['name'] == 'frontier-one')
-            selected.update(model='causally-substituted-model', identity='openai/causally-substituted-model')
+            selected.update(model='causally-substituted-model', identity='fixture_gateway/causally-substituted-model')
             path.write_text(json.dumps(registry))
             return await original_owned_upgrade(*args, **kwargs)
         monkeypatch.setattr(pilot, 'run_owned_upgrade', replace_registry_and_run)
@@ -1060,11 +1060,11 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
         async def unavailable_preparation(*args, **kwargs):
             # Real checked route preparation fails before assigning a run
             # snapshot; successful preflight must not become a verified flag.
-            key = os.environ.pop('OPENAI_API_KEY')
+            key = os.environ.pop('FIXTURE_API_KEY')
             try:
                 return await original_owned_upgrade(*args, **kwargs)
             finally:
-                os.environ['OPENAI_API_KEY'] = key
+                os.environ['FIXTURE_API_KEY'] = key
         monkeypatch.setattr(pilot, 'run_owned_upgrade', unavailable_preparation)
     if scenario == 'cleanup_false':
         original_cleanup = pilot._cleanup
@@ -1085,7 +1085,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
     if scenario == 'registry_model_drift':
         assert clients == [] and requests == []
         assert report['reason'] == 'pilot_model_contract_changed' and not report['substrate_passed']
-        assert report['selection']['model'] == 'frontier-one' and report['selection']['identity'] == 'openai/frontier-one'
+        assert report['selection']['model'] == 'frontier-one' and report['selection']['identity'] == 'fixture_gateway/frontier-one'
         assert 'actual_selection_verified' not in report
         assert report['cleanup'] == {'verified': True, 'owned_tasks': []}
         # The public fresh entry must also preserve the honest failed inner
@@ -1093,7 +1093,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
         path = Path(os.environ['JARVIS_UPGRADE_MODELS'])
         registry = json.loads(path.read_bytes())
         selected = next(row for row in registry['profiles'] if row['name'] == 'frontier-one')
-        selected.update(model='frontier-one', identity='openai/frontier-one')
+        selected.update(model='frontier-one', identity='fixture_gateway/frontier-one')
         path.write_text(json.dumps(registry))
         original_subprocess = pilot.subprocess.run
         def deliver_inner_receipt(command, **kwargs):

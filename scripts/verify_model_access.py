@@ -21,7 +21,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from jarvis.model_routing import load_access_config, model_profile_for_workload, resolve_policy
+from jarvis.model_routing import inspect_route_choice, load_access_config, resolve_policy
 from jarvis.saygm import SayGMError, fetch_catalog
 from jarvis.status.subscriptions import probe_subscription
 from jarvis.subscription import SubscriptionRuntimeError, _run_claude, _run_codex  # noqa: F401 - SubscriptionRuntimeError re-exported for callers/tests
@@ -84,9 +84,12 @@ def build_report(*, check_saygm: bool = False,
         report["routes"][name] = row
     for workload in (access.get("workloads") or {}):
         try:
-            policy = resolve_policy(workload, include_preferences=False)
-            profile = model_profile_for_workload(workload)
-            credential_env = profile.get("api_key_env")
+            policy = resolve_policy(workload, include_preferences=False, access_config=access)
+            # A profile can also support an API. Only its selected route
+            # determines whether a credential is required.
+            _, _, selected = inspect_route_choice(
+                workload, policy.profile, policy.route, access_config=access)
+            credential_env = selected.credential_env
             report["workloads"][workload] = {
                 "profile": policy.profile,
                 "route": policy.route,
@@ -135,6 +138,8 @@ def _not_ready(report: dict[str, Any]) -> list[str]:
         if name in {"subscription", "codex_subscription"} and not route.get("installed"):
             add(f"{name}: CLI command is not installed")
     for workload, policy in report.get("workloads", {}).items():
+        if isinstance(policy, dict) and "error" in policy:
+            add(f"{workload}: configured route is unavailable")
         if (isinstance(policy, dict) and policy.get("credential_env")
                 and not policy.get("credential_present")):
             add(f"{workload}: {policy['credential_env']} is not set")

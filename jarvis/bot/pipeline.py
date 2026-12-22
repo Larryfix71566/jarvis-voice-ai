@@ -6,10 +6,7 @@ Locked processor order (Phase 5):
       -> DeepgramFluxSTTService (flux-general-en) # should_interrupt=False; interruptions come from the turn-start strategy
       -> context_aggregator.user()
       -> VoiceWorkflowInjector               # MORTIMER_VOICE_WORKFLOWS_PLAN.md D5
-      -> OpenAILLMService (or GoogleLLMService / AnthropicLLMService --
-         provider-routed off settings.openai_base_url, see the LLM
-         service block below; MORTIMER_OPTIMIZATION_PLAN.md Phase 1 Path
-         A wires AnthropicLLMService with native prompt caching on)
+      -> Voice LLM service (subject to billing and readiness checks)
       -> ReplyGuard                          # MORTIMER_VOICE_WORKFLOWS_PLAN.md D6
       -> TranscriptLogger
       -> ElevenLabsTTSService (eleven_flash_v2_5)
@@ -75,7 +72,6 @@ from jarvis.agents.delegate import (
     foreground_delegation_count,
     task_stop_command,
 )
-from jarvis.anthropic_shim import native_base_url
 from jarvis.bot.connect_greeting import ConnectGreeting  # noqa: E402
 from jarvis.bot.voice_guidance import (
     ReplyGuard,
@@ -1217,8 +1213,14 @@ def build_pipeline(
     settings = runtime.settings
     # This adapter has no verified native subscription streaming/tool path.
     # Refuse before constructing any voice resource, without an API fallback.
-    from jarvis.provider_access import require_voice_readiness
-    require_voice_readiness(getattr(settings, "jarvis_llm_access_mode", None))
+    from jarvis.provider_access import ProviderAccessError, require_voice_readiness, subscription_only
+    voice_mode = getattr(settings, "jarvis_llm_access_mode", None)
+    voice_base_url = getattr(settings, "openai_base_url", None)
+    voice_model = getattr(settings, "openai_model", None)
+    require_voice_readiness(voice_mode, base_url=voice_base_url, model=voice_model)
+    use_subscription = subscription_only() or voice_mode == "subscription_only"
+    if not use_subscription and not getattr(settings, "openai_api_key", ""):
+        raise ProviderAccessError("No credential configured for the selected voice API")
     if runtime.voice_sources.context is not None:
         runtime.voice_sources = runtime.voice_sources.for_new_context()
     pusher = pusher or FramePusher()
@@ -1700,8 +1702,7 @@ def build_pipeline(
     # base_url routes there. Everything else keeps OpenAILLMService
     # unchanged. Lazy import: google-genai is an optional dependency and a
     # non-Google deployment must not need it installed.
-    from jarvis.provider_access import subscription_only
-    if subscription_only() or getattr(settings, "jarvis_llm_access_mode", None) == "subscription_only":
+    if use_subscription:
         # Candidate integration only: the early readiness guard still blocks
         # activation. No ordinary-turn boolean may authorize the full context.
         from jarvis.bot.subscription_llm import SubscriptionVoiceLLMService
@@ -1710,55 +1711,29 @@ def build_pipeline(
             resolved=resolve_model_route("voice_supervisor"),
             sources=runtime.voice_sources, session_id=runtime.session_id,
         )
-    elif "generativelanguage.googleapis.com" in (settings.openai_base_url or ""):
+    elif "generativelanguage.googleapis.com" in (voice_base_url or ""):
         from pipecat.services.google.llm import GoogleLLMService
         llm = request_bound_service(GoogleLLMService, runtime.foreground_requests)(
             api_key=settings.openai_api_key,
-            model=settings.openai_model,
+            model=voice_model,
         )
         _logger.info("supervisor_llm_service service=google model=%s",
-                     settings.openai_model)
-    elif ("api.anthropic.com" in (settings.openai_base_url or "")
-          and llm_client.native_enabled()):
-        # MORTIMER_OPTIMIZATION_PLAN.md Phase 1 (Rev 3.2), Path A, landing
-        # step (iii): pipecat's OWN native AnthropicLLMService -- not
-        # jarvis/anthropic_shim.py, which exists to make Path B's
-        # OpenAI-shaped call sites work against the native Messages API.
-        # This service already speaks the native API directly and expects
-        # a real anthropic.AsyncAnthropic client, a different thing
-        # entirely. Lazy import, same reason the Google branch above is:
-        # a non-Anthropic deployment shouldn't need this import to
-        # succeed at module load time.
-        from anthropic import AsyncAnthropic
-        from pipecat.services.anthropic.llm import AnthropicLLMService
-        # Built explicitly rather than letting AnthropicLLMService's own
-        # `client or AsyncAnthropic(api_key=api_key)` default (no
-        # base_url kwarg on this constructor at all) silently ignore
-        # whatever's configured -- reuses the exact stripped-"/v1" helper
-        # Path B's shim already ships and tests (jarvis/anthropic_shim.py
-        # -- the same /v1/v1/messages doubling bug step (ii) found and
-        # fixed there applies here too), so a future non-default
-        # Anthropic-compatible base_url is honoured on Path A the same
-        # way it already is on Path B, not by accident.
-        llm = request_bound_service(AnthropicLLMService, runtime.foreground_requests)(
-            api_key=settings.openai_api_key,
-            client=AsyncAnthropic(
-                api_key=settings.openai_api_key,
-                base_url=native_base_url(settings.openai_base_url),
-            ),
-            settings=AnthropicLLMService.Settings(
-                model=settings.openai_model,
-                enable_prompt_caching=True,
-            ),
-        )
-        _logger.info("supervisor_llm_service service=anthropic model=%s prompt_caching=on",
-                     settings.openai_model)
+                     voice_model)
     else:
-        llm = request_bound_service(OpenAILLMService, runtime.foreground_requests)(
+        class ApprovedVoiceLLMService(OpenAILLMService):
+            # Pipecat 1.4.0 constructs its SDK through this hook. Use the same
+            # redirect and per-completion checks as every other API client.
+            def create_client(self, api_key=None, base_url=None, **kwargs):
+                return llm_client.make_async_client(
+                    api_key=api_key, base_url=base_url, model=voice_model,
+                )
+
+        llm = request_bound_service(ApprovedVoiceLLMService, runtime.foreground_requests)(
             api_key=settings.openai_api_key,
-            base_url=settings.openai_base_url,
-            model=settings.openai_model,
+            base_url=voice_base_url,
+            model=voice_model,
         )
+
     def register_voice_tool(name: str, handler: Any) -> None:
         register_supervisor_tool(
             llm, name, handler,

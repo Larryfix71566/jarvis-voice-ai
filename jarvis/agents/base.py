@@ -48,6 +48,7 @@ from jarvis.agents.upgrade_agent import (
 )
 from jarvis.bot.sensitive_turn import arm_from_text, is_sensitive, current_sensitive_turn
 from jarvis.config import Settings
+from jarvis.provider_access import ProviderAccessError, require_not_retired
 from jarvis.model_execution import (
     ModelContextMessage,
     ModelExecutionRequest,
@@ -407,14 +408,8 @@ class SubAgent:
             self._configured_policy_floor is not None
             and self._configured_policy_floor.level in {"confidential", "local_only"}
         )
-        # MORTIMER_MODEL_DISCIPLINE_AND_MAC_SHELL_PLAN.md A1 — the voice
-        # model (Haiku) is a dispatcher, never a design/build model. An
-        # injected client_factory (the test seam) always wins: profile
-        # resolution is skipped entirely so existing tests/fakes need no
-        # changes. Resolution failure (unknown profile, missing API key)
-        # fails soft, loudly — falls back to the settings client exactly
-        # as before A1 existed, with a warning; voice must still boot on
-        # a fresh checkout with one key.
+        # A failed named selection never grants permission to bill the
+        # settings client. Preserve the refusal for the UI and run().
         self._model: str = settings.openai_model
         # Larry 2026-08-19 — the Agents tab shows which model is doing the
         # work, and a FALLBACK must be distinguishable from a deliberate
@@ -460,6 +455,9 @@ class SubAgent:
                 else:
                     registry_data = load_model_registry()
                     profile = resolve_profile(registry_data, model_profile)
+                    require_not_retired(provider=profile.get("provider"), base_url=profile.get("base_url"),
+                                        model=profile.get("model"))
+                    require_not_retired(model=profile.get("identity"))
                     key_env = profile.get("api_key_env", "OPENAI_API_KEY")
                     if configured_private:
                         # A protected workload cannot use this direct profile.
@@ -475,44 +473,27 @@ class SubAgent:
                     else:
                         self._client = llm_client.make_async_client(
                             api_key=os.environ[key_env], base_url=profile["base_url"],
-                            provider=profile.get("provider"),
+                            provider=profile.get("provider"), model=profile["model"],
                         )
                         self._model = profile["model"]
                         self._api_key_env = key_env
-            except (UnknownModelProfileError, ModelRouteError) as exc:
-                self._model_fallback = True
-                # K5 — refuse mode, finally implemented. `warn` keeps the
-                # long-standing fail-soft behaviour (voice must boot on a
-                # fresh checkout with one key). `refuse` is for an agent
-                # whose assigned model is the point: a build-grade task
-                # silently executed by the voice dispatcher produces
-                # plausible-looking work from the wrong model, which is far
-                # harder to catch than a refusal.
-                if on_profile_fallback == "refuse":
-                    self._refuse_reason = (
-                        f"model profile {model_profile!r} could not be "
-                        f"resolved ({exc}). This agent is configured "
-                        f"on_profile_fallback=refuse, so it will not run on "
-                        f"the voice model instead. The key for this model "
-                        f"needs fixing (its state can be checked with the "
-                        f"status tools); then retry."
-                    )
-                logger.warning(
-                    "subagent_model_profile_fallback agent=%s profile=%s mode=%s",
-                    name, model_profile, on_profile_fallback,
+            except (UnknownModelProfileError, ModelRouteError, ProviderAccessError) as exc:
+                self._client = None
+                self._refuse_reason = (
+                    f"model profile {model_profile!r} could not be resolved ({exc}). "
+                    "No fallback was used. Check the model selection in the status tools."
                 )
-                if routing_enabled or configured_private:
-                    self._client = None
-                else:
+                logger.warning("subagent_model_unavailable agent=%s", name)
+        else:
+            self._client = None
+            if not configured_private:
+                try:
                     self._client = llm_client.make_async_client(
                         api_key=settings.openai_api_key, base_url=settings.openai_base_url,
+                        model=settings.openai_model,
                     )
-        else:
-            self._client = (
-                None if configured_private else llm_client.make_async_client(
-                    api_key=settings.openai_api_key, base_url=settings.openai_base_url,
-                )
-            )
+                except ProviderAccessError:
+                    self._refuse_reason = "The configured model requires a verified subscription route."
         self._system_prompt = SUBAGENT_PROMPTS[name].format(
             timezone=settings.jarvis_timezone
         )
@@ -545,7 +526,7 @@ class SubAgent:
         if self._manages_routes():
             metadata = self._configured_route_metadata()
             return str(metadata[1]["model"]) if metadata is not None else "unavailable"
-        return self._model
+        return "unavailable" if self._refuse_reason else self._model
 
     def _manages_routes(self) -> bool:
         return not self._client_factory_injected and bool(
@@ -640,8 +621,7 @@ class SubAgent:
 
     @property
     def refuses(self) -> str:
-        """Non-empty when this agent is configured on_profile_fallback=refuse
-        AND its model profile failed to resolve. The string is the reason,
+        """Non-empty when the requested model is unavailable. The reason is
         shown to the user verbatim — never a generic failure, because the
         whole point is that "the wrong model did your build work" is the
         thing that must not happen quietly."""
@@ -715,6 +695,9 @@ class SubAgent:
                 )
             registry_data = load_model_registry()
             profile = resolve_profile(registry_data, profile_name)
+            require_not_retired(provider=profile.get("provider"), base_url=profile.get("base_url"),
+                                model=profile.get("model"))
+            require_not_retired(model=profile.get("identity"))
             key_env = profile.get("api_key_env", "OPENAI_API_KEY")
             if not os.environ.get(key_env):
                 raise UnknownModelProfileError(
@@ -722,10 +705,10 @@ class SubAgent:
                 )
             client = llm_client.make_async_client(
                 api_key=os.environ[key_env], base_url=profile["base_url"],
-                provider=profile.get("provider"),
+                provider=profile.get("provider"), model=profile["model"],
             )
             return client, profile["model"], "", None
-        except (UnknownModelProfileError, ModelRouteError) as exc:
+        except (UnknownModelProfileError, ModelRouteError, ProviderAccessError) as exc:
             reason = (
                 f"model profile {profile_name!r} could not be resolved "
                 f"({exc}) — this run was requested on that model "

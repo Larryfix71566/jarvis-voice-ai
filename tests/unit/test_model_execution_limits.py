@@ -25,12 +25,14 @@ from jarvis.bot.shared_content import normalize_shared_content
 
 def route(limits=WorkloadLimits(), *, native=False):
     return ResolvedModelRoute(
-        "developer", "fixture", "fixture", "subscription" if native else "openai", "",
+        "developer", "fixture", "fixture", "subscription" if native else "fixture_gateway",
+        "subscription://claude" if native else "https://fixture.invalid/v1",
         AccessRoute("subscription" if native else "direct_api",
                     "subscription_runtime" if native else "openai_compatible",
                     "subscription" if native else "provider_api", None,
-                    "approved_external", capabilities=("text",)),
-        None, "openai/fixture", "interactive", limits=limits,
+                    "approved_external", base_url=None if native else "https://fixture.invalid/v1",
+                    capabilities=("text",)),
+        None, "fixture_gateway/fixture", "interactive", limits=limits,
     )
 
 
@@ -45,7 +47,7 @@ def ledger(tmp_path, monkeypatch):
     path = tmp_path / "costs.db"
     monkeypatch.setattr(usage_ledger, "DB_PATH", path)
     monkeypatch.setattr(usage_ledger, "load_price_map", lambda: {"models": {
-        "openai/fixture": {"input_per_m": 1, "output_per_m": 1,
+        "fixture_gateway/fixture": {"input_per_m": 1, "output_per_m": 1,
                            "cache_write_mult": 1, "cache_read_mult": 1},
     }})
     return path
@@ -192,7 +194,7 @@ async def test_nontext_estimate_shapes_are_refused_before_client_creation(ledger
     payload = normalize_shared_content(kind="text", text="public fixture")
     with_attachment = replace(request(), attachments=(ModelAttachment(
         payload, DataPolicy("approved_external", "public-fixture"),
-        "direct_api", "openai/fixture"),))
+        "direct_api", "fixture_gateway/fixture"),))
     created = []
     with pytest.raises(ModelBudgetUnavailable, match="budget_input_invalid"):
         await execute_chat(with_attachment, route(WorkloadLimits(100, None, .01)),

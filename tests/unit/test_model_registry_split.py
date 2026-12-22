@@ -7,7 +7,7 @@ observable changes, so the first two tests here were written against the
 PRE-split file, before any code moved, and must keep passing afterwards:
 
 - ``available_models()`` — what the console's model picker renders — is
-  byte-identical (§7, §3 item 1);
+  unchanged except for the WS-40 retirement of API credentials,
 - the joined registry equals the pre-split registry profile-for-profile,
   key-for-key, in the same order (D6).
 
@@ -89,10 +89,22 @@ def _split_script():
     return module
 
 
-def test_available_models_is_byte_identical(snapshot_env, as_migrated):
-    """§7: the console contract. Serialised exactly as the snapshot was."""
-    rendered = json.dumps(ua.available_models(), indent=2) + "\n"
-    assert rendered == PRE_SPLIT_AVAILABLE.read_text(encoding="utf-8")
+def _expected_picker():
+    """Keep frozen migration inputs intact. Only retired key fields change."""
+    rows = json.loads(PRE_SPLIT_AVAILABLE.read_text(encoding="utf-8"))
+    retired = {
+        "claude-fable-5", "claude-opus", "claude-sonnet-5", "kimi-k2", "kimi-k3",
+        "or-codex-max", "or-deepseek", "or-deepseek-v4-pro", "or-gpt-5-mini", "or-gpt-5.1",
+    }
+    assert retired <= {row["name"] for row in rows}
+    for row in rows:
+        if row["name"] in retired:
+            row.update(key_env="", key_present=False)
+    return rows
+
+
+def test_available_models_preserves_picker_contract(snapshot_env, as_migrated):
+    assert json.dumps(ua.available_models(), indent=2) == json.dumps(_expected_picker(), indent=2)
 
 
 def test_joined_registry_equals_the_pre_split_registry(snapshot_env, as_migrated):
@@ -145,8 +157,7 @@ def test_split_script_is_lossless_on_the_pre_split_registry(snapshot_env, tmp_pa
     assert joined == expected
     codex = joined["profiles"]["codex-subscription"]
     assert "base_url" not in codex and "api_key_env" not in codex
-    assert ua.available_models(pool) == json.loads(
-        PRE_SPLIT_AVAILABLE.read_text(encoding="utf-8"))
+    assert ua.available_models(pool) == _expected_picker()
 
 
 def test_committed_split_files_are_what_the_script_renders(as_migrated):
@@ -576,9 +587,9 @@ def test_check_env_reads_the_split_pair(tmp_path, monkeypatch, capsys):
     check_env.check_model_registry()
     check_env.check_screen_vision()
     out = capsys.readouterr().out
-    assert "Model profile claude-opus (registry default) — ANTHROPIC_API_KEY present" in out
-    assert "Model profile codex-subscription — OPENAI_API_KEY missing" in out
-    assert "Screen vision — will use profile claude-opus" in out
+    assert "Model profile claude-opus (registry default) — no eligible direct API key" in out
+    assert "Model profile codex-subscription — no eligible direct API key" in out
+    assert "Screen vision — no eligible API vision profile has a key" in out
 
 
 def test_check_env_reports_an_unsafe_registry_instead_of_crashing(tmp_path, monkeypatch, capsys):

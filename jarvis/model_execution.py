@@ -31,6 +31,7 @@ from jarvis.model_routing import (
     ModelRouteError,
     ResolvedModelRoute,
     WorkloadLimits,
+    _validate_client_endpoint,
     make_route_client,
 )
 from jarvis.model_budget import (
@@ -885,7 +886,13 @@ async def execute_chat(request: ModelExecutionRequest,
     # policy, even if the route was resolved before retirement was selected.
     from jarvis.provider_access import require_route_access, validated_api_request
     require_route_access(resolved.route.name, provider=resolved.provider,
-                         base_url=resolved.base_url, resolved=True)
+                         base_url=resolved.base_url, model=resolved.model,
+                         identity=resolved.identity, upstream=resolved.route.upstream_provider,
+                         resolved=True)
+    if client_factory is not None and resolved.route.name not in {"direct_api", "saygm"}:
+        # Injected clients skip make_route_client. A native route label
+        # must still have the matching adapter and no API credentials.
+        _validate_client_endpoint(resolved)
     started_at = time.monotonic()
     budget_started_at = time.time()
     if task_budget is not None and child_budget is not None:
@@ -1142,6 +1149,10 @@ async def execute_chat(request: ModelExecutionRequest,
                 await emit("progress", progress_stage="provider_request")
                 native_execute = getattr(client, "execute_request", None)
                 with validated_api_request(resolved, effective_policy, completion_args):
+                    if client_factory is not None and resolved.route.billing == "subscription":
+                        endpoint = getattr(client, "base_url", None)
+                        if endpoint and str(endpoint).strip().lower().startswith(("https:", "http:")):
+                            raise ModelRouteError("a subscription cannot use an API client")
                     if native_execute is not None:
                         response = await native_execute(request, resolved, completion_args)
                     else:
@@ -1245,15 +1256,8 @@ def _estimated_text_input_tokens(messages: list[dict[str, Any]], tools: list[dic
 def _api_adapter_has_no_retries(client: Any) -> bool:
     """Prove retry configuration from supported SDKs, never a foreign flag."""
     import openai
-    import anthropic
-    from jarvis.anthropic_shim import AsyncAnthropicChatShim
-    from jarvis.llm_client import _OpenRouterCachingClient
 
-    if type(client) is _OpenRouterCachingClient:
-        client = client._client
-    if type(client) is AsyncAnthropicChatShim:
-        client = client._anthropic
-    return (type(client) in {openai.AsyncOpenAI, anthropic.AsyncAnthropic}
+    return (type(client) is openai.AsyncOpenAI
             and type(client.max_retries) is int and client.max_retries == 0)
 
 

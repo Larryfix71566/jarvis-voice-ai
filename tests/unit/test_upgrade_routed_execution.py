@@ -57,7 +57,7 @@ class AsyncClient:
 
 
 def result(*, text="done", calls=()):
-    return SimpleNamespace(text=text, provider="openai", model="fixture-model",
+    return SimpleNamespace(text=text, provider="openrouter", model="x-ai/grok-4.6",
         route="direct_api", billing="provider_api", prompt_tokens=1,
         completion_tokens=1, total_tokens=2, cache_read_tokens=None,
         cache_write_tokens=None, duration_ms=1, response_id="fixture-response",
@@ -70,19 +70,29 @@ def tool(name="file_read", args=None, identity="fixture-call"):
 
 
 def route(*, privacy="approved_external", limits=WorkloadLimits(), native=False):
-    return ResolvedModelRoute("developer", "claude-opus", "fixture-model",
-        "subscription" if native else "openai", "",
+    if privacy == "confidential":
+        return ResolvedModelRoute(
+            "developer", "or-grok-4.6", "x-ai/grok-4.6-TEE", "saygm", "https://api.saygm.com/v1",
+            AccessRoute("saygm", "saygm_gateway", "saygm_credit", "SAYGM_API_KEY", privacy),
+            "SAYGM_API_KEY", "x-ai/grok-4.6", "interactive", limits=limits,
+        )
+    return ResolvedModelRoute("developer", "claude-opus" if native else "or-grok-4.6",
+        "fixture-model" if native else "x-ai/grok-4.6",
+        "subscription" if native else "openrouter",
+        "subscription://claude" if native else "https://openrouter.ai/api/v1",
         AccessRoute("subscription" if native else "direct_api",
                     "subscription_runtime" if native else "openai_compatible",
                     "subscription" if native else "provider_api", None, privacy,
-                    capabilities=("text", "tools")), None, "openai/fixture-model",
+                    base_url=None if native else "https://openrouter.ai/api/v1",
+                    capabilities=("text", "tools")), None,
+        "anthropic/fixture-model" if native else "x-ai/grok-4.6",
         "interactive", limits=limits)
 
 
 @pytest.fixture(autouse=True)
 def isolated(fresh_db, monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-unused-key")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "1")
     monkeypatch.setattr(usage_ledger, "DB_PATH", tmp_path / "costs.db")
     monkeypatch.setattr(ua, "record_execution_result", lambda *args, **kwargs: None)
@@ -125,7 +135,7 @@ def fixture_issuer(monkeypatch):
     return module
 
 
-def prefer(workload, profile, access="direct_api"):
+def prefer(workload, profile, access="subscription"):
     return confirm_preference(stage_preference(workload, profile, access)["draft_id"])
 
 
@@ -234,13 +244,13 @@ def test_checked_saygm_proof_is_required_again_for_reused_agent(monkeypatch, fix
     access["workloads"]["developer"]["capabilities"] = ["text"]
     monkeypatch.setattr(model_routing, "load_access_config", lambda *args, **kwargs: access)
     monkeypatch.setenv("SAYGM_API_KEY", "synthetic-unused-key")
-    prefer("developer", "claude-opus", "saygm")
+    prefer("developer", "or-grok-4.6", "saygm")
     calls = []
     def catalog(**kwargs):
         calls.append(kwargs)
         if len(calls) > 1:
             raise ModelRouteError("PRIVATE_CATALOG_FAILURE_88fa")
-        return parse_catalog({"data": [{"id": "claude-opus-5", "tier": "public",
+        return parse_catalog({"data": [{"id": "x-ai/grok-4.6", "tier": "public",
                                         "api_shapes": ["chat.completions"]}]})
     monkeypatch.setattr("jarvis.saygm.fetch_catalog", catalog)
     workspace = WorkspaceFixture()
@@ -644,8 +654,11 @@ def test_global_off_reused_agent_restores_legacy_contract_without_budget_or_sour
     async def execute(*args, **kwargs):
         return result()
     monkeypatch.setattr(ua, "execute_chat", execute)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-unused-key")
     assert agent.run("public goal")["ok"]
     workspace.branch = None
+    # Select an eligible gateway explicitly for the legacy branch.
+    agent._explicit_profile = "or-grok-4.3"
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "0")
     monkeypatch.setattr(ua, "begin_model_task_budget", lambda *args, **kwargs: pytest.fail("off budget authority"))
     monkeypatch.setattr(ua, "resolve_model_route_checked", lambda *args, **kwargs: pytest.fail("off route resolver"))

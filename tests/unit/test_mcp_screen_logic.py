@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -75,10 +76,10 @@ class TestSystemProfilerParsing:
 
 VISION_REGISTRY = {
     "profiles": {
-        "claude-haiku": {"name": "claude-haiku", "vision": True, "api_key_env": "ANTHROPIC_API_KEY",
-                          "base_url": "https://api.anthropic.com/v1/", "model": "claude-haiku-4-5"},
-        "claude-sonnet": {"name": "claude-sonnet", "vision": True, "api_key_env": "ANTHROPIC_API_KEY",
-                           "base_url": "https://api.anthropic.com/v1/", "model": "claude-sonnet-5"},
+        "vision-a": {"name": "vision-a", "vision": True, "api_key_env": "FIXTURE_VISION_KEY",
+                     "base_url": "https://openrouter.ai/api/v1", "model": "google/fixture-a"},
+        "vision-b": {"name": "vision-b", "vision": True, "api_key_env": "FIXTURE_VISION_KEY",
+                     "base_url": "https://openrouter.ai/api/v1", "model": "google/fixture-b"},
         "kimi-k3": {"name": "kimi-k3", "api_key_env": "MOONSHOT_API_KEY",
                     "base_url": "https://api.moonshot.ai/v1", "model": "kimi-k3"},
     }
@@ -87,10 +88,10 @@ VISION_REGISTRY = {
 
 class TestResolveVisionProfile:
     def test_env_selects_named_vision_profile_when_key_present(self, monkeypatch):
-        monkeypatch.setenv("JARVIS_VISION_PROFILE", "claude-sonnet")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+        monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-b")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "x")
         prof = logic._resolve_vision_profile(VISION_REGISTRY)
-        assert prof["name"] == "claude-sonnet"
+        assert prof["name"] == "vision-b"
 
     def test_env_naming_non_vision_profile_raises(self, monkeypatch):
         monkeypatch.setenv("JARVIS_VISION_PROFILE", "kimi-k3")
@@ -99,20 +100,20 @@ class TestResolveVisionProfile:
             logic._resolve_vision_profile(VISION_REGISTRY)
 
     def test_env_naming_profile_with_missing_key_raises(self, monkeypatch):
-        monkeypatch.setenv("JARVIS_VISION_PROFILE", "claude-haiku")
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-a")
+        monkeypatch.delenv("FIXTURE_VISION_KEY", raising=False)
         with pytest.raises(logic.NoVisionProfileError):
             logic._resolve_vision_profile(VISION_REGISTRY)
 
     def test_no_env_picks_first_key_present_vision_profile_in_order(self, monkeypatch):
         monkeypatch.delenv("JARVIS_VISION_PROFILE", raising=False)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "x")
         prof = logic._resolve_vision_profile(VISION_REGISTRY)
-        assert prof["name"] == "claude-haiku"  # first in dict order
+        assert prof["name"] == "vision-a"  # first in dict order
 
     def test_no_vision_profile_has_key_raises(self, monkeypatch):
         monkeypatch.delenv("JARVIS_VISION_PROFILE", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("FIXTURE_VISION_KEY", raising=False)
         monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
         with pytest.raises(logic.NoVisionProfileError):
             logic._resolve_vision_profile(VISION_REGISTRY)
@@ -145,6 +146,56 @@ def _write_fake_screenshot(tmp_path: Path, size_bytes: int = 5000) -> Path:
 
 
 class TestScreenView:
+    @pytest.mark.parametrize("mode", ["legacy", "direct_apis_disabled", "subscription_only"])
+    def test_legacy_vision_client_cannot_construct_retired_api(self, monkeypatch, mode):
+        from jarvis.provider_access import ProviderAccessError
+
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "synthetic")
+        ctor = Mock(side_effect=AssertionError("unexpected screen API client"))
+        monkeypatch.setattr("openai.OpenAI", ctor)
+        with pytest.raises(ProviderAccessError):
+            logic._default_vision_client(dict(VISION_REGISTRY["profiles"]["vision-b"],
+                                               model="anthropic/claude-sonnet-5"))
+        ctor.assert_not_called()
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    @pytest.mark.parametrize("override", [
+        {"provider": "moonshot"}, {"model": "anthropic/claude-sonnet-5"},
+        {"identity": "deepseek/deepseek-v3.2"}, {"base_url": "https://api.openai.com/v1"},
+    ])
+    def test_retired_vision_profile_stops_before_capture_or_fallback(self, monkeypatch, explicit, override):
+        monkeypatch.delenv("JARVIS_SCREEN_ENABLED", raising=False)
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "synthetic")
+        monkeypatch.delenv("JARVIS_VISION_PROFILE", raising=False)
+        if explicit:
+            monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-a")
+        profiles = dict(VISION_REGISTRY["profiles"])
+        profiles["vision-a"] = dict(profiles["vision-a"], **override)
+        capture = Mock(side_effect=AssertionError("unexpected capture"))
+        factory = Mock(side_effect=AssertionError("unexpected factory"))
+        result = logic.screen_view("fixture", capture_fn=capture, client_factory=factory,
+                                   registry={"profiles": profiles})
+        assert "billing policy" in result["error"]
+        capture.assert_not_called()
+        factory.assert_not_called()
+
+    @pytest.mark.parametrize("url,model", [
+        ("https://openrouter.ai/api/v1", "openai/gpt-5"),
+        ("https://api.moonshot.ai/v1", "google/fixture-b"),
+    ])
+    def test_factory_substitution_refused_before_image_dispatch(self, monkeypatch, tmp_path, url, model):
+        monkeypatch.delenv("JARVIS_SCREEN_ENABLED", raising=False)
+        monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-b")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "synthetic")
+        shot = _write_fake_screenshot(tmp_path)
+        client = Mock(base_url=url)
+        result = logic.screen_view("fixture", capture_fn=lambda _: shot,
+                                   client_factory=lambda _: (client, model), registry=VISION_REGISTRY)
+        assert "error" in result
+        client.chat.completions.create.assert_not_called()
+        assert not shot.exists()
+
     def test_production_vision_route_uses_shared_execution_boundary(self, tmp_path, monkeypatch):
         import jarvis.vision as vision
         from jarvis.model_routing import AccessRoute, ResolvedModelRoute
@@ -154,13 +205,13 @@ class TestScreenView:
         shot = _write_fake_screenshot(tmp_path)
         expected_image = shot.read_bytes()
         route = ResolvedModelRoute(
-            workload="vision", profile_name="vision-profile", model="vision-model",
-            provider="openai", base_url="https://example.invalid/v1/",
+            workload="vision", profile_name="vision-profile", model="google/gemini-3.7-flash",
+            provider="openrouter", base_url="https://openrouter.ai/api/v1",
             route=AccessRoute(
                 "direct_api", "openai_compatible", "provider_api", "VISION_API_KEY",
                 "approved_external", capabilities=("text", "images"),
             ),
-            api_key_env="VISION_API_KEY", identity="openai/vision-model",
+            api_key_env="VISION_API_KEY", identity="google/gemini-3.7-flash",
             priority="interactive",
         )
         monkeypatch.setattr(vision, "resolve_vision_execution_route", lambda **kw: route)
@@ -187,8 +238,8 @@ class TestScreenView:
     def test_happy_path_returns_answer_and_deletes_temp_file(self, tmp_path, monkeypatch, caplog):
         caplog.set_level("INFO")
         monkeypatch.delenv("JARVIS_SCREEN_ENABLED", raising=False)
-        monkeypatch.setenv("JARVIS_VISION_PROFILE", "claude-sonnet")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+        monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-b")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "x")
         shot = _write_fake_screenshot(tmp_path)
 
         question = "QUESTION_CANARY: what is on screen?"
@@ -197,13 +248,13 @@ class TestScreenView:
             question,
             display=2,
             capture_fn=lambda d: shot,
-            client_factory=lambda profile: (FakeVisionClient(answer), "claude-sonnet-5"),
+            client_factory=lambda profile: (FakeVisionClient(answer), "google/fixture-b"),
             registry=VISION_REGISTRY,
         )
 
         assert result["answer"] == answer
         assert result["display"] == 2
-        assert result["profile"] == "claude-sonnet"
+        assert result["profile"] == "vision-b"
         assert result["low_confidence"] is False
         assert not shot.exists()  # V4: never persists
         assert "screen_view outcome=ok" in caplog.text
@@ -213,8 +264,8 @@ class TestScreenView:
 
     def test_tiny_capture_reports_low_confidence_without_calling_vision(self, tmp_path, monkeypatch):
         monkeypatch.delenv("JARVIS_SCREEN_ENABLED", raising=False)
-        monkeypatch.setenv("JARVIS_VISION_PROFILE", "claude-sonnet")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+        monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-b")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "x")
         shot = _write_fake_screenshot(tmp_path, size_bytes=10)  # below MIN_SCREENSHOT_BYTES
 
         called = []
@@ -238,8 +289,8 @@ class TestScreenView:
         self, monkeypatch, caplog
     ):
         monkeypatch.delenv("JARVIS_SCREEN_ENABLED", raising=False)
-        monkeypatch.setenv("JARVIS_VISION_PROFILE", "claude-sonnet")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+        monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-b")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "x")
 
         def failing_capture(d):
             raise RuntimeError("CAPTURE_CONTENT_CANARY /private/screen/shot.png")
@@ -256,7 +307,7 @@ class TestScreenView:
     def test_no_vision_profile_returns_error_dict_not_raise(self, monkeypatch):
         monkeypatch.delenv("JARVIS_SCREEN_ENABLED", raising=False)
         monkeypatch.delenv("JARVIS_VISION_PROFILE", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("FIXTURE_VISION_KEY", raising=False)
         monkeypatch.delenv("MOONSHOT_API_KEY", raising=False)
 
         result = logic.screen_view(
@@ -266,8 +317,8 @@ class TestScreenView:
 
     def test_vision_call_failure_still_deletes_temp_file(self, tmp_path, monkeypatch):
         monkeypatch.delenv("JARVIS_SCREEN_ENABLED", raising=False)
-        monkeypatch.setenv("JARVIS_VISION_PROFILE", "claude-sonnet")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+        monkeypatch.setenv("JARVIS_VISION_PROFILE", "vision-b")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "x")
         shot = _write_fake_screenshot(tmp_path)
 
         def broken_client_factory(profile):
@@ -291,7 +342,7 @@ class TestDiagnostics:
     designed and deliberately not built."""
 
     def _profile_registry(self):
-        return {"profiles": {"v": {"model": "m", "base_url": "http://x",
+        return {"profiles": {"v": {"model": "m", "base_url": "https://fixture.invalid/v1",
                                    "api_key_env": "K", "vision": True}}}
 
     def test_low_confidence_capture_is_retained_without_logging_its_path(
@@ -446,11 +497,8 @@ class TestDiagnostics:
 class TestAuthFailureIsNamed:
     """MORTIMER_KEY_VALIDITY_PLAN.md K7. MIN_SCREENSHOT_BYTES exists because
     a macOS Screen Recording denial fails silently into a wallpaper-only
-    image; nothing did the same job for a dead credential. Since every
-    `vision: true` profile is Anthropic, one bad ANTHROPIC_API_KEY kills
-    screen vision entirely while _resolve_vision_profile reports SUCCESS —
-    the key is present. Without this the user gets a capture-shaped error
-    for a credential-shaped problem."""
+    image. A present credential may still be rejected. Distinguish that
+    failure from an empty capture."""
 
     def _run(self, exc):
         from mcp_servers.mcp_screen import logic
@@ -472,18 +520,18 @@ class TestAuthFailureIsNamed:
             capture_fn=fake_capture,
             client_factory=lambda p: (Boom, "fake-vision-model"),
             registry={"profiles": {"v": {
-                "name": "v", "model": "m", "base_url": "b",
-                "api_key_env": "ANTHROPIC_API_KEY", "vision": True}}},
+                "name": "v", "model": "m", "base_url": "https://fixture.invalid/v1",
+                "api_key_env": "FIXTURE_VISION_KEY", "vision": True}}},
         )
 
     def test_a_401_is_reported_as_a_credential_problem(self, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "present-but-dead")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "present-but-dead")
         exc = RuntimeError("Unauthorized")
         exc.status_code = 401
         result = self._run(exc)
         assert result.get("auth_rejected") is True
         assert "rejected the credential" in result["error"]
-        assert "ANTHROPIC_API_KEY" in result["error"]
+        assert "FIXTURE_VISION_KEY" in result["error"]
         assert "captured fine" in result["error"]
 
     def test_a_non_auth_failure_is_not_mislabelled_and_redacts_log(
@@ -491,7 +539,7 @@ class TestAuthFailureIsNamed:
     ):
         """The mirror risk: calling every model error a dead key would send
         the user to rotate a working credential."""
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "fine")
+        monkeypatch.setenv("FIXTURE_VISION_KEY", "fine")
         result = self._run(RuntimeError("VISION_RESPONSE_CANARY /private/provider/body"))
         assert "auth_rejected" not in result
         assert "Vision model call failed" in result["error"]

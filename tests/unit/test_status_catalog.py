@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import io
 import json
 import threading
 import urllib.error
+import urllib.request
 from dataclasses import asdict
 
 import pytest
@@ -26,7 +26,8 @@ ANTHROPIC = _ref("anthropic", "anthropic_models", "https://api.anthropic.com/v1/
 OPENROUTER = _ref("openrouter", "openai_models", "https://openrouter.ai/api/v1",
                   "OPENROUTER_API_KEY", ("or-a",))
 MOONSHOT = _ref("moonshot", "openai_models", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY")
-ENV = {"ANTHROPIC_API_KEY": KEY, "OPENROUTER_API_KEY": KEY, "MOONSHOT_API_KEY": KEY,
+THIRD_PARTY = _ref("third-party", "openai_models", "https://models.example/v1", "THIRD_PARTY_KEY")
+ENV = {"THIRD_PARTY_KEY": KEY, "ANTHROPIC_API_KEY": KEY, "OPENROUTER_API_KEY": KEY, "MOONSHOT_API_KEY": KEY,
        "OPENAI_API_KEY": KEY, "SAYGM_API_KEY": KEY}
 
 # Trimmed real OpenRouter item shape (GET /api/v1/models, captured 2026-09-23):
@@ -67,47 +68,69 @@ class FakeHTTP:
 
 
 @pytest.fixture(autouse=True)
-def _clean_cache():
+def _clean_cache(monkeypatch):
+    monkeypatch.delenv("JARVIS_LLM_ACCESS_MODE", raising=False)
     C.clear_cache_for_tests()
     yield
     C.clear_cache_for_tests()
 
 
-def test_anthropic_uses_x_api_key_not_bearer():
-    http = FakeHTTP(default=(200, {"data": [{"id": "claude-opus-5", "display_name": "Claude Opus 5",
-                                             "created_at": "2026-08-01T00:00:00Z"}],
-                                   "has_more": False}))
-    res = C.fetch_catalog(ANTHROPIC, http=http, env=ENV)
-    assert res.ok and res.error_category is None
+@pytest.mark.parametrize("ref", [
+    ANTHROPIC, MOONSHOT,
+    _ref("voice", "openai_models", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    _ref("voice", "openai_models", "https://api.anthropic.com/v1", "OPENAI_API_KEY"),
+    _ref("masked", "openai_models", "https://api.deepseek.com/v1", "OTHER_KEY"),
+    _ref("masked", "anthropic_models", THIRD_PARTY.base_url, "OTHER_KEY"),
+    _ref("kimi", "openai_models", THIRD_PARTY.base_url, "OTHER_KEY"),
+])
+def test_retired_catalog_refused_before_credentials_or_transport(ref):
+    class Sentinel(dict):
+        def get(self, key, default=None):
+            assert key == "JARVIS_LLM_ACCESS_MODE"
+            return default
+
+    http = FakeHTTP()
+    res = C.fetch_catalog(ref, http=http, env=Sentinel())
+    assert not res.ok and res.error_category == "unsupported" and not res.models
+    assert "billing policy" in res.error
+    assert http.calls == []
+
+
+def test_subscription_only_blocks_even_cached_or_explicit_catalogs(monkeypatch):
+    http = FakeHTTP()
+    assert C.fetch_catalog(OPENROUTER, http=http, env=ENV).ok
+    env = {**ENV, "JARVIS_LLM_ACCESS_MODE": "subscription_only"}
+    assert C.fetch_catalog(OPENROUTER, http=http, env=env).error_category == "unsupported"
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "subscription_only")
+    assert C.fetch_catalog(OPENROUTER, force=True, http=http, env=ENV).error_category == "unsupported"
+    from jarvis import saygm
+
+    monkeypatch.setattr(saygm, "fetch_catalog", lambda **kw: pytest.fail("SAYGM contacted"))
+    ref = _ref("saygm", "saygm_catalog", saygm.DEFAULT_BASE_URL, "SAYGM_API_KEY")
+    assert C.fetch_catalog(ref, env=ENV).error_category == "unsupported"
     assert len(http.calls) == 1
-    url, headers = http.calls[0]
-    assert url == "https://api.anthropic.com/v1/models?limit=1000"
-    assert headers["x-api-key"] == KEY
-    assert headers["anthropic-version"] == "2023-06-01"
-    assert "Authorization" not in headers
-    assert not any("bearer" in str(v).lower() for v in headers.values())
-    assert res.models == ({"id": "claude-opus-5", "display_name": "Claude Opus 5",
-                           "created": "2026-08-01T00:00:00Z"},)
-    assert res.source == "anthropic:/v1/models"
 
 
-def test_anthropic_pagination():
-    base = "https://api.anthropic.com/v1/models?limit=1000"
-    http = FakeHTTP({
-        base: (200, {"data": [{"id": "a"}], "has_more": True, "last_id": "a"}),
-        base + "&after_id=a": (200, {"data": [{"id": "b"}], "has_more": True, "last_id": "b"}),
-        base + "&after_id=b": (200, {"data": [{"id": "c"}], "has_more": False, "last_id": "c"}),
-    })
-    res = C.fetch_catalog(ANTHROPIC, http=http, env=ENV)
-    assert [m["id"] for m in res.models] == ["a", "b", "c"]
-    assert len(http.calls) == 3
+def test_default_transport_does_not_follow_redirects(monkeypatch):
+    from unittest.mock import Mock
+
+    opener = Mock()
+    opener.open.side_effect = urllib.error.HTTPError("u", 307, "Redirect", {}, None)
+    factory = Mock(return_value=opener)
+    monkeypatch.setattr(urllib.request, "build_opener", factory)
+    assert C.fetch_catalog(OPENROUTER, env=ENV).error_category == "unreachable"
+    handler, = factory.call_args.args
+    assert isinstance(handler, urllib.request.HTTPRedirectHandler)
+    assert handler.redirect_request(None, None, 307, "", {}, "https://api.openai.com/") is None
+    assert opener.open.call_count == 1
 
 
-def test_anthropic_pagination_is_capped_at_ten_pages():
-    http = FakeHTTP(default=(200, {"data": [{"id": "x"}], "has_more": True, "last_id": "x"}))
-    res = C.fetch_catalog(ANTHROPIC, http=http, env=ENV)
-    assert res.ok
-    assert len(http.calls) == C.MAX_PAGES == 10
+@pytest.mark.parametrize("next_link", ["http://openrouter.ai/models", "https://openrouter.ai:8443/x",
+                                       "https://api.openai.com/v1/models"])
+def test_pagination_rejects_origin_change(next_link):
+    http = FakeHTTP(default=(200, {**OPENROUTER_PAGE, "links": {"next": next_link}}))
+    assert C.fetch_catalog(OPENROUTER, http=http, env=ENV).ok
+    assert len(http.calls) == 1
 
 
 def test_openai_compatible_parse():
@@ -122,10 +145,10 @@ def test_openai_compatible_parse():
     assert res.models[1]["id"] == "openai/gpt-5.1"
     assert res.source == "openrouter:/api/v1/models"
     # A plain OpenAI-shaped item has no name: display_name is None.
-    http2 = FakeHTTP(default=(200, {"object": "list", "data": [{"id": "kimi-k3", "object": "model",
+    http2 = FakeHTTP(default=(200, {"object": "list", "data": [{"id": "third-party-model", "object": "model",
                                                                "created": 1760000000}]}))
-    res2 = C.fetch_catalog(MOONSHOT, http=http2, env=ENV)
-    assert res2.models == ({"id": "kimi-k3", "display_name": None,
+    res2 = C.fetch_catalog(THIRD_PARTY, http=http2, env=ENV)
+    assert res2.models == ({"id": "third-party-model", "display_name": None,
                             "created": "2025-10-09T08:53:20+00:00"},)
 
 
@@ -149,44 +172,26 @@ def test_openai_pagination_is_capped_at_ten_pages():
     assert len(http.calls) == 10
 
 
-def _probe_verdict(code):
-    """What scripts/check_env.py:model_key_probe says for an HTTP status."""
-    from unittest import mock
-
-    from jarvis.keyhealth import _load_probe
-
-    probe = _load_probe()
-
-    def raise_http(req, timeout=None):
-        raise urllib.error.HTTPError(req.full_url, code, "x", {}, io.BytesIO(b""))
-
-    with mock.patch("urllib.request.urlopen", raise_http):
-        return probe("https://api.example.com/v1", KEY, "m")[0]
-
-
 @pytest.mark.parametrize("code,expected", [(401, "rejected"), (402, "unfunded"),
                                            (403, "rejected"), (500, "unreachable")])
-def test_status_mapping_matches_key_probe(code, expected):
+def test_catalog_status_mapping(code, expected):
     res = C.fetch_catalog(OPENROUTER, http=FakeHTTP(default=(code, b"")), env=ENV)
     assert not res.ok
     assert res.error_category == expected
     assert res.models == ()
-    if code != 500:
-        # Auth statuses: the one key probe gives the same verdict (R8).
-        assert _probe_verdict(code) == expected
 
 
 def test_timeout_and_non_json_are_unreachable():
     res = C.fetch_catalog(OPENROUTER, http=FakeHTTP(default=TimeoutError("timed out")), env=ENV)
     assert res.error_category == "unreachable"
     assert "TimeoutError" in res.error
-    res2 = C.fetch_catalog(MOONSHOT, http=FakeHTTP(default=(200, b"<html>")), env=ENV)
+    res2 = C.fetch_catalog(THIRD_PARTY, http=FakeHTTP(default=(200, b"<html>")), env=ENV)
     assert res2.error_category == "unreachable"
 
 
 def test_no_credential_makes_no_request():
     http = FakeHTTP()
-    for ref in (ANTHROPIC, OPENROUTER, MOONSHOT):
+    for ref in (THIRD_PARTY, OPENROUTER):
         res = C.fetch_catalog(ref, http=http, env={})
         assert res.error_category == "no_credential"
         assert res.error == f"{ref.credential_env} is not set"
@@ -242,14 +247,16 @@ def test_one_provider_failure_does_not_stop_others():
         raise ConnectionError("refused")
 
     http = FakeHTTP({
-        "https://api.anthropic.com/v1/models?limit=1000": (200, {"data": [{"id": "claude-opus-5"}]}),
+        "https://models.example/v1/models": (200, {"data": [{"id": "model"}]}),
         "https://openrouter.ai/api/v1/models": boom,
-        "https://api.moonshot.ai/v1/models": (401, b""),
+        "https://second.example/v1/models": (401, b""),
     })
-    out = C.fetch_all([ANTHROPIC, OPENROUTER, MOONSHOT], http=http, env=ENV)
-    assert [r.provider for r in out] == ["anthropic", "openrouter", "moonshot"]
-    assert [r.ok for r in out] == [True, False, False]
-    assert [r.error_category for r in out] == [None, "unreachable", "rejected"]
+    second = _ref("second", "openai_models", "https://second.example/v1", "THIRD_PARTY_KEY")
+    out = C.fetch_all([THIRD_PARTY, OPENROUTER, second, MOONSHOT], http=http, env=ENV)
+    assert [r.provider for r in out] == ["third-party", "openrouter", "second", "moonshot"]
+    assert [r.ok for r in out] == [True, False, False, False]
+    assert [r.error_category for r in out] == [None, "unreachable", "rejected", "unsupported"]
+    assert len(http.calls) == 3
 
 
 def test_fetch_all_total_timeout_reports_timed_out():
@@ -262,7 +269,7 @@ def test_fetch_all_total_timeout_reports_timed_out():
     http = FakeHTTP({"https://openrouter.ai/api/v1/models": slow},
                     default=(200, {"data": [{"id": "ok"}]}))
     try:
-        out = C.fetch_all([ANTHROPIC, OPENROUTER], http=http, env=ENV, total_timeout=0.3)
+        out = C.fetch_all([THIRD_PARTY, OPENROUTER], http=http, env=ENV, total_timeout=0.3)
     finally:
         release.set()
     assert out[0].ok
@@ -324,10 +331,10 @@ def test_compare_sample_is_capped():
 
 def test_cache_and_force():
     http = FakeHTTP(default=(200, {"data": [{"id": "m"}]}))
-    first = C.fetch_catalog(MOONSHOT, http=http, env=ENV)
-    again = C.fetch_catalog(MOONSHOT, http=http, env=ENV)
+    first = C.fetch_catalog(THIRD_PARTY, http=http, env=ENV)
+    again = C.fetch_catalog(THIRD_PARTY, http=http, env=ENV)
     assert again is first and len(http.calls) == 1
-    C.fetch_catalog(MOONSHOT, http=http, env=ENV, force=True)
+    C.fetch_catalog(THIRD_PARTY, http=http, env=ENV, force=True)
     assert len(http.calls) == 2
     # A failure is not cached: the next request tries again.
     bad = FakeHTTP(default=(500, b""))
@@ -340,9 +347,9 @@ def test_cache_expires(monkeypatch):
     http = FakeHTTP(default=(200, {"data": [{"id": "m"}]}))
     clock = [1000.0]
     monkeypatch.setattr(C.time, "monotonic", lambda: clock[0])
-    C.fetch_catalog(MOONSHOT, http=http, env=ENV)
+    C.fetch_catalog(THIRD_PARTY, http=http, env=ENV)
     clock[0] += C.CACHE_TTL_S + 1
-    C.fetch_catalog(MOONSHOT, http=http, env=ENV)
+    C.fetch_catalog(THIRD_PARTY, http=http, env=ENV)
     assert len(http.calls) == 2
 
 
@@ -350,14 +357,14 @@ def test_error_text_never_contains_key():
     def echo_key(url):
         raise OSError(f"proxy said: Authorization: Bearer {KEY} x-api-key={KEY} {KEY}")
 
-    for ref in (ANTHROPIC, OPENROUTER):
+    for ref in (THIRD_PARTY, OPENROUTER):
         res = C.fetch_catalog(ref, http=FakeHTTP(default=echo_key), env=ENV)
         blob = json.dumps(asdict(res))
         assert KEY not in blob
         assert "FIXTURE-SECRET" not in blob
         assert len(res.error) <= 200
     for code in (401, 402, 403, 500):
-        res = C.fetch_catalog(MOONSHOT, http=FakeHTTP(default=(code, KEY.encode())), env=ENV)
+        res = C.fetch_catalog(THIRD_PARTY, http=FakeHTTP(default=(code, KEY.encode())), env=ENV)
         assert KEY not in json.dumps(asdict(res))
 
 
@@ -372,6 +379,7 @@ def test_every_configured_provider_gets_an_adapter_or_an_explicit_result(monkeyp
     explicit unsupported/not_configured result."""
     from jarvis import saygm
 
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     refs = _real_refs()
     env = {r.credential_env: KEY for r in refs if r.credential_env}
     saygm_calls = []
@@ -387,7 +395,10 @@ def test_every_configured_provider_gets_an_adapter_or_an_explicit_result(monkeyp
         http = FakeHTTP(default=(200, {"data": [{"id": "m"}]}))
         res = C.fetch_catalog(ref, http=http, env=env, force=True)
         assert res.provider == ref.id
-        if ref.adapter in ("anthropic_models", "openai_models"):
+        if ref.id in {"anthropic", "moonshot", "voice", "openai", "deepseek"}:
+            assert not res.ok and res.error_category == "unsupported", ref
+            assert http.calls == []
+        elif ref.adapter == "openai_models":
             assert res.ok, ref
             assert http.calls and http.calls[0][0].startswith(ref.base_url.rstrip("/")), ref
         elif ref.adapter == "saygm_catalog":
@@ -406,12 +417,15 @@ def test_every_configured_provider_gets_an_adapter_or_an_explicit_result(monkeyp
 
 
 def test_catalog_status_payload_and_unknown_provider():
-    http = FakeHTTP(default=(200, {"data": [{"id": "claude-opus-5"}]}))
+    http = FakeHTTP(default=(200, OPENROUTER_PAGE))
     access = {"routes": {"local": {}}}
-    out = C.catalog_status("all", registry=REGISTRY, access=access, env=ENV, http=http)
+    out = C.catalog_status("all", force=True, registry=REGISTRY, access=access, env=ENV, http=http)
     assert out["ok"] and out["source"] == "catalog"
     assert [r["provider"] for r in out["results"]] == ["anthropic", "local", "openrouter", "voice"]
-    assert out["comparison"]["anthropic"]["configured_available"] == ["claude-opus"]
+    assert set(out["comparison"]) == {"openrouter"}
+    assert out["comparison"]["openrouter"]["configured_available"] == ["or-grok"]
+    assert out["results"][0]["error_category"] == out["results"][-1]["error_category"] == "unsupported"
+    assert len(http.calls) == 1
     one = C.catalog_status("openrouter", registry=REGISTRY, access=access, env=ENV, http=http)
     assert [r["provider"] for r in one["results"]] == ["openrouter"]
     assert C.catalog_status("nope", registry=REGISTRY, access=access, env=ENV, http=http) == {
@@ -436,5 +450,5 @@ def test_published_prices_ride_in_facts_not_in_the_model_entries():
     assert set(C.as_payload(res)) == {"provider", "ok", "fetched_at", "source", "models",
                                       "error_category", "error"}
     # Nothing published, nothing carried.
-    http2 = FakeHTTP(default=(200, {"data": [{"id": "kimi-k3", "created": 1760000000}]}))
-    assert C.fetch_catalog(MOONSHOT, http=http2, env=ENV).facts == {}
+    http2 = FakeHTTP(default=(200, {"data": [{"id": "third-party-model", "created": 1760000000}]}))
+    assert C.fetch_catalog(THIRD_PARTY, http=http2, env=ENV).facts == {}

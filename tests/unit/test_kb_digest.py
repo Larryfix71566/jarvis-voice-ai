@@ -130,8 +130,8 @@ class TestNormalWrite:
         client = _FakeAsyncClient(content="A private session digest.")
         resolved = ResolvedModelRoute(
             workload="background", profile_name="test", model="model",
-            provider="anthropic", base_url="https://api.anthropic.com/v1/",
-            identity="anthropic/model",
+            provider="saygm", base_url="https://fixture.invalid/v1/",
+            identity="fixture_gateway/model",
             route=AccessRoute(
                 "saygm", "saygm_gateway", "saygm_credit", None, "confidential",
                 capabilities=("text",),

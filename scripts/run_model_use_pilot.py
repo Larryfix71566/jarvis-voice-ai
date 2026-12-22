@@ -225,7 +225,7 @@ def compare_receipts(baseline: dict, candidate: dict) -> dict:
 
 
 async def run_pilot(*, mode: str = "dry", group: str = "research", profile: str | None = None,
-                    route: str = "direct_api", repetitions: int = 1, max_calls: int = 12,
+                    route: str = "subscription", repetitions: int = 1, max_calls: int = 12,
                     deadline_s: float = 180, timeout_s: float = 45,
                     max_output_tokens: int | None = 1024, max_input_bytes: int = 16384,
                     max_spend_usd: float | None = None, policy_path: Path | None = None,
@@ -417,7 +417,7 @@ def main(argv=None) -> int:
     parser.add_argument("--mode", choices=("dry", "offline", "live"), default="dry")
     parser.add_argument("--group", choices=("research", "memory", "development"), default="research")
     parser.add_argument("--profile")
-    parser.add_argument("--route", choices=("direct_api", "subscription", "codex_subscription", "saygm", "local"), default="direct_api")
+    parser.add_argument("--route", choices=("direct_api", "subscription", "codex_subscription", "saygm", "local"), default="subscription")
     parser.add_argument("--repetitions", type=int, default=1)
     parser.add_argument("--max-calls", type=int, default=12)
     parser.add_argument("--deadline-s", type=float, default=180)

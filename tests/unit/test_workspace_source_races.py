@@ -51,11 +51,13 @@ def test_actual_app_worker_preserves_stable_host_parent(bridge,monkeypatch):
     from jarvis.agents.workspace import AppWorkspace
     from jarvis.model_routing import AccessRoute,ResolvedModelRoute
     monkeypatch.setenv('JARVIS_MODEL_ROUTING_ENABLED','1')
-    monkeypatch.setenv('ANTHROPIC_API_KEY','synthetic-unused-key')
+    monkeypatch.setenv('OPENROUTER_API_KEY','synthetic-unused-key')
+    monkeypatch.setenv('JARVIS_MODEL_ROUTE_APP_BUILDER','direct_api')
     monkeypatch.setenv('JARVIS_MODEL_PREFERENCES_ENABLED','0')
-    selected=ResolvedModelRoute('app_builder','claude-opus','fixture-model','openai','',
-        AccessRoute('direct_api','openai_compatible','provider_api',None,'approved_external',capabilities=('text','tools')),
-        None,'openai/fixture-model','interactive')
+    selected=ResolvedModelRoute('app_builder','or-grok-4.6','fixture-model','fixture_gateway','https://fixture.invalid/v1',
+        AccessRoute('direct_api','openai_compatible','provider_api',None,'approved_external',
+                    base_url='https://fixture.invalid/v1',capabilities=('text','tools')),
+        None,'fixture_gateway/fixture-model','interactive')
     monkeypatch.setattr(ua,'resolve_model_route_checked',lambda *args,**kwargs:selected)
     workspace=AppWorkspace('public-fixture',github_client=SimpleNamespace(token='synthetic-unused'))
     monkeypatch.setattr(bridge.admin,'AppWorkspace',lambda app:workspace)
@@ -70,7 +72,7 @@ def test_actual_app_worker_preserves_stable_host_parent(bridge,monkeypatch):
         return agent
     monkeypatch.setattr(bridge.admin,'_make_appbuild_agent',make)
     with user_id_scope(bridge.owner):
-        bridge.admin._run_appbuild_agent('public-fixture','public goal','claude-opus',run_id=bridge.parent,
+        bridge.admin._run_appbuild_agent('public-fixture','public goal','or-grok-4.6',run_id=bridge.parent,
             data_policy=DataPolicy('approved_external','synthetic-input'))
     print('ACTUAL_APP_WORKER_PARENT',seen,'EXPECTED',bridge.parent)
     assert seen==[(bridge.parent,bridge.parent)]

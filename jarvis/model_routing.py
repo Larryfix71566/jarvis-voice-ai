@@ -96,12 +96,10 @@ def _resolve_model_profile(registry: dict[str, Any], requested: str, *,
             and requested in {"claude-haiku", "claude-haiku-4-5"}):
         return {
             "name": "claude-haiku",
-            "label": "Claude Haiku 4.5 — voice supervisor (direct API)",
+            "label": "Claude Haiku 4.5 — voice supervisor (subscription)",
             "provider": "anthropic",
             "model": "claude-haiku-4-5",
             "identity": "anthropic/claude-haiku-4-5",
-            "base_url": "https://api.anthropic.com/v1/",
-            "api_key_env": "ANTHROPIC_API_KEY",
             "temperature": None,
             "tier": "economy",
         }
@@ -161,7 +159,8 @@ def inspect_route_choice(workload: str, profile_name: str, route_name: str,
     route = _route_for_profile(
         profile, route_name, (access.get("routes") or {})
     )
-    return policy, profile, route
+    _check_api_profile(profile, route)
+    return policy, profile, _workload_route(policy, route)
 
 
 @dataclass(frozen=True)
@@ -558,6 +557,37 @@ def _route_for_profile(profile: dict[str, Any], route_name: str,
     )
 
 
+def _workload_route(policy: WorkloadPolicy, route: AccessRoute) -> AccessRoute:
+    """Keep text-only requests on the text adapter and require receipts for tools."""
+    if route.name not in _NATIVE_ROUTE_URLS:
+        return route
+    return replace(route, capabilities=tuple(
+        capability for capability in route.capabilities
+        if capability in policy.required_capabilities))
+
+
+def _check_api_profile(profile: dict[str, Any], route: AccessRoute,
+                       model: str | None = None, *, owner: str | None = None) -> None:
+    """Check both the selected model and any catalog binding before credentials."""
+    if route.name not in {"direct_api", "saygm"}:
+        return
+    from jarvis.provider_access import ProviderAccessError, require_not_retired, require_route_access
+
+    try:
+        if route.name == "saygm":
+            # The gateway is the transport, not necessarily the model vendor.
+            require_not_retired(provider=profile.get("provider"), model=profile.get("model"))
+            require_not_retired(provider=owner)
+        require_route_access(
+            route.name, resolved=True, base_url=route.base_url,
+            provider="saygm" if route.name == "saygm" else profile.get("provider"),
+            model=model or profile.get("model"), identity=profile.get("identity"),
+            upstream=route.upstream_provider,
+        )
+    except ProviderAccessError as exc:
+        raise ModelRouteError(str(exc)) from None
+
+
 def _bind_saygm_model(profile: dict[str, Any], route: AccessRoute,
                       catalog_model: Any) -> tuple[AccessRoute, str]:
     from jarvis.saygm import SayGMError, SayGMModel, confidential_model
@@ -581,6 +611,7 @@ def _bind_saygm_model(profile: dict[str, Any], route: AccessRoute,
         capabilities=tuple(capability for capability in route.capabilities
                            if capability in catalog_model.capabilities),
     )
+    _check_api_profile(profile, bound, catalog_model.model, owner=catalog_model.owned_by)
     return bound, catalog_model.model
 
 
@@ -609,6 +640,7 @@ def verify_saygm_route_choice(profile: dict[str, Any], route: AccessRoute, *,
         base_url = validate_endpoint(str(route.base_url or ""), route.credential_env)
     except SayGMError as exc:
         raise ModelRouteError(str(exc)) from exc
+    _check_api_profile(profile, route)
     env = environ if environ is not None else os.environ
     if not route.credential_env or not env.get(route.credential_env):
         raise ModelRouteError(
@@ -692,6 +724,7 @@ def describe_route_choice(workload: str, profile_name: str, route_name: str, *,
             result["capabilities"] = []
             result["reason"] = "Exact model and capabilities require catalog verification"
             return result
+        _assert_policy_route(policy, route)
         if (route.adapter in {"subscription_runtime", "codex_subscription_runtime"}
                 and "tools" in route.capabilities):
             result.update({
@@ -700,7 +733,6 @@ def describe_route_choice(workload: str, profile_name: str, route_name: str, *,
                 "capabilities": [],
             })
             return result
-        _assert_policy_route(policy, route)
         result.update({"compatible": True, "status": "configured", "reason": None})
     except ModelRouteError as exc:
         result.update({"status": "incompatible", "reason": str(exc)})
@@ -743,7 +775,9 @@ def _resolved_route(policy: WorkloadPolicy, profile: dict[str, Any], route: Acce
         route, model = _bind_saygm_model(profile, route, saygm_model)
     if route.name == "saygm" and model is None and policy.privacy != "local_only":
         raise ModelRouteError("SAYGM catalog verification is required before execution")
+    route = _workload_route(policy, route)
     _assert_policy_route(policy, route)
+    _check_api_profile(profile, route, model)
     if route.credential_env and not env.get(route.credential_env):
         raise ModelRouteError(
             f"route {route.name!r} for workload {policy.workload!r} requires {route.credential_env}")
@@ -796,11 +830,23 @@ def available_routes(profile: dict[str, Any],
         applicable = []
         for name in sorted(names):
             try:
-                _route_for_profile(profile, name, route_catalog)
+                route = _route_for_profile(profile, name, route_catalog)
+                _check_api_profile(profile, route)
             except ModelRouteError:
                 continue
             applicable.append(name)
         return applicable
+    # Historical callers can ask for just the names, without supplying
+    # endpoint definitions. A retired profile still cannot offer an API.
+    from jarvis.provider_access import ProviderAccessError, require_not_retired, subscription_only
+    try:
+        require_not_retired(provider=profile.get("provider"), base_url=profile.get("base_url"),
+                            model=profile.get("model"))
+        require_not_retired(model=profile.get("identity"))
+        if subscription_only():
+            names.difference_update({"direct_api", "saygm"})
+    except ProviderAccessError:
+        names.difference_update({"direct_api", "saygm"})
     return sorted(names)
 
 
@@ -838,7 +884,9 @@ def _validate_client_endpoint(resolved: ResolvedModelRoute) -> None:
     from jarvis.provider_access import ProviderAccessError, require_route_access
     try:
         require_route_access(route.name, provider=resolved.provider,
-                             base_url=resolved.base_url, resolved=True)
+                             base_url=resolved.base_url, model=resolved.model,
+                             identity=resolved.identity, upstream=route.upstream_provider,
+                             resolved=True)
     except ProviderAccessError as exc:
         raise ModelRouteError(str(exc)) from None
 
