@@ -885,6 +885,7 @@ class _CardProcessBridge:
         os.chmod(self.directory, 0o700)
         self.sequence = 0
         self.process = None
+        self.fenced = False
         try:
             private = ec.generate_private_key(ec.SECP256R1())
             public = private.public_key().public_bytes(serialization.Encoding.X962,
@@ -933,7 +934,31 @@ class _CardProcessBridge:
         if control is not None:
             _card_mail_write(self.directory/f'{self.sequence}.control',control.encode())
         _card_mail_write(self.directory/f'{self.sequence}.request',request)
-        return _card_mail_read(self.directory/f'{self.sequence}.response',process=self.process)
+        response = _card_mail_read(self.directory/f'{self.sequence}.response',process=self.process)
+        # The child publishes its observation before the response.
+        observation = json.loads((self.directory/f'{self.sequence}.observation').read_bytes())
+        self.fenced = self.fenced or observation['fenced']
+        return response
+
+    def _await_teardown(self, timeout=5):
+        """Return the child's teardown receipt, or None after a fenced v4 reap.
+
+        A fenced v4 child closes its authority channel, and the owner then sends
+        TERM at once and KILL 250 ms later. The child may be gone before it is
+        asked to stop, so it cannot be required to write 'closed'. The owner is
+        the witness instead: it exits only after confirming the child's reap,
+        and reports the lost channel with a nonzero status. An unfenced child
+        must always confirm its own teardown.
+        """
+        if self.protocol_version == '4' and self.fenced:
+            try:
+                status = self.process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError('fenced card owner did not confirm child reap') from None
+            if status <= 0:
+                raise RuntimeError(f'fenced card owner exited with status {status}')
+            return None
+        return _card_mail_read(self.directory/'closed', timeout=timeout)
 
     def close(self):
         teardown_failure = None
@@ -944,7 +969,7 @@ class _CardProcessBridge:
                 _card_mail_write(self.directory/f'{self.sequence+1}.request', b'fixture-stop')
                 if (self.directory/'ready').exists():
                     try:
-                        closed = _card_mail_read(self.directory/'closed', timeout=5)
+                        closed = self._await_teardown()
                         if self.protocol_version == '3':
                             self.teardown_receipt = json.loads(closed)
                     except RuntimeError as error:
@@ -3058,6 +3083,31 @@ class PhoneCardReviewProcessTests(unittest.TestCase):
                 status=self.call(bridge,'session.status',{})
                 self.assertEqual(status['status'],'unavailable' if terminal else 'ok')
                 self.assertEqual(self.call(bridge,'results.pin',target,'combined'),result)
+
+    def test_fenced_card_teardown_accepts_owner_reap_after_child_is_killed(self):
+        # The registered cleanup calls close() only after the owner's TERM/KILL
+        # window has certainly ended. A teardown error there fails this test.
+        bridge=self.bridge();target=self.target(self.view(bridge))
+        self.call(bridge,'results.pin',target,'killed',control='publication-reentry-change')
+        self.assertTrue(bridge.fenced)
+        self.assertGreater(bridge.process.wait(timeout=5),0)
+        self.assertFalse((bridge.directory/'closed').exists())
+
+    def test_card_teardown_still_requires_confirmation(self):
+        def waiting(**_):raise subprocess.TimeoutExpired('owner',.02)
+        for version,fenced,wait,message in (
+                ('4',False,lambda **_:24,'mailbox timed out'),
+                ('3',True,lambda **_:24,'mailbox timed out'),
+                ('4',True,waiting,'did not confirm child reap'),
+                ('4',True,lambda **_:0,'exited with status 0'),
+                ('4',True,lambda **_:-9,'exited with status -9')):
+            with self.subTest(version=version,fenced=fenced,message=message):
+                with tempfile.TemporaryDirectory() as directory:
+                    bridge=object.__new__(_CardProcessBridge)
+                    bridge.protocol_version,bridge.fenced=version,fenced
+                    bridge.directory=pathlib.Path(directory);bridge.process=SimpleNamespace(wait=wait)
+                    with self.assertRaisesRegex(RuntimeError,message):
+                        bridge._await_teardown(timeout=.02)
 
 
 def _connection_fixture_host(database, device="d-channel", grant="g-channel"):
