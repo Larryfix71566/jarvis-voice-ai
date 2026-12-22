@@ -2,7 +2,7 @@
 date: 2026-12-22
 system: claude
 rows: [WS-05, WS-40, WS-21, WS-17]
-prs: []
+prs: [567]
 ---
 
 # Two-part requests stop failing; results open on the external monitor

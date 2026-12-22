@@ -538,6 +538,7 @@ final class WorkspaceStore {
         unreadIDs.remove(id)
         updatedIDs.remove(id)
         if arrivalNoticeID == id { arrivalNoticeID = nil }
+        inventoryRevision += 1
     }
 
     /// A stage reports whether it shows the conversation thread.
