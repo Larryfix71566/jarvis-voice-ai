@@ -403,6 +403,89 @@ def test_host_tally_requires_both_test_bundles(tmp_path, phone):
     assert (result.returncode == 0) == phone
 
 
+HEARING_CASE = ("Test Case '-[JarvisKitTests.NativeAudioTransportTests testSyntheticHearingLoopback]'"
+                " passed (13.022 seconds).")
+HEARING_EVENTS = "PASS ready public private revoked typed"
+JARVISKIT_TALLY = ("Test Suite 'JarvisKitTests.xctest' passed at 00:00.\n"
+                   " Executed 278 tests, with 0 failures (0 unexpected)")
+
+
+def _jarviskit_harness(tmp_path):
+    """The real gate and hearing_suite function, with a stand-in for the harness's Python."""
+    script, env, _ = _swift_gate_harness(tmp_path)
+    source = SCRIPT.read_text()
+    suite = "hearing_suite() {" + source.split("  hearing_suite() {", 1)[1].split("  swift_gate() {", 1)[0]
+    python = tmp_path / "bin/python"
+    python.write_text('#!/bin/sh\nenv > "$FIXTURE_DIR/child-env"\npwd > "$FIXTURE_DIR/child-cwd"\n'
+                      'printf "%s\\n" "$@" > "$FIXTURE_DIR/child-args"\ncat "$FIXTURE_DIR/tally"\n'
+                      'exit "$(cat "$FIXTURE_DIR/status")"\n')
+    python.chmod(0o700)
+    setup = (f'CLEAN_ENV=(env -i PATH=/usr/bin:/bin FIXTURE_DIR="{tmp_path}")\n'
+             f'PY="{python}"; OWNER=owner; RUN="{tmp_path}"; HEARING_ASSETS=/fixture/hearing\n')
+    text = script.read_text().replace("swift_gate package native", "swift_gate macos/JarvisKit jarviskit")
+    script.write_text(text.replace("swift_gate() {", setup + suite + "swift_gate() {", 1))
+    (tmp_path / "status").write_text("0")
+    return script, env
+
+
+@pytest.mark.parametrize("lines,status,accepted", [
+    ([HEARING_CASE, JARVISKIT_TALLY, HEARING_EVENTS], 0, True),
+    ([HEARING_CASE, JARVISKIT_TALLY, HEARING_EVENTS], 1, False),
+    ([JARVISKIT_TALLY, HEARING_EVENTS], 0, False),
+    ([HEARING_CASE, JARVISKIT_TALLY], 0, False),
+    ([HEARING_CASE, HEARING_EVENTS], 0, False),
+    ([HEARING_CASE, HEARING_CASE, JARVISKIT_TALLY, HEARING_EVENTS], 0, False),
+    ([HEARING_CASE, JARVISKIT_TALLY, "PASS ready public private revoked"], 0, False),
+    ([HEARING_CASE.replace(" passed ", " skipped "), JARVISKIT_TALLY, HEARING_EVENTS], 0, False),
+    ([HEARING_CASE, JARVISKIT_TALLY.replace("with 0", "with 1 test skipped and 0"), HEARING_EVENTS], 0, False),
+    ([HEARING_CASE, "Test Case 'other' skipped (0.001 seconds).", JARVISKIT_TALLY, HEARING_EVENTS], 0, False),
+])
+def test_jarviskit_requires_the_completed_hearing_loopback(tmp_path, lines, status, accepted):
+    script, env = _jarviskit_harness(tmp_path)
+    (tmp_path / "tally").write_text("\n".join(lines) + "\n")
+    (tmp_path / "status").write_text(str(status))
+    result = subprocess.run([BASH, str(script)], env=env, capture_output=True, text=True, timeout=10)
+    assert ("AFTER_GATE" in result.stdout) is accepted, result.stdout + result.stderr
+    assert (result.returncode == 0) is accepted
+
+
+def test_hearing_suite_runs_all_of_jarviskit_without_ambient_settings(tmp_path):
+    script, env = _jarviskit_harness(tmp_path)
+    (tmp_path / "tally").write_text("\n".join([HEARING_CASE, JARVISKIT_TALLY, HEARING_EVENTS]) + "\n")
+    env.update(DEEPGRAM_API_KEY="never-inherit", JARVIS_STT_PROVIDER="never-inherit",
+               HEARING_TEST_ASSETS="never-inherit")
+    result = subprocess.run([BASH, str(script)], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    child = (tmp_path / "child-env").read_text()
+    assert "never-inherit" not in child and "JARVIS_STT_PROVIDER" not in child
+    assert f"JARVIS_VAULT_PATH={tmp_path}/unavailable.vault" in child
+    assert (tmp_path / "child-args").read_text().split() == [
+        "-B", "-m", "tests.evals.local_hearing_loopback", "/fixture/hearing", "--suite"]
+    assert (tmp_path / "child-cwd").read_text().strip() == str(tmp_path)
+
+
+@pytest.mark.parametrize("case,accepted", [
+    ("unset", False), ("relative", False), ("missing", False), ("no-python", False), ("complete", True)])
+def test_hearing_assets_are_checked_before_any_build(tmp_path, case, accepted):
+    source = SCRIPT.read_text()
+    check = source.split('  HEARING_ASSETS="${HEARING_TEST_ASSETS:-}"\n', 1)[1].split("  # A unique directory", 1)[0]
+    assets = tmp_path / "assets"
+    if case in ("no-python", "complete"):
+        (assets / "nano").mkdir(parents=True)
+    if case == "complete":
+        (assets / "nano-env/bin").mkdir(parents=True)
+        (assets / "nano-env/bin/python").write_text("#!/bin/sh\n")
+        (assets / "nano-env/bin/python").chmod(0o700)
+    env = {"PATH": "/usr/bin:/bin"}
+    if case != "unset":
+        env["HEARING_TEST_ASSETS"] = "assets" if case == "relative" else str(assets)
+    script = tmp_path / "check.sh"
+    script.write_text('set -uo pipefail\ndie() { echo "STOPPED: $*"; exit 1; }\n'
+                      'HEARING_ASSETS="${HEARING_TEST_ASSETS:-}"\n' + check + "echo READY\n")
+    result = subprocess.run([BASH, str(script)], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=5)
+    assert (result.returncode == 0 and "READY" in result.stdout) is accepted, result.stdout
+
+
 def test_competing_deployment_refused_before_git_or_shared_log(tmp_path):
     home = tmp_path / "home"
     home.mkdir()

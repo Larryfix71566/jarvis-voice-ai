@@ -4,6 +4,8 @@
 #   RUN_LIVE=1 bash scripts/deploy_main.sh             fresh verification
 # Read scripts/deploy_verify.py for live prerequisites. Confirm subscription
 # identity and disable overages first. No ambient credentials go to tests.
+# Set HEARING_TEST_ASSETS to the absolute directory of pinned hearing assets
+# (services/mortimer-hearing/README.md). JarvisKit's hearing case needs them.
 # --reuse-verification is retired. Old logs do not prove complete coverage.
 #   bash scripts/deploy_main.sh --install-held --approval-receipt FILE
 #   bash scripts/deploy_main.sh --restore-local SNAPSHOT costs,vault
@@ -434,6 +436,11 @@ PY_HELD
 
   # ---------------------------------------------------------------- A. verify
   say "A. verify $SHORT in a throwaway worktree (no production change)"
+  # Test-only assets. Check them before the long build. The bot and app never
+  # read this variable, and the worker verifies every pinned file itself.
+  HEARING_ASSETS="${HEARING_TEST_ASSETS:-}"
+  case "$HEARING_ASSETS" in /*) ;; *) die "set HEARING_TEST_ASSETS to the absolute path of the pinned hearing assets";; esac
+  [ -d "$HEARING_ASSETS/nano" ] && [ -x "$HEARING_ASSETS/nano-env/bin/python" ] || die "hearing assets incomplete: $HEARING_ASSETS"
   # A unique directory also isolates retries from older, unlocked runners.
   # Never remove an existing worktree as part of acquiring a new one.
   ROOT=$(cd "$RBROOT" && pwd -P) || die "rollback root unavailable"
@@ -459,12 +466,20 @@ PY_HELD
   IMP=$(cd "$V" && "${CLEAN_ENV[@]}" "$PY" -c 'import jarvis,os;print(os.path.realpath(os.path.dirname(jarvis.__file__)))')
   case "$IMP" in "$V"/*) echo "python imports jarvis from the worktree: ok ($IMP)";; *) die "python imported jarvis from $IMP, not $V";; esac
 
+  hearing_suite() {  # the complete JarvisKit suite, with the real loopback server behind it
+    (cd "$V" && "${CLEAN_ENV[@]}" PHONE_REMOTE_AUTHORITY_PYTHON="$PY" PHONE_REMOTE_AUTHORITY_TEST_ROOT="$V" \
+      PHONE_REMOTE_AUTHORITY_OWNER_BIN="$OWNER" JARVIS_VAULT_PATH="$RUN/unavailable.vault" \
+      JARVIS_DB_PATH="$RUN/hearing.db" JARVIS_COSTS_DB="$RUN/hearing-costs.db" \
+      "$PY" -B -m tests.evals.local_hearing_loopback "$HEARING_ASSETS" --suite)
+  }
+
   swift_gate() {  # $1 package dir, $2 label -- capture once, judge the suite's own final tally
     local out final status=0
     # Write diagnostics as they arrive: a stalled/killed XCTest must not keep
     # its only evidence in a command-substitution buffer. A prior passing
     # subsuite tally never authorizes a failed or interrupted Swift process.
-    (cd "$V/$1" && swift test) > "$LOGD/deploy-$2-$TS.txt" 2>&1 || status=$?
+    if [ "$2" = jarviskit ]; then hearing_suite; else (cd "$V/$1" && swift test); fi \
+      > "$LOGD/deploy-$2-$TS.txt" 2>&1 || status=$?
     out=$(cat "$LOGD/deploy-$2-$TS.txt") || die "$2 log unavailable"
     [ "$status" -eq 0 ] || die "$2 suite failed (exit $status; see deploy-$2-$TS.txt)"
     # No `echo | grep -q` under pipefail: grep -q exits at its first match and the
@@ -489,6 +504,14 @@ PY_HELD
       grep -A1 -E "^Test Suite '$suite(Package)?Tests[.]xctest' passed" <<< "$out" \
         | grep -E 'Executed [1-9][0-9]* tests?, with 0 failures' >/dev/null || die "$suite tally missing"
     done
+    if [ "$2" = jarviskit ]; then
+      # A tally cannot show that the hearing case ran. Require its own result
+      # and the server's record of all five events, each exactly once.
+      local hearing_case hearing_events
+      hearing_case=$(grep -cE "^Test Case '-\[JarvisKitTests[.]NativeAudioTransportTests testSyntheticHearingLoopback\]' passed " <<< "$out")
+      hearing_events=$(grep -cxF 'PASS ready public private revoked typed' <<< "$out")
+      [ "$hearing_case" = 1 ] && [ "$hearing_events" = 1 ] || die "jarviskit hearing loopback did not complete"
+    fi
   }
   echo "JarvisKit:";    swift_gate macos/JarvisKit jarviskit
   echo "MortimerHost:"; swift_gate macos/MortimerHost mortimerhost
