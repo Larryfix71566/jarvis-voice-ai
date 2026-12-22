@@ -1,8 +1,8 @@
 ---
 date: 2026-12-21
 system: claude
-rows: [WS-17, WS-44]
-prs: []
+rows: [WS-17, WS-40, WS-44]
+prs: [560]
 ---
 
 # Run the real hearing loopback inside the release's JarvisKit suite
@@ -14,6 +14,7 @@ Under #558 and CX-42, this branch starts from `next` at `972826ab`. It repairs t
 - **Hearing case.** The JarvisKit gate skipped `testSyntheticHearingLoopback` because nothing supplied its server or fixtures, then correctly refused the release. `tests/evals/local_hearing_loopback.py --suite` now runs the complete JarvisKit suite against its real loopback server. The deployment uses that mode with the same clean environment.
 - **Stricter gate.** Every existing check stays. JarvisKit must also show exactly one pass of the hearing case and exactly one record of all five events (ready, public, private, revoked, typed).
 - **Assets.** The operator sets `HEARING_TEST_ASSETS`. A missing or incomplete directory stops the release before any build. The worker still checks each pinned digest and package version.
+- **Roadmap line.** WS-40's `Where` on `next` gets the same correction #559 made on `main`. Without it, the roadmap check fails every PR into `next` since #553 merged.
 - **Supervisor fixture.** Its synthetic settings select local hearing, so an empty Deepgram key is valid there. It never starts hearing. The runtime default is still Deepgram and still requires a key.
 
 ## Evidence
