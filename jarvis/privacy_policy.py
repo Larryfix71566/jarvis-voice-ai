@@ -45,7 +45,11 @@ def strictest(*policies: DataPolicy) -> DataPolicy:
 
 
 def assert_route_allowed(route: AccessRoute, policy: DataPolicy) -> None:
-    """Raise before transmission if the route cannot carry the source policy."""
+    """Raise before transmission if the route cannot carry the source policy.
+
+    route_privacy_ceiling: the Claude subscription carries every level
+    (Larry, 2026-12-22); account details are held back separately.
+    """
     if not route_carries(route, policy.level):
         raise ModelRouteError(
             f"route {route.name!r} provides {route.privacy!r}, "

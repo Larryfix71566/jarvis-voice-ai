@@ -257,6 +257,66 @@ def detect_credential(text: str) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Personal account questions and redaction (Larry, 2026-12-22: "only personal
+# financial questions should be kept local. Meaning anything related to
+# account numbers or the like").
+# --------------------------------------------------------------------------
+
+#: What replaces an account number or credential literal inside tool output or
+#: remembered facts before they are sent.
+ACCOUNT_DETAIL_PLACEHOLDER = "[account detail kept on this Mac]"
+
+_SSN_RE = re.compile(r"(?<![\w-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\w-])")
+_OWN = r"\b(?:my|our)\s+(?:[\w'’-]+\s+){0,3}?"
+_ACCOUNT_KIND = (r"(?:bank|checking|savings|brokerage|investment|retirement|credit\s+card|"
+                 r"debit\s+card|401\s?\(?k\)?|ira|mortgage|loan)")
+# Questions about HIS accounts carry no digits, so detect_financial misses
+# them. All of them need "my"/"our": "what is a routing number" is general
+# knowledge and stays an ordinary question.
+_PERSONAL_ACCOUNT_RES = (
+    re.compile(rf"(?i){_OWN}(?:account|routing|card|iban|social\s+security|ssn|tax\s+id)\s+numbers?\b"),
+    re.compile(r"(?i)\b(?:my|our)\s+(?:ssn|social\s+security\s+number|credit\s+score|net\s+worth|"
+               r"(?:account|bank)\s+(?:balances?|statements?|transactions?))\b"),
+    re.compile(rf"(?i){_OWN}{_ACCOUNT_KIND}\s+(?:accounts?|balances?|statements?|transactions?|payments?)\b"),
+    re.compile(rf"(?i)\bhow\s+much\b.{{0,40}}\b(?:in|on)\s+(?:my|our)\s+(?:[\w'’-]+\s+){{0,2}}?"
+               rf"(?:{_ACCOUNT_KIND}|accounts?)\b"),
+)
+
+
+def detect_personal_account(text: str) -> bool:
+    """True when `text` holds, or asks about, the user's own account details.
+
+    Covers detect_financial's values (including a balance), credential
+    literals, a Social Security number, and digit-free questions such as
+    "what's my checking balance". Never returns or logs the match.
+    """
+    if not guard_enabled() or not isinstance(text, str) or not text:
+        return False
+    return (detect_financial(text) is not None or detect_credential(text)
+            or _SSN_RE.search(text) is not None
+            or any(pattern.search(text) for pattern in _PERSONAL_ACCOUNT_RES))
+
+
+def redact_account_details(text: str) -> str:
+    """`text` with account numbers and credential literals replaced.
+
+    For material the user did not type himself (a tool result, a remembered
+    fact), where refusing the whole turn would lose the rest of the answer.
+    Money amounts are left alone: they are not account identifiers.
+    """
+    if not guard_enabled() or not isinstance(text, str) or not text:
+        return text
+    for pattern in (_SSN_RE, *_CREDENTIAL_RES):
+        text = pattern.sub(ACCOUNT_DETAIL_PLACEHOLDER, text)
+    # Each pass removes one match, and the placeholder matches no detector, so
+    # this ends. "balance" is evaluated last, so it means none of the rest.
+    while (match := detect_financial(text)) is not None and match.kind != "balance":
+        start, end = match.span
+        text = text[:start] + ACCOUNT_DETAIL_PLACEHOLDER + text[end:]
+    return text
+
+
+# --------------------------------------------------------------------------
 # Spoken credentials (design: spoken-password-guard, option A). A password,
 # PIN or code SPOKEN in a sentence ("my password is hunter2") cannot be told
 # apart from talk about passwords by `detect_credential` above, so this is a

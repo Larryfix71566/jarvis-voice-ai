@@ -157,6 +157,10 @@ class PersonalityTrial:
                 state.start_turn(user)
                 sources.bind(user, PUBLIC)
                 context.add_message(user)
+                # The Claude route may carry protected material (2026-12-22);
+                # a rehearsal may not. Its isolation is checked here instead.
+                if sources.policy_for_context(context).level != PUBLIC.level:
+                    raise RuntimeError("trial did not produce a complete tool-free answer: protected context")
                 await worker.queue_frame(LLMContextFrame(context))
                 await asyncio.wait_for(output.finished.wait(), timeout=135)
                 emitted = "".join(output.parts)

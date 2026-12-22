@@ -12,6 +12,7 @@ constants.
 import pytest
 import yaml
 
+import jarvis.sensitive as S
 from jarvis.sensitive import (
     FinancialMatch, detect_financial,
 )
@@ -231,3 +232,33 @@ def test_returns_a_frozen_dataclass():
     assert isinstance(match, FinancialMatch)
     with pytest.raises(Exception):
         match.kind = "balance"
+
+
+# --- Larry, 2026-12-22: only account details stay local ----------------------
+
+@pytest.mark.parametrize("text", [
+    "What's my checking balance?", "my account number is 000123456789", "what's my credit card number",
+    "How much do I have in my savings account?", "How much is in my 401k", "my SSN is 123-45-6789",
+    "Show my bank statement", "what's our routing number",
+])
+def test_personal_account_details_are_recognized(text):
+    assert S.detect_personal_account(text)
+
+
+@pytest.mark.parametrize("text", [
+    "What's the weather tomorrow?", "Summarize my email", "What is a routing number?",
+    "How does a savings account work?", "Remind me to pay the plumber", "What's Bitcoin at?",
+    "Fix the login on my account page", "Add an account number column to the table",
+    "How much is a new Mac mini?", "My knee is bad, plan a flat walk", "Call 555-123-4567", "",
+])
+def test_ordinary_requests_are_not_account_details(text):
+    assert not S.detect_personal_account(text)
+
+
+def test_redaction_blanks_identifiers_and_keeps_the_rest():
+    text = ("Checking account number 000123456789 and card 4111 1111 1111 1111. "
+            "Savings balance $5,000. SSN 123-45-6789.")
+    out = S.redact_account_details(text)
+    assert not any(secret in out for secret in ("000123456789", "4111", "123-45-6789"))
+    assert "Savings balance $5,000." in out
+    assert S.redact_account_details(out) == out

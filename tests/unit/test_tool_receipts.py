@@ -340,3 +340,49 @@ def test_script_reads_the_folder_the_bot_writes(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(subscription_tools, "claude_tool_runtime_identity", lambda: dict(IDENTITY))
     code, summary, _ = _main_rows(capsys, [])
     assert code == 0 and [row["menu"] for row in summary["menus"]] == [path.name]
+
+
+# --- 2026-12-22: choosing the voice model by voice ---------------------------
+
+def test_voice_models_get_the_current_voice_menu_each(menus):
+    current = _voice_menu(status=True)
+    _agent_menu()
+    made = [probe.load_menu(path) for path in probe.voice_model_menus(menus)]
+    assert {"claude-sonnet-5-5", "claude-opus-5-5"} <= {menu.model for menu in made}
+    assert len({menu.model for menu in made}) == len(made)
+    assert all(menu.refs == current.refs and menu.workload == "voice_supervisor" for menu in made)
+    assert current.path in [menu.path for menu in made], "the menu in use keeps its receipt"
+
+
+def test_one_unavailable_voice_model_does_not_cost_the_others(menus, tmp_path, monkeypatch, pinned_cli, capsys):
+    _voice_menu(status=True)
+
+    def prove(menu, store, timeout):
+        if menu.model == "claude-fable-5-2":
+            raise probe.CapabilityUnavailable("native_model_unverified")
+        return {"receipt": "written"}
+    monkeypatch.setattr(probe, "prove", prove)
+    code = probe.main(["--menus", str(menus), "--voice-models", "--live", "--output", str(tmp_path / "r")])
+    rows = {row["model"]: row["status"] for row in json.loads(capsys.readouterr().out)["menus"]}
+    assert code == 2 and rows.pop("claude-fable-5-2") == "refused"
+    assert set(rows.values()) == {"receipt_written"}
+
+
+async def test_live_session_switches_only_to_a_model_with_a_receipt(menus, tmp_path, monkeypatch, pinned_cli):
+    from jarvis.subscription import SubscriptionCapabilityError
+    context, service = _context(status=True), _service()
+    opus = resolve_model_route("voice_supervisor", explicit_profile="claude-opus-5-5")
+    monkeypatch.setenv(subscription_tools.TOOLS_ENABLED_ENV, "1")
+    monkeypatch.setenv(subscription_tools.TOOL_CAPABILITY_RECEIPT_ENV, str(_store(tmp_path, _voice_menu(status=True))))
+    with pytest.raises(SubscriptionCapabilityError):
+        await service.verify_model(opus, context)
+    recorded = [menu for menu in map(probe.load_menu, probe.menu_files(menus)) if menu.model == opus.model]
+    assert len(recorded) == 1, "the attempt records the menu that needs proving"
+    _store(tmp_path, *recorded)
+    await service.verify_model(opus, context)
+    await service.switch_model(opus)
+    assert service.resolved is opus and service._native_client is None
+    text_only = resolve_model_route("memory")
+    with pytest.raises(voice.ModelRouteError):
+        await service.switch_model(text_only)
+    assert service.resolved is opus

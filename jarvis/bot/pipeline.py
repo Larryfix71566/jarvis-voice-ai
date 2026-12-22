@@ -165,6 +165,8 @@ from jarvis.bot.delegation_ack import ACK_RESPONSE, LocalAcknowledgement, local_
 from jarvis.prompts import LOCAL_ACK_GUIDANCE
 from jarvis.bot.providers import build_tts, initial_tts_voice, local_tts_url, tts_usage_labels
 from jarvis.bot.route_status import voice_routes_message
+from jarvis.bot.voice_model import MODEL_REQUEST_GUIDANCE, VoiceModelSwitcher
+from jarvis.sensitive import redact_account_details
 from jarvis.bot.voice_switch import (
     VoiceSwitcher,
     build_set_voice_tool,
@@ -583,12 +585,17 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
     if not runtime.alive:
         return False
     runtime.sensitive_turn.clear()
-    policy = public_utterance(text, runtime.sensitive_turn) if tag.startswith("typed:") else UNKNOWN
+    policy = public_utterance(text, runtime.sensitive_turn)
     arm_user_turn(text)  # before anything is logged or stored
     if isinstance(aggregators, OrdinaryAggregators) and policy.level != "approved_external":
         await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
         await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
         return tag.startswith("typed:")  # An approval must remain pending.
+    if (tag.startswith("typed:") and runtime.model_request is not None
+            and await runtime.model_request(text)):
+        _log_transcript("USER:", text)
+        await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
+        return True
     _log_transcript("USER:", text)
     if not _voice_is_sensitive():
         _persist(runtime.session_id, "user", text)
@@ -875,6 +882,9 @@ class Runtime:
     console_generation: str = ""
     weather_context: Any = field(default_factory=WeatherContextMinimizer)
     voice_sources: Any = field(default_factory=VoiceSources)
+    # Awaited with a finished user turn; True when the host answered it as a
+    # request to change or name the voice model (jarvis/bot/voice_model.py).
+    model_request: Any = None
     foreground_requests: Any = None
     # Where hearing, thinking and voice run for this session (the app's
     # local/cloud ring). build_pipeline sets it from the services it built;
@@ -1905,8 +1915,8 @@ def build_pipeline(
         # WS-42 (Option B): the router sees the specialist and model catalogs
         # the voice prompt used to carry for task writing.
         orchestrator_prompt = build_orchestrator_prompt(
-            jarvis_name="Mortimer",
-            timezone="UTC",
+            jarvis_name=settings.jarvis_name,
+            timezone=settings.jarvis_timezone,
             agent_catalog=agent_catalog,
             model_catalog=render_model_catalog(),
         )
@@ -1937,13 +1947,22 @@ def build_pipeline(
                 with weather_reuse_scope(WeatherReuseBridge(_query_native_weather)):
                     return await _plain_hand_off_handler(arguments)
 
-    # This route serves a public prompt. Read neither the memory snapshot nor
-    # personal identity/timezone settings into it, even for an empty store.
+    # Larry, 2026-12-22: only account details stay local, so his name,
+    # timezone and remembered facts are back in the prompt. Account numbers
+    # are blanked in the snapshot; its confidential binding is retained below,
+    # which only the Claude subscription carries.
+    memory_stats: dict = {}
+    from jarvis.memory import classify_memory_context, render_memory_context
+    memory_snapshot = classify_memory_context(
+        redact_account_details(render_memory_context(stats=memory_stats)))
     system_prompt = build_supervisor_prompt(
-        jarvis_name="Mortimer", user_name="the listener", timezone="UTC",
-        units="unspecified", agent_catalog=agent_catalog,
+        jarvis_name=settings.jarvis_name,
+        user_name=settings.jarvis_user_name,
+        timezone=settings.jarvis_timezone,
+        units=settings.jarvis_units,
+        agent_catalog=agent_catalog,
         model_catalog=render_model_catalog(), voice_catalog=catalog_summary(catalog),
-        memory_context="Personal memory is kept on the Mac and is unavailable in this context.",
+        memory_context=str(memory_snapshot),
         personality=getattr(settings, "jarvis_personality", "playful"),
         voice=True,
         # U5/U6: the addendum ships only when the tool does — a prompt
@@ -1966,7 +1985,18 @@ def build_pipeline(
         runtime.foreground_requests.local_ack = LocalAcknowledgement()
         system_prompt += "\n\n" + LOCAL_ACK_GUIDANCE
 
-    _logger.info("public_voice_prompt chars=%d", len(system_prompt))
+    system_prompt += "\n\n" + MODEL_REQUEST_GUIDANCE
+
+    # Sizes only: how much of the cached prompt prefix is memory.
+    _logger.info(
+        "memory_context_rendered chars=%d approx_tokens=%d facts=%d "
+        "dropped_tier_cap=%d dropped_char_budget=%d summary_dropped=%s "
+        "prompt_chars=%d",
+        memory_stats.get("chars", 0), memory_stats.get("approx_tokens", 0),
+        memory_stats.get("facts", 0), memory_stats.get("dropped_tier_cap", 0),
+        memory_stats.get("dropped_char_budget", 0),
+        memory_stats.get("summary_dropped", False), len(system_prompt),
+    )
 
     from jarvis.bot.local_hearing import LocalFinalStop, LocalHearing
     hearing = getattr(client_messages, "local_hearing", None)
@@ -2088,7 +2118,10 @@ def build_pipeline(
     # Described from the objects built above, so the app's local/cloud ring
     # shows what this session runs on rather than what .env asked for.
     def current_routes():
-        return voice_routes_message(stt=stt, voice_route=voice_route, tts=tts)
+        # The live service, not the route it started with: the model can be
+        # changed mid-session by voice.
+        return voice_routes_message(
+            stt=stt, voice_route=getattr(llm, "resolved", None) or voice_route, tts=tts)
 
     runtime.voice_routes = current_routes()
     if runtime.local_hearing is not None:
@@ -2130,7 +2163,7 @@ def build_pipeline(
         )
     ]
     system_message = {"role": "system", "content": system_prompt}
-    runtime.voice_sources.bind(system_message, HOST_PUBLIC)
+    runtime.voice_sources.bind(system_message, memory_snapshot.policy)
     runtime.weather_context.sources = runtime.voice_sources
     context = bound_context_type()(
         sources=runtime.voice_sources, messages=[system_message],
@@ -2194,6 +2227,22 @@ def build_pipeline(
     async def refuse_private_turn():
         await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
 
+    async def model_changed():
+        runtime.voice_routes = current_routes()
+        await send_app_message(transport, runtime.voice_routes)
+
+    model_switcher = VoiceModelSwitcher(
+        llm, context=lambda: runtime.voice_sources.context, changed=model_changed)
+
+    async def answer_model_request(text: str) -> bool:
+        reply = await model_switcher.answer(text)
+        if reply is None:
+            return False
+        await pusher.push(TTSSpeakFrame(reply, append_to_context=False))
+        return True
+
+    runtime.model_request = answer_model_request
+
     if runtime.local_hearing is not None:
         hearing.holder = runtime.sensitive_turn
         hearing.refuse = refuse_private_turn
@@ -2207,6 +2256,7 @@ def build_pipeline(
 
     aggregators = OrdinaryAggregators(
         context, requests=runtime.foreground_requests, holder=runtime.sensitive_turn, refuse=refuse_private_turn,
+        model_request=answer_model_request,
         user_params=LLMUserAggregatorParams(
             user_turn_strategies=UserTurnStrategies(
                 start=[turn_start_strategy],

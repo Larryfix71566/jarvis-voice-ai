@@ -91,6 +91,18 @@ final class VoiceRouteIndicatorTests: XCTestCase {
         XCTAssertNil(AdaptiveStageView.routeLine(routes: routes(providers: ""), hoverRested: true, notice: nil))
     }
 
+    // MARK: The model under the orb
+
+    func testModelLineShowsTheReportedModelAndNothingElse() {
+        func reported(_ model: String?) -> VoiceRoutes {
+            VoiceRoutes(hearing: .unknown, thinking: .unknown, voice: .unknown, model: model)
+        }
+        XCTAssertEqual(AdaptiveStageView.modelLine(routes: reported("Opus 5.5")), "Opus 5.5")
+        XCTAssertNil(AdaptiveStageView.modelLine(routes: reported(nil)), "an older bot does not send one")
+        XCTAssertNil(AdaptiveStageView.modelLine(routes: reported("  ")))
+        XCTAssertNil(AdaptiveStageView.modelLine(routes: nil), "offline shows no stale model")
+    }
+
     // MARK: The news timer
 
     func testRouteNoticeFadesAndANewOneRestartsTheClock() async throws {

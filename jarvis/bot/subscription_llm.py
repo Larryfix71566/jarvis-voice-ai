@@ -6,8 +6,9 @@ without claiming token streaming. With JARVIS_VOICE_STREAMING_ENABLED=1
 (WS-43) the resolved route carries ``streaming``, text deltas from the Claude
 CLI are pushed as LLMTextFrames as they arrive, and the next turn's CLI
 process is pre-started while the user is still speaking. Production activation
-stays separately gated. Unclassified voice context is confidential and cannot
-enter a subscription.
+stays separately gated. Unclassified voice context is confidential; the Claude
+subscription carries it (Larry, 2026-12-22), with account and credential
+details withheld first.
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ from jarvis.privacy_policy import DataPolicy, assert_route_allowed, strictest
 from jarvis.bot.sensitive_turn import ACCOUNT_INFO_KINDS
 from jarvis.sensitive import (
     asks_for_credential, detect_credential, detect_financial,
-    leaves_credential_pending, redact_spoken_credentials,
+    leaves_credential_pending, redact_account_details, redact_spoken_credentials,
 )
 from jarvis.subscription import SubscriptionCapabilityError, SubscriptionRuntimeError
 from jarvis.subscription_tools import voice_effort, voice_prestart_enabled
@@ -177,6 +178,43 @@ class SubscriptionVoiceLLMService(LLMService):
         params = self.get_llm_adapter().get_llm_invocation_params(
             context, convert_developer_to_user=False)
         return voice_tool_references(params["tools"])
+
+    async def verify_model(self, resolved, context):
+        """Raise SubscriptionCapabilityError unless this Mac holds a receipt for
+        ``resolved``'s model with this session's exact menu and options.
+
+        The menu is recorded for that model first, so
+        scripts/verify_claude_tool_receipts.py can prove it if it has not.
+        """
+        from jarvis.subscription_tools import _validate_native_receipt, record_tool_menu
+        options = {}
+        if "streaming" in resolved.route.capabilities:
+            options["stream"] = True
+        if self._effort:
+            options["effort"] = self._effort
+        tools = self.tool_menu_references(context)
+        await asyncio.to_thread(record_tool_menu, "voice_supervisor", resolved.model, tools, **options)
+        await asyncio.to_thread(_validate_native_receipt, resolved.model,
+                                [tool.name for tool in tools], tools, **options)
+
+    async def switch_model(self, resolved):
+        """Move this session to ``resolved`` between turns; history is kept."""
+        if (resolved.workload != "voice_supervisor" or resolved.route.name != "subscription"
+                or resolved.route.adapter != "subscription_runtime"
+                or "tools" not in resolved.route.capabilities):
+            raise ModelRouteError("subscription voice requires the native Claude tool route")
+        # Cancels a reply in progress and closes its provider process, so the
+        # context lock is released before the client is replaced.
+        await self._close_all()
+        async with self._context_lock:
+            if self._cleanup_failed:
+                raise SubscriptionCapabilityError("subscription voice cleanup is unverified")
+            self.resolved = resolved
+            self._native_client = None
+            self._settings.model = resolved.model
+            self._streaming = "streaming" in resolved.route.capabilities
+            self._prestart = self._streaming and voice_prestart_enabled()
+        await self._schedule_prestart()
 
     def record_tool_menu(self, context):
         """Record this session's menu for the capability receipt (WS-40)."""
@@ -331,7 +369,8 @@ class SubscriptionVoiceLLMService(LLMService):
         # partial assistant message is classified (VoiceSources.added matches
         # by prefix); otherwise an interrupted streamed reply re-enters the
         # next turn's context as UNKNOWN, which raises the session's source
-        # floor to confidential, which blocks external subscription dispatch.
+        # floor to confidential. The Claude subscription carries that level
+        # (Larry, 2026-12-22); a route without that carry refuses the turn.
         streamed, meta = self._streamed, self._streamed_meta
         self._streamed, self._streamed_meta = [], None
         if streamed and meta is not None and self.sources is not None:
@@ -361,7 +400,8 @@ class SubscriptionVoiceLLMService(LLMService):
             self._turn_policy = None
 
     def _withhold_account_details(self, context):
-        """Replace user messages that hold account or credential details."""
+        """Replace user messages that hold account or credential details, and
+        blank account numbers inside tool results before the model reads them."""
         def withhold(message):
             message["content"] = ACCOUNT_DETAILS_WITHHELD
 
@@ -373,6 +413,16 @@ class SubscriptionVoiceLLMService(LLMService):
             before = prev
             if role in ("user", "assistant") and type(content) is str:
                 prev = (role, content)
+            if role == "tool" and type(content) is str:
+                cleaned = redact_account_details(content)
+                if cleaned != content:
+                    def blank(m, value=cleaned):
+                        m["content"] = value
+                    if self.sources is not None:
+                        self.sources.rewrite(message, blank)
+                    else:
+                        blank(message)
+                continue
             if (role != "user" or type(content) is not str
                     or content == ACCOUNT_DETAILS_WITHHELD):
                 continue

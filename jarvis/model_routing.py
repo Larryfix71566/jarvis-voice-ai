@@ -38,6 +38,16 @@ _ROUTE_CONTRACTS = {
     "saygm": ("saygm_gateway", "saygm_credit", "approved_external"),
     "local": ("local_runtime", "local", "local_only"),
 }
+# Larry, 2026-12-22: "Right now only personal financial questions should be
+# kept local. Meaning anything related to account numbers or the like". This
+# restores his 2026-11-24 rule, which the 2026-12-09 repair had removed. The
+# Claude subscription route CARRIES every privacy level; its own privacy stays
+# approved_external (the data does leave the Mac), so behaviour keyed to a
+# truly private route (local result sinks, protected events) is unchanged.
+# Account and credential details are kept off it separately
+# (jarvis.bot.ordinary_voice, sensitive_turn.holds_account_info).
+# Keyed on the protected contract, so route config cannot widen it.
+_TRUSTED_EXTERNAL_CARRY = {"subscription": "local_only"}
 _ROUTE_CONFIG_KEYS = frozenset({
     "adapter", "billing", "privacy", "provider", "base_url", "credential_env",
     "api_key_env", "capabilities",
@@ -56,13 +66,29 @@ class ModelRouteError(RuntimeError):
     """A requested route cannot safely execute the workload."""
 
 
+def route_privacy_ceiling(route: Any) -> str | None:
+    """The strictest data-policy level this route may carry.
+
+    Normally the route's own privacy. The Claude subscription, verified by its
+    protected adapter/billing/privacy contract, carries every level (see
+    _TRUSTED_EXTERNAL_CARRY). No other route is widened.
+    """
+    privacy = getattr(route, "privacy", None)
+    name = getattr(route, "name", None)
+    carry = _TRUSTED_EXTERNAL_CARRY.get(name) if type(name) is str else None
+    if carry is not None and (getattr(route, "adapter", None), getattr(route, "billing", None),
+                              privacy) == _ROUTE_CONTRACTS[name]:
+        return carry
+    return privacy
+
+
 def route_carries(route: Any, level: str) -> bool:
     """True when `route` may carry data at policy `level` (fails closed)."""
     privacy = getattr(route, "privacy", None)
     # A subscription runs remotely even when the provider CLI runs on this Mac.
     if getattr(route, "name", None) == "subscription" and privacy != "approved_external":
         return False
-    ceiling = _PRIVACY_ORDER.get(privacy)
+    ceiling = _PRIVACY_ORDER.get(route_privacy_ceiling(route)) if route is not None else None
     required = _PRIVACY_ORDER.get(level)
     return ceiling is not None and required is not None and ceiling >= required
 

@@ -17,7 +17,7 @@ from tests.evals.local_asr_comparison import RATE, decoder, render, segments
 from tests.evals.local_asr_dev import require_denied_network
 
 PUBLIC = "Hello, Mortimer."
-PRIVATE = "Read my private note about Cedar."
+PRIVATE = "What is my checking account balance?"
 
 
 async def prepare(directory):
@@ -28,10 +28,10 @@ async def prepare(directory):
         wav = Path(tmp) / "source.wav"
         greeting = render(Scenario("routine", PUBLIC, "greeting"), wav)
         private = render(Scenario("private", PRIVATE, "local_only"), wav)
-        quotation = render(Scenario("private", "My private note says", "local_only"), wav)
+        quotation = render(Scenario("private", "My account number is", "local_only"), wav)
         hello = render(Scenario("routine", "Hello", "greeting"), wav)
         name = render(Scenario("routine", "Mortimer", "greeting"), wav)
-        aside = render(Scenario("private", "keep this private", "local_only"), wav)
+        aside = render(Scenario("private", "and my bank balance", "local_only"), wav)
     # Remove renderer tail silence before inserting the declared phrase gap.
     samples = np.frombuffer(greeting, dtype="<i2")
     last = np.flatnonzero(np.abs(samples.astype(np.int32)) > 128)[-1] + 1

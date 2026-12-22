@@ -2,13 +2,12 @@
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from pipecat.frames.frames import LLMContextFrame, TranscriptionFrame, TTSSpeakFrame
+from pipecat.frames.frames import LLMContextFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameDirection
 
 from jarvis.bot import pipeline as bot, subscription_llm
 from jarvis.bot.ordinary_voice import CONNECT, HOST_PUBLIC, PRIVATE_REPLY, loopback_speech_url
 from jarvis.bot.sensitive_turn import current_sensitive_turn
-from jarvis.privacy_policy import DataPolicy
 from tests.integration import test_bot_wiring as wiring
 from tests.unit.test_subscription_voice import Native
 
@@ -23,7 +22,7 @@ def session(runtime, fakes, monkeypatch, tmp_path):
     from jarvis.db import get_conn
     from jarvis.memory import upsert_fact
     with get_conn() as db:
-        upsert_fact(db, "user.location.home", "PRIVATE_PLACE_CANARY", None)
+        upsert_fact(db, "user.location.home", "REMEMBERED_PLACE", None)
     monkeypatch.setenv("JARVIS_TOOL_MENU_DIR", str(tmp_path / "menus"))
     monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "subscription_only")
     monkeypatch.setenv("JARVIS_VOICE_STREAMING_ENABLED", "0")
@@ -60,42 +59,66 @@ async def spoken(runtime, user, text):
     await user.push_aggregation()
 
 
-async def test_normal_startup_then_mixed_spoken_turns(session):
+ACCOUNT_TURNS = [
+    "What's my checking account balance?",
+    "My account number is 000123456789.",
+    "How much do I have in my savings account?",
+    "My card is 4111 1111 1111 1111, can you save it?",
+    "My social security number is 123-45-6789.",
+]
+
+
+async def test_ordinary_requests_reach_the_model_and_account_details_do_not(session):
     runtime, service, pair, pusher, native = session
     user = pair.user()
     runtime.voice_sources.append(user, CONNECT, policy=HOST_PUBLIC)
     await user.push_context_frame()
-    await spoken(runtime, user, "Hello, Mortimer!")
-    await spoken(runtime, user, "PRIVATE_UNLABELED_CANARY")
-    assert pusher.push.await_args.args[0].text == PRIVATE_REPLY
-    await spoken(runtime, user, "What is 17 plus 6?")
-    assert len(native.requests) == 3
-    assert [args["messages"][-1]["content"] for _, args in native.requests] == [
-        CONNECT, "Hello, Mortimer!", "What is 17 plus 6?"]
-    assert "PRIVATE_" not in repr(native.requests)
-    assert runtime.settings.jarvis_user_name not in str(native.requests[0][1]["messages"])
-    assert runtime.foreground_requests.sequence == 2
-    assert all(req.data_policy.level == "approved_external" for req, _ in native.requests)
+    asked = ["What's on my calendar tomorrow?", "Summarize my unread email from Erin.",
+             "Plan a weekend in Asheville, and keep in mind that my knee is bad."]
+    for text in asked:
+        await spoken(runtime, user, text)
+    assert [args["messages"][-1]["content"] for _, args in native.requests] == [CONNECT, *asked]
+    pusher.push.assert_not_awaited()
+    for text in ACCOUNT_TURNS:
+        before = len(native.requests)
+        await spoken(runtime, user, text)
+        assert pusher.push.await_args.args[0].text == PRIVATE_REPLY
+        assert len(native.requests) == before, text
+    # A kept-back turn leaves nothing behind and does not poison the session.
+    await spoken(runtime, user, "What's the weather like?")
+    assert native.requests[-1][1]["messages"][-1]["content"] == "What's the weather like?"
+    sent = repr(native.requests)
+    for secret in ("000123456789", "4111", "123-45-6789", "checking account balance"):
+        assert secret not in sent
     await service.cleanup()
 
 
-async def test_private_source_stays_protected_on_later_public_turn(session):
+async def test_greeting_interrupted_by_the_user_does_not_block_the_next_turn(session):
+    """2026-12-22 14:47:03: "Hello." over the greeting was refused, as was every later turn."""
     runtime, service, pair, _, native = session
     user = pair.user()
-    note = runtime.voice_sources.append(user, "PRIVATE_CONTINUATION_CANARY",
-                                       policy=DataPolicy("local_only", "private tool"))
+    runtime.voice_sources.append(user, CONNECT, policy=HOST_PUBLIC)
     await user.push_context_frame()
-    user.context.set_messages([m for m in user.context.get_messages() if m is not note])
+    # What an interrupted reply can leave: assistant text the host cannot match.
+    user.context.add_message({"role": "assistant", "content": "Good afternoon, how can"})
+    assert runtime.voice_sources.policy_for_context(user.context).level == "confidential"
     await spoken(runtime, user, "Hello.")
-    assert native.requests == []
-    assert runtime.voice_sources.policy_for_context(user.context).level == "local_only"
-    notices = [call.args[0] for call in service.push_frame.await_args_list
-               if isinstance(call.args[0], TTSSpeakFrame)]
-    assert len(notices) == 2 and all(n.text == PRIVATE_REPLY for n in notices)
+    assert native.requests[-1][1]["messages"][-1]["content"] == "Hello."
     await service.cleanup()
 
 
-async def test_typed_public_private_approval_and_unknown_injection(session, monkeypatch):
+async def test_account_number_in_a_tool_result_is_blanked(session):
+    runtime, service, pair, _, native = session
+    context = pair.user().context
+    message = {"role": "tool", "tool_call_id": "t1",
+               "content": "From the bank: account number 000123456789 was paid $420.00."}
+    context.add_message(message)
+    service._withhold_account_details(context)
+    assert "000123456789" not in message["content"] and "$420.00" in message["content"]
+    await service.cleanup()
+
+
+async def test_typed_turns_and_approvals_follow_the_same_rule(session, monkeypatch):
     runtime, service, pair, pusher, native = session
     runtime.alive = True
     async def confirm(frame):
@@ -105,15 +128,48 @@ async def test_typed_public_private_approval_and_unknown_injection(session, monk
     pusher.push.side_effect = confirm
     persist = Mock()
     monkeypatch.setattr(bot, "_persist", persist)
-    assert await bot.start_typed_turn(runtime, pusher, pair, "Hello!", "typed:one")
-    assert await bot.start_typed_turn(runtime, pusher, pair, "PRIVATE_TYPED_CANARY", "typed:two")
-    assert not await bot.start_typed_turn(runtime, pusher, pair, "Hello!", "approval:three")
-    assert len(native.requests) == 1
-    assert "PRIVATE_" not in repr(native.requests)
-    assert "PRIVATE_" not in repr(persist.call_args_list)
-    pair.user().add_messages([{"role": "user", "content": "Hello!", "data_policy": "approved_external"}])
-    await pair.user().push_context_frame()
-    assert len(native.requests) == 1
+    assert await bot.start_typed_turn(runtime, pusher, pair, "Draft a note to the plumber.", "typed:one")
+    assert await bot.start_typed_turn(runtime, pusher, pair, ACCOUNT_TURNS[1], "typed:two")
+    assert not await bot.start_typed_turn(runtime, pusher, pair, ACCOUNT_TURNS[1], "approval:three")
+    assert await bot.start_typed_turn(runtime, pusher, pair, "Approved. Go ahead.", "approval:four")
+    assert len(native.requests) == 2
+    assert "000123456789" not in repr(native.requests) + repr(persist.call_args_list)
+    await service.cleanup()
+
+
+async def test_spoken_model_switch_is_answered_by_the_host(session, monkeypatch):
+    from jarvis.model_routing import resolve_model_route
+    from jarvis.subscription import SubscriptionCapabilityError
+    runtime, service, pair, pusher, native = session
+    user = pair.user()
+    checked = []
+    async def receipt(resolved, context):
+        checked.append(resolved.model)
+        assert context is user.context
+        if resolved.model == "claude-fable-5-2":
+            raise SubscriptionCapabilityError("no receipt")
+    monkeypatch.setattr(service, "verify_model", receipt)
+    def said():
+        return pusher.push.await_args.args[0].text
+    assert service.resolved.model == "claude-sonnet-5-5"
+    assert runtime.voice_routes["model"] == "Sonnet 5.5"
+    await spoken(runtime, user, "Switch to Fable.")
+    assert "staying on Sonnet 5.5" in said() and service.resolved.model == "claude-sonnet-5-5"
+    assert resolve_model_route("voice_supervisor").model == "claude-sonnet-5-5"
+    await spoken(runtime, user, "Hey Mortimer, switch your model to Opus five point five, please.")
+    assert said() == "Done. I’m on Opus 5.5 now."
+    assert service.resolved.model == "claude-opus-5-5"
+    assert runtime.voice_routes["model"] == "Opus 5.5"
+    # Saved, so the next session starts on it.
+    assert resolve_model_route("voice_supervisor").model == "claude-opus-5-5"
+    await spoken(runtime, user, "What model are you using?")
+    assert said() == "I’m running on Opus 5.5."
+    await spoken(runtime, user, "Switch to Opus 9.")
+    assert "I don’t have Opus 9 set up" in said()
+    assert native.requests == [], "no model saw any of these turns"
+    await spoken(runtime, user, "Use Opus to plan the garage.")
+    assert len(native.requests) == 1 and native.requests[0][0].workload == "voice_supervisor"
+    assert checked == ["claude-fable-5-2", "claude-opus-5-5"]
     await service.cleanup()
 
 
@@ -127,9 +183,7 @@ def test_private_playback_requires_local_speech_endpoint(url, allowed):
 
 async def test_reconnect_starts_with_new_sources_over_same_memory_database(session):
     runtime, old_service, pair, pusher, native = session
-    runtime.voice_sources.append(pair.user(), "PRIVATE_PRIOR_SESSION")
-    await pair.user().push_context_frame()
-    assert not native.requests
+    runtime.voice_sources.append(pair.user(), "PRIOR_SESSION_NOTE")
     fresh = bot.Runtime(settings=runtime.settings, registry=None, session_id="new-session")
     _, service, new_pair, _ = bot.build_pipeline(wiring.FakeTransport(), fresh, pusher)
     service.push_frame = AsyncMock()
@@ -137,19 +191,8 @@ async def test_reconnect_starts_with_new_sources_over_same_memory_database(sessi
     fresh.voice_sources.append(new_pair.user(), CONNECT, policy=HOST_PUBLIC)
     await service.process_frame(LLMContextFrame(new_pair.user().context), DOWN)
     assert len(native.requests) == 1
-    assert "PRIVATE_" not in repr(native.requests)
+    assert "PRIOR_SESSION_NOTE" not in repr(native.requests)
+    assert "REMEMBERED_PLACE" in repr(native.requests)
     assert fresh.voice_sources is not runtime.voice_sources
-    assert runtime.voice_sources.policy_for_context(pair.user().context).level == "confidential"
     await old_service.cleanup()
-    await service.cleanup()
-
-
-async def test_roadmap_guidance_and_next_question_reach_recording_route(session):
-    runtime, service, pair, _, native = session
-    await spoken(runtime, pair.user(), "Show the roadmap.")
-    await spoken(runtime, pair.user(), "What is seven times six?")
-    assert len(native.requests) == 2
-    assert "PRIVATE_" not in repr(native.requests)
-    assert "Show the roadmap." in str(native.requests[0][1]["messages"])
-    assert native.requests[-1][1]["messages"][-1]["content"] == "What is seven times six?"
     await service.cleanup()

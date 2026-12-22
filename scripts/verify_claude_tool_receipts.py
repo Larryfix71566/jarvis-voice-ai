@@ -493,6 +493,34 @@ def accepted(store, menu):
                 os.environ[name] = value
 
 
+def voice_model_menus(directory):
+    """The newest recorded voice menu, once for every model Larry can pick by
+    voice (jarvis/bot/voice_model.py), written beside the original."""
+    from jarvis.bot.voice_model import VOICE_WORKLOAD, voice_models
+    from jarvis.config import bridge_settings_to_env
+    from jarvis.subscription_tools import tool_menu_path, tool_menu_record, write_tool_menu
+    bridge_settings_to_env()
+    recorded = []
+    for path in menu_files(directory):
+        try:
+            menu = load_menu(path)
+        except CapabilityUnavailable:
+            continue
+        if menu.workload == VOICE_WORKLOAD:
+            recorded.append((path.stat().st_mtime, path.name, menu))
+    if not recorded:
+        raise CapabilityUnavailable('no_voice_menu_recorded')
+    newest = max(recorded, key=lambda item: item[:2])[2]
+    paths = []
+    for item in voice_models():
+        record = tool_menu_record(VOICE_WORKLOAD, item.model, newest.refs,
+                                  stream=newest.stream, effort=newest.effort)
+        path = tool_menu_path(newest.path.parent, record)
+        write_tool_menu(path, record)
+        paths.append(path)
+    return paths
+
+
 def prove(menu, store, timeout):
     """Write one receipt for ``menu`` into ``store``; the route must accept it."""
     receipt = asyncio.run(acquire(menu, timeout))
@@ -513,6 +541,8 @@ def main(argv=None):
     parser.add_argument('--menus', type=Path, default=Path(DEFAULT_TOOL_MENU_DIR),
                         help=f'recorded menu file or folder (default {DEFAULT_TOOL_MENU_DIR})')
     parser.add_argument('--workload', help='only menus of this workload, e.g. voice_supervisor')
+    parser.add_argument('--voice-models', action='store_true',
+                        help='the current voice menu for every model that can be chosen by voice')
     parser.add_argument('--live', action='store_true',
                         help='run the proofs (one subscription turn per menu without a receipt)')
     parser.add_argument('--timeout', type=float, default=90, help='seconds per proof round')
@@ -530,7 +560,7 @@ def main(argv=None):
             store.mkdir(parents=True, exist_ok=True, mode=0o700)
         cli = runtime_identity()['version']
         rows, ok = [], True
-        for path in menu_files(args.menus):
+        for path in voice_model_menus(args.menus) if args.voice_models else menu_files(args.menus):
             try:
                 menu = load_menu(path)
             except CapabilityUnavailable as exc:
@@ -540,7 +570,7 @@ def main(argv=None):
                 continue
             row = {'menu': path.name, 'workload': menu.workload, 'model': menu.model,
                    'tools': len(menu.refs), 'probe_tool': menu.probe}
-            routed = route_model(menu.workload)
+            routed = menu.model if args.voice_models else route_model(menu.workload)
             if routed != menu.model:
                 row.update(status='stale', reason=f'route now uses {routed}')
             elif store is not None and accepted(store, menu):
@@ -549,7 +579,14 @@ def main(argv=None):
                 row['status'] = 'needs_receipt'
                 ok = False
             else:
-                result = prove(menu, store, args.timeout)
+                try:
+                    result = prove(menu, store, args.timeout)
+                except Exception as exc:  # noqa: BLE001
+                    if not args.voice_models:
+                        raise
+                    # One model this CLI cannot run must not cost the others.
+                    result = {'failed': [str(exc) if isinstance(exc, CapabilityUnavailable)
+                                         else type(exc).__name__]}
                 row.update(result, status='receipt_written' if 'receipt' in result else 'refused')
                 ok = ok and 'receipt' in result
             rows.append(row)

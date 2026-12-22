@@ -14,6 +14,7 @@ Stdlib only, so tests need no pipecat.
 from __future__ import annotations
 
 import ipaddress
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -134,6 +135,19 @@ def thinking_part(resolved: Any) -> dict:
     return _part(where, label, model, on_this_mac=on_this_mac)
 
 
+def model_name(part: dict) -> str | None:
+    """The short model name shown under the orb: "claude-opus-5-5" becomes
+    "Opus 5.5". An id of another shape is shown as it is; None when unknown."""
+    model = part.get("detail")
+    if not isinstance(model, str) or not model:
+        return None
+    match = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d+))?", model)
+    if match is None:
+        return model
+    family, major, minor = match.groups()
+    return f"{family.capitalize()} {major}" + (f".{minor}" if minor else "")
+
+
 def _place_words(part: dict) -> tuple[int, str]:
     where = part.get("where")
     if where == LOCAL and part.get("on_this_mac"):
@@ -199,7 +213,8 @@ def voice_routes_message(*, stt: Any, voice_route: Any, tts: Any) -> dict:
             parts[name] = describe(subject)
         except Exception:
             parts[name] = unknown_part()
-    message = {"type": MESSAGE_TYPE, **parts, "summary": summary(parts),
+    message = {"type": MESSAGE_TYPE, **parts, "model": model_name(parts["thinking"]),
+               "summary": summary(parts),
                "providers": providers(parts), "detail": detail(parts)}
     if type(stt).__name__ == "LocalHearing":
         if stt.ready:
