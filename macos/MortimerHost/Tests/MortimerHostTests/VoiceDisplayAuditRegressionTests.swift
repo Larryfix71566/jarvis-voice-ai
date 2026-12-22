@@ -11,6 +11,12 @@ import JarvisKit
 /// setup where the current seams allow it, and the repaired expectation.
 @MainActor
 final class VoiceDisplayAuditRegressionTests: XCTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        // The live placement inventory reads NSApp.windows even in a fresh XCTest process.
+        _ = NSApplication.shared
+    }
+
     private static let screens = [
         PlacementScreen(id: "MAIN-0000", visibleFrame: CGRect(x: 0, y: 0, width: 1512, height: 945),
                         isMain: true, name: "Built-in Retina Display"),

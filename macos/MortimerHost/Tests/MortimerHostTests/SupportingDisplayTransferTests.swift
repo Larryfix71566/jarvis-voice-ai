@@ -15,6 +15,7 @@ private final class FakeDisplay {
     static let dell = PlacementScreen(id: "DELL-0001", visibleFrame: CGRect(x: 1512, y: 0, width: 2560, height: 1415),
                                       name: "DELL U2720Q")
     var screens: [PlacementScreen]
+    var consoleScreen: String? = FakeDisplay.main.id
     var displayScreen: String?
     var assigned: [String] = []
     var opened = 0
@@ -41,7 +42,7 @@ private final class FakeDisplay {
             windowScreenID: { [unowned self] kind in
                 switch kind {
                 case .display: return self.store.isWindowOpen ? self.displayScreen : nil
-                case .console: return FakeDisplay.main.id
+                case .console: return self.consoleScreen
                 case .drawer: return nil
                 }
             },
@@ -74,13 +75,13 @@ final class SupportingDisplayTransferTests: XCTestCase {
         let fake: FakeDisplay
     }
 
-    private func fixture() -> Fixture {
+    private func fixture(notices: ConsoleNoticeState? = nil) -> Fixture {
         let workspace = WorkspaceStore()
         workspace.quietArrivals = true           // the layout-2 conversation thread
         let display = DisplayWindowStore()
         let fake = FakeDisplay(store: display)
         let coordinator = SupportingDisplayCoordinator(workspace: workspace, display: display,
-                                                       environment: fake.environment())
+                                                       environment: fake.environment(), notices: notices)
         return Fixture(coordinator: coordinator, workspace: workspace, display: display, fake: fake)
     }
 
@@ -226,16 +227,141 @@ final class SupportingDisplayTransferTests: XCTestCase {
 
     // MARK: Pointer route and inventory
 
-    func testAPointerTransferFailureIsReported() async throws {
-        let f = fixture()
-        f.fake.screens = [FakeDisplay.main]
+    func testPointerErrorClearsAfterConfirmedReconnectAndClosurePublishesClosedState() async throws {
+        let notices = ConsoleNoticeState()
+        let f = fixture(notices: notices)
         let item = try weather()
         f.workspace.receive(item)
-        var reported: SupportingDisplayCoordinator.Outcome?
-        f.coordinator.onPointerFailure = { reported = $0 }
-        f.coordinator.show(.result(item.id))
-        for _ in 0..<50 where reported == nil { await Task.yield() }
-        XCTAssertEqual(reported?.code, "single_screen")
+        let revision = f.workspace.consoleRevision
+        f.fake.screens = [FakeDisplay.main]
+        await f.coordinator.show(.result(item.id)).value
+        XCTAssertEqual(notices.consoleResult?.code, "single_screen")
+        XCTAssertEqual(f.workspace.consoleRevision, revision)
+        XCTAssertEqual(f.fake.opened, 0)
+
+        f.fake.screens.append(FakeDisplay.dell)
+        f.fake.onOpen = {
+            XCTAssertEqual(notices.consoleResult?.code, "single_screen")
+            XCTAssertEqual(f.workspace.consoleRevision, revision, "opening is not confirmation")
+            f.fake.presentOnAssignedScreen()
+        }
+        await f.coordinator.show(.result(item.id)).value
+        XCTAssertNil(notices.consoleResult)
+        XCTAssertEqual(f.workspace.consoleRevision, revision + 1)
+        guard case .object(let shown) = f.coordinator.supportingDisplayInventory() else { return XCTFail() }
+        XCTAssertEqual(shown["presented"], .bool(true))
+        XCTAssertEqual(shown["screen_id"], .string(FakeDisplay.dell.id))
+        XCTAssertEqual(shown["result_id"], .string(item.id.uuidString))
+
+        f.coordinator.displayDidDisappear()
+        f.coordinator.displayDidDisappear()
+        XCTAssertEqual(f.workspace.consoleRevision, revision + 2)
+        guard case .object(let closed) = f.coordinator.supportingDisplayInventory() else { return XCTFail() }
+        XCTAssertEqual(closed["open"], .bool(false))
+        XCTAssertEqual(closed["presented"], .bool(false))
+        XCTAssertEqual(closed["screen_id"], .null)
+        XCTAssertTrue(f.workspace.showsConversation)
+        f.fake.onOpen = nil
+    }
+
+    func testReturnPublishesOnceWhenConsoleWindowHasAlreadyClosed() async throws {
+        let f = fixture()
+        let item = try weather()
+        f.workspace.receive(item)
+        var publications: [JSONValue] = []
+        f.coordinator.publishWithoutConsole = { [weak coordinator = f.coordinator] in
+            if let coordinator { publications.append(coordinator.supportingDisplayInventory()) }
+        }
+        await f.coordinator.show(.result(item.id)).value
+        XCTAssertTrue(publications.isEmpty, "the mounted console observes the revision")
+        f.fake.consoleScreen = nil
+        f.coordinator.displayDidDisappear()
+        f.coordinator.displayDidDisappear()
+        XCTAssertEqual(publications.count, 1)
+        guard case .object(let closed) = publications.first else { return XCTFail() }
+        XCTAssertEqual(closed["open"], .bool(false))
+        XCTAssertEqual(closed["presented"], .bool(false))
+        XCTAssertEqual(closed["screen_id"], .null)
+    }
+
+    func testPointerReuseClearsItsErrorWithoutReopeningOrChangingRevision() async throws {
+        let notices = ConsoleNoticeState()
+        let f = fixture(notices: notices)
+        let item = try weather()
+        f.workspace.receive(item)
+        await f.coordinator.show(.result(item.id)).value
+        let revision = f.workspace.consoleRevision
+        f.fake.screens = [FakeDisplay.main]
+        await f.coordinator.show(.result(item.id)).value
+        XCTAssertEqual(notices.consoleResult?.code, "single_screen")
+        f.fake.screens.append(FakeDisplay.dell)
+        await f.coordinator.show(.result(item.id)).value
+        XCTAssertNil(notices.consoleResult)
+        XCTAssertEqual(f.fake.opened, 1)
+        XCTAssertEqual(f.workspace.consoleRevision, revision)
+    }
+
+    func testPointerSuccessPreservesUnrelatedNoticeEvenWithSameErrorCode() async throws {
+        let notices = ConsoleNoticeState()
+        let f = fixture(notices: notices)
+        let item = try weather()
+        f.workspace.receive(item)
+        let other = ConsoleResult(sessionID: UUID(), generation: UUID(), requestID: UUID(),
+                                  status: "error", code: "single_screen", summary: "Another request")
+        f.fake.onOpen = {
+            notices.showConsoleResult(other)
+            f.fake.presentOnAssignedScreen()
+        }
+        await f.coordinator.show(.result(item.id)).value
+        XCTAssertEqual(notices.consoleResult, other)
+        await f.coordinator.show(.result(item.id)).value
+        XCTAssertEqual(notices.consoleResult, other)
+        f.fake.onOpen = nil
+    }
+
+    func testOlderPointerConfirmationCannotClearANewerRefusal() async throws {
+        let notices = ConsoleNoticeState()
+        let f = fixture(notices: notices)
+        let item = try weather()
+        f.workspace.receive(item)
+        let revision = f.workspace.consoleRevision
+        f.fake.onOpen = {}
+        var env = f.fake.environment()
+        var coordinator: SupportingDisplayCoordinator!
+        env.pause = {
+            await coordinator.show(.result(UUID())).value
+            XCTAssertEqual(notices.consoleResult?.code, "result_unavailable")
+            f.fake.presentOnAssignedScreen()
+        }
+        coordinator = SupportingDisplayCoordinator(workspace: f.workspace, display: f.display,
+                                                    environment: env, notices: notices)
+        await coordinator.show(.result(item.id)).value
+        XCTAssertEqual(notices.consoleResult?.code, "result_unavailable")
+        XCTAssertTrue(coordinator.isPresented(.result(item.id)))
+        XCTAssertEqual(f.workspace.consoleRevision, revision + 1)
+        coordinator = nil
+    }
+
+    func testSupersededPointerDoesNotReportFailureOverNewerPresentation() async throws {
+        let notices = ConsoleNoticeState()
+        let f = fixture(notices: notices)
+        let item = try weather()
+        f.workspace.receive(item)
+        let revision = f.workspace.consoleRevision
+        f.fake.onOpen = {}
+        var env = f.fake.environment()
+        var coordinator: SupportingDisplayCoordinator!
+        env.pause = {
+            f.fake.onOpen = nil
+            await coordinator.show(.skills).value
+        }
+        coordinator = SupportingDisplayCoordinator(workspace: f.workspace, display: f.display,
+                                                    environment: env, notices: notices)
+        await coordinator.show(.result(item.id)).value
+        XCTAssertTrue(coordinator.isPresented(.skills))
+        XCTAssertNil(notices.consoleResult)
+        XCTAssertEqual(f.workspace.consoleRevision, revision + 1)
+        coordinator = nil
     }
 
     func testInventoryNamesPlacementScreensAndWhatTheDisplayOwns() async throws {
