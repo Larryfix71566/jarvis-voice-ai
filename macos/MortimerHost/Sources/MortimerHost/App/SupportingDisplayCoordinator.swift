@@ -74,6 +74,12 @@ final class SupportingDisplayCoordinator {
         var now: @MainActor () -> TimeInterval
         /// Inside the bot's 5 s wait for a console result.
         var confirmTimeout: TimeInterval = 3.5
+        /// Whether the console has the keyboard, and giving it back: a result
+        /// that opens by itself must not interrupt typing.
+        var consoleHasKeyboard: @MainActor () -> Bool = { false }
+        var focusConsole: @MainActor () -> Void = {}
+        /// One line per settled transfer, codes only, for reading later.
+        var record: @MainActor (String) -> Void = { _ in }
 
         static func live(placement: WindowPlacement) -> Environment {
             Environment(
@@ -85,7 +91,10 @@ final class SupportingDisplayCoordinator {
                 openDisplay: { placement.openDisplay() },
                 closeDisplay: { placement.closeDisplay() },
                 pause: { _ = try? await Task.sleep(nanoseconds: 50_000_000) },
-                now: { ProcessInfo.processInfo.systemUptime })
+                now: { ProcessInfo.processInfo.systemUptime },
+                consoleHasKeyboard: { findHostWindow(kind: .console)?.isKeyWindow ?? false },
+                focusConsole: { findHostWindow(kind: .console)?.makeKey() },
+                record: { WindowProbeView.appendToRepoLog($0) })
         }
     }
 
@@ -131,6 +140,36 @@ final class SupportingDisplayCoordinator {
         }
     }
 
+    /// Where a new result opens by default (Larry, 2026-12-22: "by default they
+    /// should appear on the external monitor if it is available"): a connected
+    /// screen that is neither the Mac's own panel nor the one the console is
+    /// on. The display window's screen wins, then the last one used. Nil keeps
+    /// the result in the main window.
+    func defaultResultScreen() -> PlacementScreen? {
+        let consoleID = environment.consoleScreenID()
+        let candidates = environment.screens().filter { $0.id != consoleID && !$0.isBuiltIn }
+        let preferred = [environment.windowScreenID(.display), environment.preferredSupportingScreenID()]
+            .compactMap { $0 }
+        return preferred.lazy.compactMap({ id in candidates.first { $0.id == id } }).first ?? candidates.first
+    }
+
+    /// Open a newly arrived answer on `screen` through the same validated,
+    /// confirmed route as `show`. `settled` gets the outcome, so the router
+    /// can fall back to the main window when the display did not confirm.
+    @discardableResult
+    func present(_ content: SupportingDisplayContent, on screen: PlacementScreen,
+                 settled: @escaping @MainActor (Outcome) -> Void) -> Task<Void, Never> {
+        Task { @MainActor in
+            let priorID = notices?.consoleResult?.requestID
+            let hadKeyboard = environment.consoleHasKeyboard()
+            let outcome = await transfer(content, screenID: screen.id, reopen: false)
+            if hadKeyboard { environment.focusConsole() }
+            if case .presented = outcome { displayInventoryChanged() }
+            notices?.finishPointerDisplayRequest(outcome, replacing: priorID)
+            settled(outcome)
+        }
+    }
+
     /// The scene going away is the common edge for Return, manual close and unplug.
     func displayDidDisappear() {
         guard display.isWindowOpen else { return }
@@ -145,7 +184,17 @@ final class SupportingDisplayCoordinator {
         if environment.windowScreenID(.console) == nil { publishWithoutConsole?() }
     }
 
-    func transfer(_ content: SupportingDisplayContent, screenID requested: String?) async -> Outcome {
+    /// `reopen` false leaves a window already on the destination where it is
+    /// in the window order instead of bringing it forward again.
+    func transfer(_ content: SupportingDisplayContent, screenID requested: String?,
+                  reopen: Bool = true) async -> Outcome {
+        let outcome = await performTransfer(content, screenID: requested, reopen: reopen)
+        environment.record("[display transfer] code=\(outcome.code) automatic=\(!reopen) screens=\(environment.screens().count)\n")
+        return outcome
+    }
+
+    private func performTransfer(_ content: SupportingDisplayContent, screenID requested: String?,
+                                 reopen: Bool) async -> Outcome {
         // Steps 1-3 change nothing, so a refused or repeated request leaves a
         // transfer that is still confirming alone.
         // 1. Content: a live result that may leave this window.
@@ -218,13 +267,22 @@ final class SupportingDisplayCoordinator {
         let mine = generation
         pending = Pending(priorSelection: priorSelection, windowWasOpen: windowWasOpen)
         environment.assignDisplay(destination.id)
-        environment.openDisplay()
+        if reopen || !display.isWindowOpen || environment.windowScreenID(.display) != destination.id {
+            environment.openDisplay()
+        }
 
         // 5. Confirm.
         let deadline = environment.now() + environment.confirmTimeout
         while true {
             guard mine == generation else {
                 // The newer transfer owns the window and the cleanup now.
+                return .failed(code: "superseded",
+                               reason: "A newer display request replaced this one.")
+            }
+            if let selected = workspace.supportingContent, selected != content {
+                // Something else was put on the display meanwhile. It owns the
+                // window now, so this transfer must not close it.
+                pending = nil
                 return .failed(code: "superseded",
                                reason: "A newer display request replaced this one.")
             }

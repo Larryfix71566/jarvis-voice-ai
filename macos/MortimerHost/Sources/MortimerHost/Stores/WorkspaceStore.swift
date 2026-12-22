@@ -538,7 +538,6 @@ final class WorkspaceStore {
         unreadIDs.remove(id)
         updatedIDs.remove(id)
         if arrivalNoticeID == id { arrivalNoticeID = nil }
-        inventoryRevision += 1
     }
 
     /// A stage reports whether it shows the conversation thread.
@@ -556,6 +555,15 @@ final class WorkspaceStore {
     /// "Dismiss" on the arrival notice. The result stays unread in the
     /// thread and the Results menu.
     func dismissArrivalNotice() { arrivalNoticeID = nil }
+
+    /// The other display confirmed it is showing this result, so it is read
+    /// and needs no "New" line here. The main selection does not change.
+    func noteShownOnDisplay(_ id: UUID) {
+        guard results.contains(where: { $0.id == id }) else { return }
+        unreadIDs.remove(id)
+        updatedIDs.remove(id)
+        if arrivalNoticeID == id { arrivalNoticeID = nil }
+    }
 
     @discardableResult
     func selectAdjacentResult(step: Int) -> Bool {

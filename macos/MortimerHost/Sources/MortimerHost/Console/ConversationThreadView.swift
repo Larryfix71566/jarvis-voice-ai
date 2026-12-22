@@ -659,8 +659,14 @@ final class CurrentRequestArrivals {
     }
 
     func canPresent(_ origin: UUID?, tool: String?) -> Bool {
+        winner == nil && isCurrent(origin, tool: tool)
+    }
+
+    /// The result answers the current request, whether or not an earlier
+    /// answer to it has already been presented.
+    func isCurrent(_ origin: UUID?, tool: String?) -> Bool {
         guard let origin, let current, current.id == origin,
-              current.sequence > revokedThrough, winner == nil else { return false }
+              current.sequence > revokedThrough else { return false }
         return !ArrivalIntent.backgroundTools.contains(tool ?? "")
     }
 

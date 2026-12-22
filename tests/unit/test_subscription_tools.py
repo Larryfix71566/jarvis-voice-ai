@@ -714,3 +714,94 @@ async def test_call_while_an_earlier_batch_awaits_results_is_still_refused(caplo
         assert list(s.pending) == ["c1"]
     finally:
         await s.close()
+
+
+# --- 2026-12-22: the CLI runs a tool while the model still writes the next one ---
+
+def _tool_reply(messages, *pairs):
+    return messages + [{"role": "tool", "tool_call_id": call_id, "name": name, "content": text}
+                       for call_id, name, text in pairs]
+
+
+async def _gateway_call(session, name, arguments):
+    reader, writer = await asyncio.open_unix_connection(str(session.socket_path))
+    writer.write((json.dumps({"nonce": session.nonce, "parent_id": session.parent_id,
+                              "task_id": session.origin_task_id, "request_id": f"gateway:{name}",
+                              "name": name, "arguments": arguments}) + "\n").encode())
+    await writer.drain()
+    line = json.loads(await reader.readline())
+    writer.close()
+    return line
+
+
+async def test_late_call_of_the_same_message_waits_and_is_published_next(caplog):
+    """Larry's 16:20-16:23 session: the analyst's second search and Mortimer's
+    status check were refused because the first tool was still running."""
+    s = _fixture_session("weather", "radar")
+    s.server = await asyncio.start_unix_server(s._gateway, path=str(s.socket_path))
+    try:
+        reader = asyncio.StreamReader()
+        s.process = SimpleNamespace(stdout=reader)
+        stdout = asyncio.create_task(s._stdout())
+        reader.feed_data(_assistant_event("msg_1", _tool_use("call1", "mcp__mortimer__weather")))
+        first_tool = asyncio.create_task(_gateway_call(s, "weather", {}))
+        first = await asyncio.wait_for(s.queue.get(), 2)
+        assert [c.id for c in first.choices[0].message.tool_calls] == ["call1"]
+        s.suspended = True
+        assistant = s.published_assistant
+
+        # The first tool is still running when the second block arrives.
+        reader.feed_data(_assistant_event("msg_1", _tool_use("call2", "mcp__mortimer__radar")))
+        second_tool = asyncio.create_task(_gateway_call(s, "radar", {}))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert s.failure is None and list(s.pending) == ["call1"]
+        assert [item.call_id for item in s.deferred] == ["call2"] and s.queue.empty()
+
+        messages = _tool_reply(s.messages + [assistant], ("call1", "weather", "sunny"))
+        follow_up = ModelExecutionRequest("voice_supervisor", "task:1", "parent", "public fixture",
+            data_policy=DataPolicy("approved_external", "public-fixture"))
+        second = await asyncio.wait_for(s.next_completion(follow_up, {"messages": messages}), 2)
+        assert "sunny" in json.dumps(await asyncio.wait_for(first_tool, 2))
+        assert [c.id for c in second.choices[0].message.tool_calls] == ["call2"]
+        assert not s.deferred and list(s.pending) == ["call2"] and s.call_count == 2
+
+        messages = _tool_reply(messages + [s.published_assistant], ("call2", "radar", "clear"))
+        await s.queue.put(final_response())
+        await asyncio.wait_for(s.next_completion(follow_up, {"messages": messages}), 2)
+        assert "clear" in json.dumps(await asyncio.wait_for(second_tool, 2))
+        assert "native_tool_refused" not in caplog.text and s.failure is None
+        stdout.cancel()
+    finally:
+        s.process = None
+        await s.close()
+
+
+@pytest.mark.parametrize("message_id,name,condition", [
+    ("msg_2", "mcp__mortimer__other", "pending_in_flight"),   # another message may not overlap
+    ("msg_1", "mcp__mortimer__fixture", "duplicate_call"),    # identical open calls are ambiguous
+    ("msg_1", "mcp__mortimer__nope", "unknown_tool"),
+])
+async def test_a_late_call_is_still_checked(message_id, name, condition, caplog):
+    s = _fixture_session("fixture", "other")
+    try:
+        with caplog.at_level("WARNING", logger=T.__name__):
+            await _run_stdout(
+                s, _assistant_event("msg_1", _tool_use("c1")),
+                (json.dumps({"type": "rate_limit_event"}) + "\n").encode(),
+                _assistant_event(message_id, _tool_use("c2", name)))
+        assert f"native_tool_refused condition={condition}" in caplog.text
+        assert list(s.pending) == ["c1"] and not s.deferred
+    finally:
+        await s.close()
+
+
+async def test_closing_cancels_a_waiting_call():
+    s = _fixture_session("fixture", "other")
+    await _run_stdout(
+        s, _assistant_event("msg_1", _tool_use("c1")),
+        (json.dumps({"type": "rate_limit_event"}) + "\n").encode(),
+        _assistant_event("msg_1", _tool_use("c2", "mcp__mortimer__other")))
+    waiting, = s.deferred
+    await s.close()
+    assert waiting.result.cancelled()
