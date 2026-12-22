@@ -2,7 +2,7 @@
 date: 2026-12-22
 system: claude
 rows: [WS-04, WS-17]
-prs: []
+prs: [563]
 ---
 
 # Stop the phone card fixture waiting on a child its owner has killed
