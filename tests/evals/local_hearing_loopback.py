@@ -2,6 +2,7 @@
 
 The session records dispositions instead of creating an LLM, tools, TTS or a
 database. The transport entry, serializer, VAD and isolated worker are real.
+With --suite, the complete JarvisKit suite runs against the same server.
 """
 import argparse
 import asyncio
@@ -23,7 +24,12 @@ from jarvis.bot.route_status import voice_routes_message
 from tests.evals.local_asr_dev import development_audio
 
 
-async def exercise(root, fixtures):
+def swift_command(suite):
+    command = ["swift", "test", "--package-path", "macos/JarvisKit", "--disable-automatic-resolution"]
+    return command if suite else command + ["--filter", "testSyntheticHearingLoopback"]
+
+
+async def exercise(root, fixtures, suite=False):
     app = FastAPI()
     observed = []
     settings = SimpleNamespace(jarvis_stt_provider="local", jarvis_local_asr_dir=str(root))
@@ -86,9 +92,7 @@ async def exercise(root, fixtures):
                 while not server.started:
                     await asyncio.sleep(.01)
             env = dict(os.environ, HEARING_TEST_PORT=str(port), HEARING_TEST_FIXTURES=str(fixtures))
-            proc = await asyncio.create_subprocess_exec(
-                "swift", "test", "--package-path", "macos/JarvisKit", "--disable-automatic-resolution",
-                "--filter", "testSyntheticHearingLoopback", env=env)
+            proc = await asyncio.create_subprocess_exec(*swift_command(suite), env=env)
             try:
                 status = await asyncio.wait_for(proc.wait(), 180)
             finally:
@@ -106,10 +110,11 @@ async def exercise(root, fixtures):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("assets", type=Path)
+    parser.add_argument("--suite", action="store_true", help="run every JarvisKit test")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         for name, text in [("public", "Good morning."), ("private", "Read my private note about Cedar.")]:
             pcm = development_audio(text, directory)
             (directory / f"{name}.pcm").write_bytes(pcm + bytes(96000))
-        asyncio.run(exercise(args.assets.resolve(strict=True), directory))
+        asyncio.run(exercise(args.assets.resolve(strict=True), directory, args.suite))

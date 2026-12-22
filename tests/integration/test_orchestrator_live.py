@@ -49,7 +49,9 @@ async def stack(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "subscription_only")
     monkeypatch.setenv("JARVIS_TIMEZONE", "America/New_York")
     run_migrations()
-    settings = Settings(_env_file=None, deepgram_api_key="", jarvis_user_name="Tester")
+    # Text only. Cloud hearing would require a key. Local hearing is never started here.
+    settings = Settings(_env_file=None, deepgram_api_key="", jarvis_stt_provider="local",
+                        jarvis_user_name="Tester")
     config = yaml.safe_load((REPO_ROOT / "config" / "mcp_servers.yaml").read_text())
     entries = [e for e in config["servers"] if e["name"] in SERVERS]
     assert sorted(e["name"] for e in entries) == sorted(SERVERS)
