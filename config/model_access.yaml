@@ -13,7 +13,8 @@ defaults:
   capabilities: [text, tools]
 
 # Staged retirement selections. Only used with JARVIS_LLM_ACCESS_MODE set
-# to subscription_only; capability gates are unchanged. Since 2026-11-24 (Larry)
+# to subscription_only; capability gates are unchanged. By Larry's rule
+# (2026-11-24, restored 2026-12-22)
 # the Claude subscription route carries every privacy level; only account and
 # password details stay on the Mac (jarvis/model_routing.py).
 # Existing explicit/saved paid selections are refused, never rewritten.

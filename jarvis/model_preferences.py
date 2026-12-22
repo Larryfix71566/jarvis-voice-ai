@@ -208,6 +208,31 @@ def stage_preference(workload: str, profile: str, route: str,
             db.close()
 
 
+def save_owner_voice_model(profile: str, *, conn=None) -> dict[str, Any]:
+    """Save the voice model Larry named in his own finished turn.
+
+    The draft/confirm path above stays closed to voice_supervisor because a
+    model-written argument is not his approval. The only caller of this is
+    jarvis.bot.voice_model, which reads the request from the host's copy of
+    what he said and has already checked the capability receipt.
+    """
+    choice = _validate_choice("voice_supervisor", profile, "subscription")
+    db, own = _conn(conn)
+    try:
+        with db:
+            db.execute(
+                "INSERT INTO model_route_preferences(workload, profile, route, privacy, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(workload) DO UPDATE SET "
+                "profile=excluded.profile, route=excluded.route, privacy=excluded.privacy, "
+                "updated_at=excluded.updated_at",
+                (choice["workload"], choice["profile"], choice["route"], choice["privacy"], now_iso()),
+            )
+        return choice
+    finally:
+        if own:
+            db.close()
+
+
 def confirm_preference(draft_id: str, *, conn=None) -> dict[str, Any]:
     db, own = _conn(conn)
     try:

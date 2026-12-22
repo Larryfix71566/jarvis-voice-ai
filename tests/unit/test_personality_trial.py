@@ -4,7 +4,6 @@ import pytest
 
 from jarvis.bot import personality_trial as trial, pipeline, subscription_llm
 from jarvis.bot.personality_trial import PersonalityTrial
-from jarvis.model_routing import ModelRouteError
 from jarvis.privacy_policy import DataPolicy
 from jarvis.voice_sources import VoiceSources
 from tests.integration import test_bot_wiring as wiring
@@ -92,7 +91,7 @@ async def test_protected_or_unclassified_trial_history_refused_before_client(iso
     assert not native.requests
 
 
-async def test_trial_cannot_be_selected_by_transport_and_normal_startup_still_refuses(
+async def test_trial_cannot_be_selected_by_transport_and_grants_nothing_to_a_normal_session(
         runtime, fakes, isolated, monkeypatch):
     path, native = isolated
     with pytest.raises(ValueError, match="isolated launcher"):
@@ -100,15 +99,9 @@ async def test_trial_cannot_be_selected_by_transport_and_normal_startup_still_re
     await pipeline.run_session(None, personality_trial=candidate(path))
     _, _, aggregators, _ = pipeline.build_pipeline(wiring.FakeTransport(), runtime)
     context = aggregators.user().context
-    assert runtime.voice_sources.policy_for_context(context).level == "approved_external"
-    # A normal injected turn still has no trial grant.
+    # The normal prompt holds remembered facts, and an injected turn has no trial grant.
     runtime.voice_sources.append(aggregators.user(), "Private normal-session information")
     assert runtime.voice_sources.policy_for_context(context).level == "confidential"
-    from jarvis.model_routing import resolve_model_route
-    from jarvis.privacy_policy import assert_route_allowed
-    with pytest.raises(ModelRouteError, match="confidential"):
-        assert_route_allowed(resolve_model_route("voice_supervisor").route,
-                             runtime.voice_sources.policy_for_context(context))
     assert "Inert rehearsal" not in str(context.tools)
     assert len(native.requests) == 1
 

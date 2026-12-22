@@ -362,6 +362,7 @@ final class AppMessageTests: XCTestCase {
         XCTAssertEqual(routes.voice, VoiceRoutes.Part(place: .local, onThisMac: true,
                                                      provider: "Kokoro", detail: "bm_daniel"))
         XCTAssertEqual(routes.parts.map(\.place), [.cloud, .cloud, .local])
+        XCTAssertEqual(routes.model, "Sonnet 5.5")
         XCTAssertEqual(routes.summary, "Voice on this Mac · hearing and thinking in the cloud")
         XCTAssertEqual(routes.providers,
                        "Kokoro on this Mac · Deepgram and Claude subscription in the cloud")
@@ -383,6 +384,7 @@ final class AppMessageTests: XCTestCase {
         XCTAssertEqual(routes.voice.place, .cloud)
         XCTAssertFalse(routes.voice.onThisMac, "this Mac is only ever claimed for a local part")
         XCTAssertNil(routes.summary)
+        XCTAssertNil(routes.model)
     }
 
     func testVoiceRoutesMemberwiseInitKeepsThisMacLocalOnly() {

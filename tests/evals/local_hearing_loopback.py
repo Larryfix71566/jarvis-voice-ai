@@ -114,7 +114,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        for name, text in [("public", "Good morning."), ("private", "Read my private note about Cedar.")]:
+        for name, text in [("public", "Good morning."), ("private", "What is my checking account balance?")]:
             pcm = development_audio(text, directory)
             (directory / f"{name}.pcm").write_bytes(pcm + bytes(96000))
         asyncio.run(exercise(args.assets.resolve(strict=True), directory, args.suite))

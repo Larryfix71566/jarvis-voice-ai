@@ -22,6 +22,7 @@
       "provider": "Kokoro",
       "detail": "bm_daniel"
     },
+    "model": "Sonnet 5.5",
     "summary": "Voice on this Mac · hearing and thinking in the cloud",
     "providers": "Kokoro on this Mac · Deepgram and Claude subscription in the cloud",
     "detail": "Hearing: Deepgram, in the cloud · Thinking: Claude subscription (claude-sonnet-5-5), in the cloud · Voice: Kokoro (bm_daniel), on this Mac"

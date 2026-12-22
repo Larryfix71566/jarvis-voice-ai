@@ -345,16 +345,23 @@ def test_flux_never_interrupts_on_its_own(runtime, fakes, monkeypatch):
     assert captured["should_interrupt"] is False
 
 
-def test_public_session_skips_private_prompt_sources(runtime, fakes, monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail("public startup touched retained memory")
-    monkeypatch.setattr("jarvis.memory.render_memory_context", forbidden)
-    monkeypatch.setattr("jarvis.memory.list_facts", forbidden)
-    _, _, aggs, _ = build_pipeline(FakeTransport(), runtime)
+def test_session_prompt_knows_the_user_and_blanks_account_numbers(runtime, fakes, monkeypatch, caplog):
+    """Larry, 2026-12-22: only account details stay local, so his name,
+    timezone and remembered facts are in the prompt again."""
+    import logging
+
+    monkeypatch.setattr("jarvis.memory.render_memory_context", lambda conn=None, *, stats=None:
+                        "Prefers window seats. Checking account number 000123456789.")
+    with caplog.at_level(logging.INFO, logger="jarvis.bot.pipeline"):
+        _, _, aggs, _ = build_pipeline(FakeTransport(), runtime)
     prompt = _system_prompt_of(aggs)
-    assert runtime.settings.jarvis_user_name not in prompt
-    assert runtime.settings.jarvis_timezone not in prompt
-    assert runtime.voice_sources.policy_for_context(aggs.user().context).level == "approved_external"
+    assert runtime.settings.jarvis_user_name in prompt
+    assert runtime.settings.jarvis_timezone in prompt
+    assert "Prefers window seats." in prompt
+    assert "000123456789" not in prompt
+    # Labelled confidential, so no route but the Claude subscription carries it.
+    assert runtime.voice_sources.policy_for_context(aggs.user().context).level == "confidential"
+    assert any(r.msg.startswith("memory_context_rendered") for r in caplog.records)
 
 
 def test_six_functions_registered(runtime, fakes):

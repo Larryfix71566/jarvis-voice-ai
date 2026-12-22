@@ -121,6 +121,30 @@ struct AdaptiveStageView: View {
         return notice
     }
 
+    /// The model Mortimer is thinking with, always shown under the orb while
+    /// connected (Larry, 2026-12-22). Nil when offline or not reported, so the
+    /// line never shows a model from an earlier session.
+    static func modelLine(routes: VoiceRoutes?) -> String? {
+        guard let model = routes?.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !model.isEmpty else { return nil }
+        return model
+    }
+
+    @ViewBuilder
+    private var orbModelLine: some View {
+        if let model = Self.modelLine(routes: liveRoutes) {
+            Text(model)
+                .font(.caption)
+                .foregroundStyle(AppTheme.textDim)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 12)
+                .accessibilityLabel("Current model: \(model)")
+                .accessibilityIdentifier("orb.model")
+                .help("Say \u{201C}switch to\u{201D} and a model name to change it")
+        }
+    }
+
     private func orbHoverChanged(_ inside: Bool) {
         orbHoverTask?.cancel()
         orbHoverTask = nil
@@ -154,6 +178,7 @@ struct AdaptiveStageView: View {
     /// colour or animation alone. OrbMuteButton hides itself while offline.
     private var orbControls: some View {
         VStack(spacing: 4) {
+            orbModelLine
             orbStatusLine
             OrbMuteButton()
         }

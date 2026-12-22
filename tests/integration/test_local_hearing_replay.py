@@ -85,9 +85,9 @@ async def test_drift_has_no_inference_or_payload(tmp_path, slot, target):
     local_hearing.Decoder.start.assert_not_called()
 
 
-@pytest.mark.parametrize("reply,admitted", [
-    ("Hello, Mortimer!", 1), ("SYNTHETIC_REFERENCE", 0), (None, 0)])
-async def test_original_pcm_through_native_queue(tmp_path, slot, monkeypatch, reply, admitted, capsys):
+@pytest.mark.parametrize("reply,admitted,errors", [
+    ("Hello, Mortimer!", 1, 2), ("My routing number SYNTHETIC_REFERENCE", 0, 3), (None, 0, None)])
+async def test_original_pcm_through_native_queue(tmp_path, slot, monkeypatch, reply, admitted, errors, capsys):
     async def classify(block):
         return VADState.SPEAKING if any(block) else VADState.QUIET
 
@@ -110,7 +110,7 @@ async def test_original_pcm_through_native_queue(tmp_path, slot, monkeypatch, re
         assert result["refused"] == 1 - admitted
         assert result["vad_stop_samples"] == [1024]
         assert len(result["vad_to_decode_ms"]) == 1
-        assert result["word_errors"] == (2 if admitted else 0)
+        assert result["word_errors"] == errors
         assert reply not in json.dumps(result)
     ledger.assert_called_once_with(slot)
     decoder.close.assert_awaited_once()

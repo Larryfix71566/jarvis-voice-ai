@@ -145,7 +145,7 @@ async def test_mute_while_decoding_discards_late_final(hearing):
 
 
 async def test_private_and_armed_never_emit_a_frame(hearing, caplog):
-    hearing.decoder.decode.return_value = "PRIVATE_LOCAL_CANARY"
+    hearing.decoder.decode.return_value = "My account number is 000123456789 PRIVATE_LOCAL_CANARY"
     await hearing.finalize(0)
     hearing.holder.credential_prompted = True
     hearing.decoder.decode.return_value = "Hello, Mortimer!"
@@ -294,7 +294,7 @@ async def test_native_timing_excludes_unowned_and_revoked_audio(hearing, capsys)
 
     await hearing.finalize(0)  # PTT
     assert hearing.timing.started is None
-    hearing.decoder.decode.return_value = "PRIVATE_LOCAL_CANARY"
+    hearing.decoder.decode.return_value = "My account number is 000123456789 PRIVATE_LOCAL_CANARY"
     await hearing.finalize(0, vad_stopped_at=1)
     assert hearing.timing.started is None
     llm, tts = FrameProcessor(), FrameProcessor()

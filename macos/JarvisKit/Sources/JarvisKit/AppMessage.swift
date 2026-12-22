@@ -531,6 +531,9 @@ public struct VoiceRoutes: Sendable, Equatable, Decodable {
     public let hearing: Part
     public let thinking: Part
     public let voice: Part
+    /// The voice model's short name ("Sonnet 5.5"), shown under the orb. Nil
+    /// from a bot that does not send it.
+    public let model: String?
     /// "Voice on this Mac · hearing and thinking in the cloud".
     public let summary: String?
     /// The same grouping naming providers, for the hover line.
@@ -538,23 +541,25 @@ public struct VoiceRoutes: Sendable, Equatable, Decodable {
     /// The long line with models and voices, for the tooltip and VoiceOver.
     public let detail: String?
 
-    public init(hearing: Part, thinking: Part, voice: Part,
+    public init(hearing: Part, thinking: Part, voice: Part, model: String? = nil,
                 summary: String? = nil, providers: String? = nil, detail: String? = nil) {
         self.hearing = hearing
         self.thinking = thinking
         self.voice = voice
+        self.model = model
         self.summary = summary
         self.providers = providers
         self.detail = detail
     }
 
-    enum CodingKeys: String, CodingKey { case hearing, thinking, voice, summary, providers, detail }
+    enum CodingKeys: String, CodingKey { case hearing, thinking, voice, model, summary, providers, detail }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         hearing = try c.decodeIfPresent(Part.self, forKey: .hearing) ?? .unknown
         thinking = try c.decodeIfPresent(Part.self, forKey: .thinking) ?? .unknown
         voice = try c.decodeIfPresent(Part.self, forKey: .voice) ?? .unknown
+        model = try c.decodeIfPresent(String.self, forKey: .model)
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
         providers = try c.decodeIfPresent(String.self, forKey: .providers)
         detail = try c.decodeIfPresent(String.self, forKey: .detail)
