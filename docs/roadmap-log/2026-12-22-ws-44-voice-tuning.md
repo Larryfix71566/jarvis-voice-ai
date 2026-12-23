@@ -2,7 +2,7 @@
 date: 2026-12-22
 system: claude
 rows: [WS-44]
-prs: []
+prs: [571]
 ---
 
 # WS-44: tune the local voice live, with a page at /tune
