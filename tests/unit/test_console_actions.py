@@ -121,6 +121,34 @@ def test_display_show_failure_is_relayed_not_reported_as_done():
     assert asyncio.run(working({"action": "display_show", "target": target})) == "Weather is now on DELL U2720Q."
 
 
+def test_display_return_resolves_a_recents_number_to_the_observed_result():
+    """Larry, 2026-12-23: "bring the weather back to the main screen" named
+    result 1 from the inventory."""
+    sent, result_id = [], str(uuid.uuid4())
+
+    async def push(message):
+        sent.append(message)
+
+    async def reply(_request_id):
+        if sent[-1]["action"] == "inventory":
+            return {"status": "ok", "summary": "Console inventory ready.", "data": {
+                "revision": 3, "results": [{"id": result_id, "number": 1, "kind": "Weather",
+                                            "subject": "Spartanburg", "title": "Weather"}]}}
+        return {"status": "ok", "code": "returned_to_main",
+                "summary": "Weather is back in the main window."}
+
+    _, handler = build_console_action_tool(
+        push, session_id="00000000-0000-4000-8000-000000000001",
+        generation="00000000-0000-4000-8000-000000000002", await_result=reply)
+
+    async def scenario():
+        await handler({"action": "inventory", "args": {"scope": "results"}})
+        return await handler({"action": "display_return", "target": "1", "inventory_revision": 3})
+
+    assert asyncio.run(scenario()) == "Weather is back in the main window."
+    assert sent[-1]["action"] == "display_return" and sent[-1]["target"] == result_id
+
+
 def test_display_show_with_no_reply_is_not_reported_as_done():
     async def push(_message):
         return None

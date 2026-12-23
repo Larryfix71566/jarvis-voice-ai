@@ -50,6 +50,8 @@ struct DisplayWindowView: View {
 /// nested result window inside the display window.
 private struct SelectedSupportingDisplayStage: View {
     let content: SupportingDisplayContent
+    /// Inside the multi-result grid, whose stage already has the margins.
+    var embedded = false
     @Environment(WorkspaceStore.self) private var workspace
     @EnvironmentObject private var client: JarvisClient
     @Environment(SkillsStore.self) private var skills
@@ -101,12 +103,12 @@ private struct SelectedSupportingDisplayStage: View {
                     }
                 }
             }
+            .padding(12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .supportingDisplayCard()
         }
-        .padding(24)
+        .padding(embedded ? 0 : 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(AppTheme.bg)
-        .mortimerGlass(.display)
     }
 
     private var title: String {
@@ -159,7 +161,7 @@ struct SupportingDisplayStage: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 420), spacing: 14)],
                               spacing: 14) {
                         if let supplemental {
-                            SelectedSupportingDisplayStage(content: supplemental)
+                            SelectedSupportingDisplayStage(content: supplemental, embedded: true)
                                 .frame(height: 480)
                         }
                         ForEach(panels) { panel in
@@ -217,18 +219,25 @@ private struct SupportingDisplayTile: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .padding(tiled ? 14 : 4)
-        // Every stage tile uses the shared Liquid Glass switch. The role
-        // changes with density, but the setting cannot silently diverge
-        // between a single full-stage result and a multi-result grid.
-        .mortimerGlass(tiled ? .card : .display)
+        .padding(tiled ? 14 : 12)
         // Tiled cards have a finite height because their parent is a
         // scrolling grid. A single full-stage card may still expand to the
         // entire display viewport.
         .frame(maxWidth: .infinity, minHeight: tiled ? 280 : 0,
                maxHeight: tiled ? 480 : .infinity, alignment: .topLeading)
+        .supportingDisplayCard()
     }
 
+}
+
+private extension View {
+    /// The main window's result-card glass (Larry, 2026-12-23: "the window
+    /// for the secondary display should look like glass like when it is
+    /// displayed in the main window"). One modifier for every card here, so
+    /// the two screens and the glass setting cannot diverge.
+    func supportingDisplayCard() -> some View {
+        orbGlassCard(lit: true, glowColor: AppTheme.mortimer, glowSuppressed: true)
+    }
 }
 
 /// Renders one panel's content. A Developer/self-edit panel can contain
@@ -387,7 +396,7 @@ struct SingleDisplayPanel: View {
         }
         .padding(14)
         .frame(width: liveSize.width, height: liveSize.height)
-        .mortimerGlass(.display)
+        .supportingDisplayCard()
         .offset(
             x: panel.offset.width + dragTranslation.width,
             y: panel.offset.height + dragTranslation.height

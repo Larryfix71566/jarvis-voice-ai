@@ -286,6 +286,12 @@ final class AppMessageRouter {
                            let item = workspace?.results.first(where: { $0.id == id }), let snapshot = item.payload.roadmap {
                             let view = item.roadmapFilter.project(snapshot, timezone: item.payload.roadmapTimezone)
                             summary = "Roadmap: \(view.cards.count) of \(view.total) workstreams. " + (item.roadmapFilter.chips.isEmpty ? "All filters cleared." : item.roadmapFilter.chips.map(\.1).joined(separator: "; "))
+                        } else if [.resultSelect, .resultReopen].contains(request.action),
+                                  let id = workspace?.activeID, let supporting = consoleCoordinator.supportingDisplay,
+                                  let screen = supporting.screenName(presenting: id) {
+                            // Larry, 2026-12-23: "applied" let Mortimer say a
+                            // result was back while it was still over there.
+                            summary = "Selected, but it is still on \(screen), not in the main window. Use display_return with its id to bring it back."
                         } else { summary = "Console action applied." }
                     case .previewReady(let previewID):
                         status = "ok"; code = "skill_draft_preview"

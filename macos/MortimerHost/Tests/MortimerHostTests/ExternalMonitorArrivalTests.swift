@@ -10,7 +10,10 @@ private final class MonitorTransport: RTVITransport {
     weak var delegate: RTVITransportDelegate?
     func connect(config: JarvisConfig) async throws {}
     func disconnect() async {}
-    func send(_ data: Data) throws {}
+    var sent: [[String: Any]] = []
+    func send(_ data: Data) throws {
+        if let frame = try JSONSerialization.jsonObject(with: data) as? [String: Any] { sent.append(frame) }
+    }
     func setMicEnabled(_ enabled: Bool) {}
     func emit(_ data: [String: Any]) throws {
         let frame = try JSONSerialization.data(withJSONObject: [
@@ -252,6 +255,48 @@ final class ExternalMonitorArrivalTests: XCTestCase {
         }
         XCTAssertEqual(f.monitor.opened, 0)
         XCTAssertTrue(f.workspace.showsConversation)
+    }
+
+    // MARK: Bringing a result back by voice
+
+    /// Sends one voice console action and returns the app's reply.
+    private func act(_ f: Fixture, _ action: String, _ target: UUID) async throws -> [String: Any] {
+        let id = UUID()
+        try f.transport.emit(["type": "console/request", "version": 1, "session_id": f.session.uuidString,
+            "generation": f.generation.uuidString, "request_id": id.uuidString,
+            "revision": f.workspace.consoleRevision, "action": action, "target": target.uuidString, "args": [:]])
+        await settle()
+        return try XCTUnwrap(f.transport.sent.last {
+            $0["type"] as? String == "console/result"
+                && ($0["request_id"] as? String)?.caseInsensitiveCompare(id.uuidString) == .orderedSame
+        }, "no reply to \(action)")
+    }
+
+    /// Larry's session of 2026-12-23, 13:27: "Can you bring the weather back
+    /// to the main screen?" ran `result_reopen`, the app answered "applied"
+    /// and Mortimer said it was back while the monitor still showed it.
+    func testReopenSaysTheResultIsStillOnTheMonitorAndReturnBringsItBack() async throws {
+        let f = try fixture()
+        defer { f.router.stop() }
+        let origin = try await ask(f)
+        let result = try await deliver(f, weather, answering: origin)
+        assertOnMonitor(f, result.id)
+
+        let reopened = try await act(f, "result_reopen", result.id)
+        XCTAssertTrue(f.coordinator.isPresented(.result(result.id)))
+        let said = try XCTUnwrap(reopened["summary"] as? String)
+        XCTAssertTrue(said.contains("still on C34H89x"), said)
+        XCTAssertLessThanOrEqual(said.count, 240)
+
+        let returned = try await act(f, "display_return", result.id)
+        XCTAssertEqual(returned["status"] as? String, "ok")
+        XCTAssertEqual(returned["summary"] as? String, "Weather is back in the main window.")
+        XCTAssertFalse(f.coordinator.isPresented(.result(result.id)))
+        XCTAssertEqual(f.monitor.closed, 1)
+        XCTAssertEqual(f.workspace.activeID, result.id)
+
+        let again = try await act(f, "result_reopen", result.id)
+        XCTAssertEqual(again["summary"] as? String, "Console action applied.")
     }
 
     // MARK: Card button

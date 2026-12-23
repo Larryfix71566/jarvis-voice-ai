@@ -295,6 +295,14 @@ def test_display_show_needs_a_target_and_takes_only_a_screen_id():
         validate_request(req(action="display_show", target=result_id, args={"screen_id": 2}))
 
 
+def test_display_return_takes_only_a_result_id():
+    result_id = str(uuid.uuid4())
+    assert validate_request(req(action="display_return", target=result_id))["target"] == result_id
+    for bad in ({}, {"target": "memory_graph"}, {"target": result_id, "args": {"screen_id": "x"}}):
+        with pytest.raises(ValueError):
+            validate_request(req(action="display_return", **bad))
+
+
 def test_panel_detach_accepts_the_screen_id_it_reads():
     """Codex audit F5: detach read screen_id while both validators rejected it."""
     validate_request(req(action="panel_detach", target="content:atlas",

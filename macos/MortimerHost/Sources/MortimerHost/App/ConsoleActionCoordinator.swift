@@ -227,10 +227,11 @@ final class ConsoleActionCoordinator {
         return data
     }
 
-    // MARK: WS-21 — display transfers (voice `display_show`, `skill_display_transfer`)
+    // MARK: WS-21 — display transfers (voice `display_show`, `display_return`,
+    // `skill_display_transfer`)
 
     static func isDisplayTransfer(_ action: ConsoleAction) -> Bool {
-        action == .displayShow || action == .skillDisplayTransfer
+        action == .displayShow || action == .displayReturn || action == .skillDisplayTransfer
     }
 
     /// Voice display transfers complete only after the supporting display
@@ -244,6 +245,14 @@ final class ConsoleActionCoordinator {
         }
         guard let supportingDisplay else {
             return .rejected(code: "unsupported", reason: "The supporting display is unavailable here.")
+        }
+        if request.action == .displayReturn {
+            guard let id = request.target.flatMap(UUID.init(uuidString:)) else {
+                return .rejected(code: "invalid_target", reason: "Name a result from the inventory.")
+            }
+            let outcome = await supportingDisplay.returnToMain(id)
+            if outcome.succeeded { workspace.noteConsoleMutation() }
+            return outcome
         }
         let content: SupportingDisplayContent
         switch request.action {
@@ -821,7 +830,7 @@ final class ConsoleActionCoordinator {
             workspace.exporter.clearFolder(); return .applied
         case .sharedContent:
             return .unsupported
-        case .displayShow:
+        case .displayShow, .displayReturn:
             // Completes only after the display confirms; AppMessageRouter
             // sends it through `executeTransfer` (WS-21 D3).
             return .unsupported
