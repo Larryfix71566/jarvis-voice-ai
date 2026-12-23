@@ -1081,3 +1081,10 @@ def test_code_built_spoken_lines_carry_no_tone_text():
 
 def test_tone_paragraph_stays_inside_its_length_ceiling():
     assert len(TONE_PLAYFUL) <= MAX_TONE_PLAYFUL_CHARS
+
+
+def test_ui_control_addendum_names_the_action_that_brings_a_result_back():
+    """The console_action schema stays unchanged on purpose: voice receipts
+    are bound to its exact text, so this guidance lives in the prompt."""
+    assert "display_return" in UI_CONTROL_ADDENDUM
+    assert "never result_select or result_reopen" in UI_CONTROL_ADDENDUM

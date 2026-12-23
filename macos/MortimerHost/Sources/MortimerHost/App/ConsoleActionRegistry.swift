@@ -121,7 +121,7 @@ struct ConsoleActionRegistry: Sendable {
                   let previewID = request.args["preview_id"]?.stringValue,
                   UUID(uuidString: previewID) != nil else { return false }
         }
-        if request.action == .resultReopen || request.action == .weatherReuse {
+        if [.resultReopen, .weatherReuse, .displayReturn].contains(request.action) {
             guard let target = request.target, UUID(uuidString: target) != nil else { return false }
         }
         if request.action == .weatherReuse {
@@ -229,7 +229,7 @@ struct ConsoleActionRegistry: Sendable {
         .panelDetach, .panelMove, .panelReturn, .panelClose, .panelFocus,
         .panelFullscreen, .inputRemove, .skillSelect, .skillStepSelect,
         .skillStepExplain, .skillRunSelect, .skillExamplePreview,
-        .skillDisplayTransfer, .displayShow,
+        .skillDisplayTransfer, .displayShow, .displayReturn,
     ]
 
     private static let secondaryTargetActions: Set<ConsoleAction> = [

@@ -20,6 +20,10 @@ final class SupportingDisplayCoordinator {
         /// The same content was already presented on that screen; nothing
         /// reopened.
         case alreadyShowing(title: String, screen: String)
+        /// The result left the display and is open in the main window.
+        case returned(title: String)
+        /// The result was not on the display; it is open in the main window.
+        case alreadyInMain(title: String)
         /// Refused before anything opened.
         case rejected(code: String, reason: String)
         /// Opened but not confirmed (timeout, disconnect, superseded).
@@ -27,8 +31,8 @@ final class SupportingDisplayCoordinator {
 
         var status: String {
             switch self {
-            case .presented: return "ok"
-            case .alreadyShowing: return "noop"
+            case .presented, .returned: return "ok"
+            case .alreadyShowing, .alreadyInMain: return "noop"
             case .rejected, .failed: return "error"
             }
         }
@@ -37,6 +41,8 @@ final class SupportingDisplayCoordinator {
             switch self {
             case .presented: return "display_presented"
             case .alreadyShowing: return "already_showing"
+            case .returned: return "returned_to_main"
+            case .alreadyInMain: return "already_in_main"
             case .rejected(let code, _), .failed(let code, _): return code
             }
         }
@@ -45,6 +51,8 @@ final class SupportingDisplayCoordinator {
             switch self {
             case .presented(let title, let screen): return "\(Self.sentence(title)) is now on \(screen)."
             case .alreadyShowing(let title, let screen): return "\(Self.sentence(title)) is already on \(screen)."
+            case .returned(let title): return "\(Self.sentence(title)) is back in the main window."
+            case .alreadyInMain(let title): return "\(Self.sentence(title)) is already in the main window."
             case .rejected(_, let reason), .failed(_, let reason): return reason
             }
         }
@@ -55,7 +63,7 @@ final class SupportingDisplayCoordinator {
 
         var succeeded: Bool {
             switch self {
-            case .presented, .alreadyShowing: return true
+            case .presented, .alreadyShowing, .returned, .alreadyInMain: return true
             case .rejected, .failed: return false
             }
         }
@@ -302,6 +310,60 @@ final class SupportingDisplayCoordinator {
             }
             await environment.pause()
         }
+    }
+
+    // MARK: Return
+
+    /// Bring one result back to the main window (Larry, 2026-12-23: "The
+    /// weather card didn't move back to the main display when I requested
+    /// it"). Voice had only `result_reopen`, which selects the result and
+    /// leaves it on the display, so Mortimer reported a move that never
+    /// happened. Other results stay on the display; its window closes only
+    /// when nothing is left on it. Success means the display no longer shows
+    /// the result and the main window has it open.
+    func returnToMain(_ id: UUID) async -> Outcome {
+        let outcome = await performReturn(id)
+        environment.record("[display return] code=\(outcome.code) screens=\(environment.screens().count)\n")
+        return outcome
+    }
+
+    private func performReturn(_ id: UUID) async -> Outcome {
+        guard workspace.results.contains(where: { $0.id == id }) else {
+            return .rejected(code: "result_unavailable",
+                             reason: "That result is no longer open, so nothing was moved.")
+        }
+        let content = SupportingDisplayContent.result(id)
+        let title = Self.title(for: content, in: workspace)
+        let wasOnDisplay = isPresented(content) || workspace.supportingContent == content
+        if workspace.supportingContent == content {
+            // A transfer of this same result still confirming loses to the return.
+            generation += 1
+            pending = nil
+            workspace.showOriginalDisplayPanels()
+        }
+        display.removeWorkspaceResult(id)
+        if display.isWindowOpen, display.visibleStage(selection: workspace.supportingContent).isEmpty {
+            environment.closeDisplay()
+        }
+        let deadline = environment.now() + environment.confirmTimeout
+        while isPresented(content) || (display.isWindowOpen
+                && display.visibleStage(selection: workspace.supportingContent).isEmpty) {
+            if environment.now() >= deadline {
+                return .failed(code: "not_confirmed",
+                               reason: "The other display didn't confirm that it closed \(title).")
+            }
+            await environment.pause()
+        }
+        workspace.select(id)
+        return wasOnDisplay ? .returned(title: title) : .alreadyInMain(title: title)
+    }
+
+    /// Where a result that is on the display is, for a voice answer about an
+    /// action that only selected it. Nil when the main window shows it.
+    func screenName(presenting id: UUID) -> String? {
+        guard isPresented(.result(id)) else { return nil }
+        let screenID = environment.windowScreenID(.display)
+        return environment.screens().first { $0.id == screenID }.map(Self.name(of:)) ?? "the other display"
     }
 
     /// What the display window renders right now (the main surface's own

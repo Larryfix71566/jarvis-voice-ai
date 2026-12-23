@@ -19,7 +19,7 @@ ALLOWED_ACTIONS = frozenset({
     "graph_zoom", "graph_pan", "graph_filter", "graph_group", "graph_path",
     "graph_path_clear", "graph_inspector", "graph_original", "graph_center",
     "graph_move_node", "panel_detach", "panel_move", "panel_return", "panel_close",
-    "panel_focus", "panel_fullscreen", "panels_return_all", "display_show", "sidecar_width", "sidecar_text",
+    "panel_focus", "panel_fullscreen", "panels_return_all", "display_show", "display_return", "sidecar_width", "sidecar_text",
     "sidecar_scroll_tabs", "appearance_set", "console_caption", "console_status",
     "wave_tuning_open", "wave_tuning_set", "reset_layout", "share_preview", "share_copy",
     "share_save", "share_picker", "share_cancel", "share_source", "input_paste",
@@ -102,7 +102,7 @@ REQUIRED_TARGET_ACTIONS = frozenset({
     "panel_return", "panel_close", "panel_focus", "panel_fullscreen",
     "input_remove",
     "skill_select", "skill_step_select", "skill_step_explain", "skill_run_select", "skill_example_preview",
-    "skill_display_transfer", "display_show",
+    "skill_display_transfer", "display_show", "display_return",
 })
 REQUIRED_SECONDARY_TARGET_ACTIONS = frozenset({"compare_set", "graph_path"})
 
@@ -216,7 +216,7 @@ def validate_request(message: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("atlas_move row and column must be between 1 and 100")
     if action == "graph_search" and "query" in args and len(args["query"]) > 200:
         raise ValueError("graph_search query exceeds 200 characters")
-    if action in {"weather_reuse", "result_reopen"}:
+    if action in {"weather_reuse", "result_reopen", "display_return"}:
         _uuid(message.get("target"), "target")
     if action == "weather_reuse":
         if "origin_request_id" in args:

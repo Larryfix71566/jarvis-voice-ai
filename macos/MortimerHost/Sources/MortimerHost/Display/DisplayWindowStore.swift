@@ -465,6 +465,11 @@ final class DisplayWindowStore {
                height: max(minPanelSize.height, size.height))
     }
 
+    /// Take a workspace result off the display, wherever it rides.
+    func removeWorkspaceResult(_ id: UUID) {
+        for panel in panels where panel.allWorkspaceIDs.contains(id) { close(id: panel.id) }
+    }
+
     func close(id: Int) {
         panels.removeAll { $0.id == id }
         if focusedID == id { focusedID = panels.last?.id; if let focusedID { focus(id: focusedID) } }

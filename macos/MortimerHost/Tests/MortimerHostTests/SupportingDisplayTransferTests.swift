@@ -20,6 +20,8 @@ private final class FakeDisplay {
     var assigned: [String] = []
     var opened = 0
     var closed = 0
+    /// The window ignores a close, as a scene that never goes away would.
+    var stuckOpen = false
     var clock: TimeInterval = 0
     /// What opening the display does; by default it presents on the
     /// assigned screen, as the real scene and placement do.
@@ -55,7 +57,7 @@ private final class FakeDisplay {
             },
             closeDisplay: { [unowned self] in
                 self.closed += 1
-                self.store.setWindowOpen(false)
+                if !self.stuckOpen { self.store.setWindowOpen(false) }
             },
             pause: { [unowned self] in
                 self.clock += 0.25
@@ -382,6 +384,84 @@ final class SupportingDisplayTransferTests: XCTestCase {
             "result_ids": .array([.string(item.id.uuidString)]), "tiles": .number(1),
             "screen_id": .string(FakeDisplay.dell.id), "presented": .bool(true),
         ]))
+    }
+
+    // MARK: Return to the main window (Larry, 2026-12-23)
+
+    func testReturningTheOnlyResultOpensItInMainAndClosesTheEmptyWindow() async throws {
+        let f = fixture()
+        let item = try weather()
+        f.workspace.receive(item)
+        _ = await f.coordinator.transfer(.result(item.id), screenID: nil)
+        XCTAssertTrue(f.workspace.showsConversation)
+        let outcome = await f.coordinator.returnToMain(item.id)
+        XCTAssertEqual(outcome, .returned(title: "Weather"))
+        XCTAssertEqual(outcome.summary, "Weather is back in the main window.")
+        XCTAssertFalse(f.coordinator.isPresented(.result(item.id)))
+        XCTAssertFalse(f.display.isWindowOpen)
+        XCTAssertEqual(f.fake.closed, 1)
+        XCTAssertNil(f.workspace.supportingContent)
+        XCTAssertEqual(f.workspace.activeID, item.id)
+        XCTAssertFalse(f.workspace.showsConversation, "the main window shows the result")
+    }
+
+    func testReturningAResultThatArrivedAsAPanelLeavesTheOthersOnTheDisplay() async throws {
+        let f = fixture()
+        let first = try weather()
+        let second = try payload(#"{"kind":"markdown","title":"Search","body":"x","surface":"window"}"#)
+        for item in [first, second] {
+            f.workspace.receive(item)
+            f.display.apply(item.payload, workspaceID: item.id)
+        }
+        f.fake.assigned = [FakeDisplay.dell.id]
+        f.fake.presentOnAssignedScreen()
+        let outcome = await f.coordinator.returnToMain(first.id)
+        XCTAssertEqual(outcome, .returned(title: "Weather"))
+        XCTAssertFalse(f.coordinator.isPresented(.result(first.id)))
+        XCTAssertTrue(f.coordinator.isPresented(.result(second.id)))
+        XCTAssertTrue(f.display.isWindowOpen)
+        XCTAssertEqual(f.fake.closed, 0)
+        XCTAssertEqual(f.workspace.activeID, first.id)
+    }
+
+    func testReturningAResultAlreadyInMainOrGoneMovesNothing() async throws {
+        let f = fixture()
+        let item = try weather()
+        f.workspace.receive(item)
+        let there = await f.coordinator.returnToMain(item.id)
+        XCTAssertEqual(there, .alreadyInMain(title: "Weather"))
+        XCTAssertEqual(there.status, "noop")
+        XCTAssertEqual(f.workspace.activeID, item.id)
+        let gone = await f.coordinator.returnToMain(UUID())
+        XCTAssertEqual(gone.code, "result_unavailable")
+        XCTAssertEqual(f.fake.closed, 0)
+    }
+
+    func testAReturnIsNotReportedWhenTheDisplayDoesNotClose() async throws {
+        let f = fixture()
+        let item = try weather()
+        f.workspace.receive(item)
+        _ = await f.coordinator.transfer(.result(item.id), screenID: nil)
+        f.fake.stuckOpen = true
+        let outcome = await f.coordinator.returnToMain(item.id)
+        XCTAssertEqual(outcome.code, "not_confirmed")
+        XCTAssertFalse(outcome.succeeded)
+    }
+
+    func testAReturnReplacesATransferOfTheSameResultStillConfirming() async throws {
+        let f = fixture()
+        let item = try weather()
+        f.workspace.receive(item)
+        f.fake.onOpen = {}
+        let coordinator = f.coordinator, id = item.id
+        let transfer = Task { await coordinator.transfer(.result(id), screenID: nil) }
+        while f.workspace.supportingContent == nil { await Task.yield() }
+        let outcome = await f.coordinator.returnToMain(item.id)
+        XCTAssertEqual(outcome, .returned(title: "Weather"))
+        let replaced = await transfer.value
+        XCTAssertEqual(replaced.code, "superseded")
+        XCTAssertNil(f.workspace.supportingContent)
+        XCTAssertEqual(f.workspace.activeID, item.id)
     }
 
     // MARK: Through the console coordinator (voice `display_show`)

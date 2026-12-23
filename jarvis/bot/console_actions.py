@@ -95,6 +95,7 @@ CONSOLE_ACTION_SCHEMA = {
 
 _RESULT_REFERENCE_ACTIONS = frozenset({
     "result_select", "result_close", "result_pin", "result_unpin", "result_reopen", "compare_set",
+    "display_return",
 })
 _INVENTORY_SCOPES = frozenset({
     "all", "results", "panels", "screens", "nodes", "sources", "groups", "attachments",

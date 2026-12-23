@@ -24,6 +24,7 @@ public enum ConsoleAction: String, Codable, Sendable, CaseIterable {
     case panelReturn = "panel_return", panelClose = "panel_close", panelFocus = "panel_focus"
     case panelFullscreen = "panel_fullscreen", panelsReturnAll = "panels_return_all"
     case displayShow = "display_show"
+    case displayReturn = "display_return"
     case sidecarWidth = "sidecar_width", sidecarText = "sidecar_text", sidecarScrollTabs = "sidecar_scroll_tabs"
     case appearanceSet = "appearance_set", consoleCaption = "console_caption", consoleStatus = "console_status"
     case waveTuningOpen = "wave_tuning_open", waveTuningSet = "wave_tuning_set", resetLayout = "reset_layout"
