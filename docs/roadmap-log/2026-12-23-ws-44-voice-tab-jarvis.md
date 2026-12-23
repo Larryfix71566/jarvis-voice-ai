@@ -9,7 +9,7 @@ prs: []
 
 Request (2026-12-23, relayed in the task brief): "We are looking to tune Jarvis specifically." The Voice tab from #570 had Jarvis in its picker with the sliders greyed out. Jarvis now has its own sliders in that tab. Landed via this PR.
 
-The Jarvis controls come from PR #571 (another Claude session, branch `claude/ws44-voice-tuning-20261222`, a browser page at `/tune`). Its Full Isolation and pitch helper work was ported here into #570's routes and the native tab. Its page, its `/tune` routes and its settings format were not. The scope record for touching the Full Isolation files is CX-45 (claim PR #569, on `main`). CX-45 names #571's branch. This branch is `claude/project-thread-cpjajl`, and its `macos/` edits stay inside #570's Voice tab files.
+The Jarvis controls come from PR #571 (another Claude session, branch `claude/ws44-voice-tuning-20261222`, a browser page at `/tune`). Its Full Isolation and pitch helper work was ported here into #570's routes and the native tab. Its page, its `/tune` routes and its settings format were not. The scope record for touching the Full Isolation files is CX-45 (claim PR #569, open and not yet merged into `main` on 2026-12-23). CX-45 names #571's branch. This branch is `claude/project-thread-cpjajl`, and its `macos/` edits stay inside #570's Voice tab files.
 
 ## What changed
 
