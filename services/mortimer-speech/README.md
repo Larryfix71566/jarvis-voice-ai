@@ -38,12 +38,16 @@ Under launchd: `python scripts/launchd_gen.py --install --only speech`
 |---|---|
 | `GET /health` | `{"ok": true, "engine": "kokoro-onnx", "sample_rate": 24000}` |
 | `GET /voices` | `{"voices": [...], "sample_rate": 24000}` |
-| `POST /synthesize` `{"text", "voice", "speed"?}` | raw 16-bit signed little-endian mono PCM at 24000 Hz, streamed per phrase; `X-Sample-Rate` header; 400 on a bad request, 503 while a designed voice is not ready, 500 on engine failure |
+| `POST /synthesize` `{"text", "voice", "speed"?, "tune"?, "preview"?}` | raw 16-bit signed little-endian mono PCM at 24000 Hz, streamed per phrase; `X-Sample-Rate` header; 400 on a bad request, 503 while a designed voice is not ready or busy, 500 on engine failure |
 | `POST /warm` `{"voice"}` | starts loading a designed voice and returns at once: `{"ok": true, "voice", "state"}`; 400 for a bad body or unknown voice; a Kokoro voice answers `ready` |
 
 A client that hangs up mid-stream (barge-in) stops the synthesis.
+`POST /synthesize`, `POST /warm` and `PUT /tuning/{voice}` answer 403 to any
+request carrying an `Origin` header: a browser sends one even on a "simple"
+cross-site POST, and the bot (aiohttp) and the native app (URLSession) send
+none. Before this, any web page open on the Mac could make Mortimer speak.
 
-## Voice tuning (Kokoro voices)
+## Voice tuning
 
 The native app's drawer has a **Voice** tab that plays a line, lets you move
 sliders, and saves the result. Everything it does goes through three
@@ -51,9 +55,10 @@ additions to this service (`tuning.py`); the bot is not involved.
 
 | Route | Result |
 |---|---|
-| `GET /tuning` | saved settings, `defaults`, slider `ranges`, `notes`, each voice's `knobs` (all for Kokoro voices, none for designed voices), and the Kokoro voices `blend` can use |
-| `PUT /tuning/{voice}` | replaces one Kokoro voice's settings and saves them; 403 if the request carries an `Origin` header (browsers always do), 400 for an unknown voice, a designed voice ("not tunable yet") or a bad value |
+| `GET /tuning` | saved settings, `defaults`, slider `ranges`, `notes`, each voice's `knobs`, and the Kokoro voices `blend` can use. A designed voice's row also carries its own `ranges` (each with a `group`: delivery, tone, advanced) and `notes`, and a `note` when something needs saying |
+| `PUT /tuning/{voice}` | replaces one voice's settings and saves them; 403 if the request carries an `Origin` header, 400 for an unknown voice or a bad value |
 | `POST /synthesize` `"tune": {...}` | optional; overrides the saved settings for that request only |
+| `POST /synthesize` `"preview": true` | optional; marks a tab preview. Kokoro ignores it. For a designed voice the take is seeded (seed 1, so every replay is the same take; the worker is reseeded at random afterwards, so live speech stays varied), the clip is sent whole, and live speech wins: a preview is refused while Mortimer speaks with that voice and is stopped by a live sentence or a newer preview, each as `503` with `state: "busy"` |
 
 Settings live in `models/tuning.json` (git-ignored; override the path with
 `MORTIMER_SPEECH_TUNING_FILE`), keyed by the voice id the bot sends:
@@ -84,8 +89,42 @@ undo.
 | `gain_db` | -12 to +6 | output level, then a soft limiter above about -1 dBFS |
 
 The EQ, pitch and gain run in numpy on each streamed chunk with state carried
-across chunks; they run only when one of them is non-zero. Designed voices
-(Jarvis) are not tunable yet: their sound is the Full Isolation chain.
+across chunks; they run only when one of them is non-zero.
+
+### Designed voices (Jarvis)
+
+A designed voice is tunable once it is `ready` (before that its row says it is
+loading; press Revert in the tab to look again). Values are absolute and their
+defaults are today's sound; only values that differ from the default are kept
+or applied, so a voice with nothing saved, or with every slider where it
+started, takes exactly the code path it took before tuning. The four bands
+reuse Kokoro's keys because they are the same four places in the spectrum, but
+for Jarvis they are the Full Isolation chain's own peaking filters.
+
+| Knob | Range (default) | Applied by | Voices |
+|---|---|---|---|
+| `speed` (Pace) | 0.8 to 1.25 (1.0) | pitch helper `--rate-milli` (`tuning.helper_args`) | Full Isolation |
+| `pitch_cents` | -400 to +600 (+100) | pitch helper `--cents` | Full Isolation |
+| `expressiveness` | 0.5 to 1.1 (model's own) | `generate(temperature=)` (`tuning.generate_args`) | all designed |
+| `body_db`, `mud_db`, `presence_db`, `air_db` | -6 to +6 (1.9, -1.5, 1.8, 0.65) | the four peaking filters (`tuning.isolation_params` → `full_isolation.IsolationStream`) | Full Isolation |
+| `gain_db` (Volume) | -12 to +6 (0) | output gain and soft limiter (`tuning.designed_pcm`) | all designed |
+| `overlap` (advanced) | 3 to 32 (16) | pitch helper `--overlap` | Full Isolation |
+| `body_hz`/`_q` … `air_hz`/`_q` (advanced) | see `DESIGNED_KNOBS` (225/0.85, 360/0.85, 2850/0.9, 5300/1.1) | the same four filters | Full Isolation |
+| `top_p`, `top_k`, `repetition_penalty` (advanced) | 0.7 to 1, 10 to 100, 1.5 to 2 (model's own) | `generate(top_p=, top_k=, repetition_penalty=)` | all designed |
+
+The sampling knobs (mlx-audio 0.6.9 `Qwen3TTS.generate` takes all four by
+these names) appear only once the model is loaded, because their defaults are
+read from it (`Qwen3TTS._resolve_generation_options`: the checkpoint's
+generation config, else 0.9, 50, 1.0, 1.05). mlx-audio raises the repetition
+penalty to at least 1.5 when cloning from a reference, so the slider starts
+there. Pitch, pace and smoothing need the rebuilt pitch helper
+(`setup.sh --pitch-helper`); with an older build they are hidden and the row
+says so, and saved values for them are ignored with one warning. If saved
+settings fail before any audio (a helper that rejects them, a value the model
+refuses), that sentence is spoken again with the original sound, not handed to
+the fallback voice, and the row says so until a later sentence works with
+them or they are saved again. A top-level `speed` is still ignored for
+designed voices; the bot never sends one.
 
 ## Designed voice (optional)
 
@@ -155,6 +194,10 @@ nothing (it says so).
 `aiohttp`; it skips if that is absent. Kokoro itself is never needed by tests.
 `test_mortimer_speech_tuning.py` covers the settings file, the tuning routes and
 the post chain the same way (aiohttp and numpy).
+`test_mortimer_speech_tuning_jarvis.py` covers designed-voice tuning with a fake
+model, a fake denoiser and a fake pitch helper that speaks the real pipe
+protocol (aiohttp, numpy and scipy); it checks that nothing saved reproduces
+the original chain byte for byte.
 `test_mortimer_speech_designed.py` and `test_design_voice.py` cover the designed
 voice with injected fake loaders; mlx is never needed.
 
@@ -163,6 +206,10 @@ voice with injected fake loaders; mlx is never needed.
 Full Isolation v1 keeps the selected British reference's tone, applies the
 24 kHz richness EQ, local DPDFNet noise isolation, continuous Core Audio
 pitch (+100 cents, unchanged pace), and clarity EQ. No echo is added.
+Those are the defaults; the Voice tab can change each of them (see Voice
+tuning). After pulling a change to `full_isolation_pitch.swift`, rebuild only
+the helper with `bash setup.sh --pitch-helper` (it keeps the old helper if the
+new one does not answer `--capabilities`), then restart the service.
 Kokoro and other designed voices are unchanged when not using this effect.
 
 On an Apple silicon Mac with Python 3.12 and Xcode command-line tools, use

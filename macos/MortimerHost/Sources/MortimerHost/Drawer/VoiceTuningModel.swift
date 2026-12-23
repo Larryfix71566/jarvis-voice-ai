@@ -158,8 +158,33 @@ final class VoiceTuningModel {
         return row.note ?? "This voice isn't adjustable yet."
     }
 
+    /// What the tab says under the voice picker: why it is greyed out, or a
+    /// note the service has for a tunable voice (an old pitch helper, saved
+    /// settings that could not be spoken).
+    var voiceNote: String? {
+        untunableNote ?? (isTunable ? selectedRow?.note : nil)
+    }
+
     func supports(_ knob: String) -> Bool {
         isTunable && (selectedRow?.knobs.contains(knob) ?? false)
+    }
+
+    /// Every numeric knob of the selected voice: the shared ones, then any
+    /// the service lists for this voice alone (Jarvis's expressiveness and
+    /// advanced settings), in the service's order.
+    var knobKeys: [String] {
+        let extra = (selectedRow?.knobs ?? []).filter { $0 != "blend" && !Self.numericKeys.contains($0) }
+        return Self.numericKeys + extra
+    }
+
+    /// The selected voice's own knobs in a group ("delivery", "advanced"),
+    /// beyond the shared ones the tab always draws.
+    func extraKeys(group: String) -> [String] {
+        knobKeys.filter { !Self.numericKeys.contains($0) && (range($0).group ?? "advanced") == group }
+    }
+
+    func note(_ key: String) -> String? {
+        selectedRow?.notes?[key] ?? info?.notes?[key]
     }
 
     var blendAvailable: Bool { supports("blend") }
@@ -167,6 +192,7 @@ final class VoiceTuningModel {
     var blendVoices: [String] { info?.blend.voices ?? [] }
 
     func range(_ key: String) -> KnobRange {
+        if let r = selectedRow?.ranges?[key], r.min < r.max { return r }
         if let r = info?.ranges[key], r.min < r.max { return r }
         return Self.fallbackRanges[key]
             ?? KnobRange(label: key, min: 0, max: 1, step: 0.01, defaultValue: 0, unit: "")
@@ -186,7 +212,7 @@ final class VoiceTuningModel {
     /// "N changes not saved": changed sliders, with the blend counted once.
     var changedCount: Int {
         guard isTunable else { return 0 }
-        let numeric = Self.numericKeys.filter { supports($0) && isModified($0) }.count
+        let numeric = knobKeys.filter { supports($0) && isModified($0) }.count
         return numeric + (blendAvailable && blendModified ? 1 : 0)
     }
 
@@ -208,7 +234,7 @@ final class VoiceTuningModel {
     /// The settings the sliders show now, in the service's shape.
     func currentSettings() -> VoiceSettings {
         var out: [String: Double] = [:]
-        for key in Self.numericKeys where supports(key) { out[key] = value(key) }
+        for key in knobKeys where supports(key) { out[key] = value(key) }
         let blend = blendAvailable ? Self.canonicalBlend(blendSlots, voice: selectedVoice) : []
         return VoiceSettings(values: out, blend: blend)
     }
@@ -312,8 +338,11 @@ final class VoiceTuningModel {
         guard let info else { return }
         let entry = info.saved[selectedVoice] ?? VoiceSettings()
         var saved: [String: Double] = [:]
-        for key in Self.numericKeys {
-            saved[key] = entry.values[key] ?? info.defaults.values[key] ?? range(key).defaultValue
+        let own = selectedRow?.ranges
+        for key in knobKeys {
+            // A designed voice's own default first: Kokoro's 0 dB is not Jarvis's.
+            saved[key] = entry.values[key] ?? own?[key]?.defaultValue
+                ?? info.defaults.values[key] ?? range(key).defaultValue
         }
         savedValues = saved
         savedSlots = Self.slots(for: selectedVoice, blend: entry.blend)

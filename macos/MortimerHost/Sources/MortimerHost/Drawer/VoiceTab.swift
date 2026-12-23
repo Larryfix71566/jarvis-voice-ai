@@ -12,6 +12,7 @@ import JarvisKit
 struct VoiceTab: View {
     @Bindable var model: VoiceTuningModel
     @EnvironmentObject private var client: JarvisClient
+    @State private var showAdvanced = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -38,11 +39,15 @@ struct VoiceTab: View {
                         previewSection
                         if model.blendAvailable {
                             blendSection
-                        } else if model.isTunable, let reason = model.info?.blend.reason {
+                        } else if model.isTunable, model.selectedRow?.engine == "kokoro",
+                                  let reason = model.info?.blend.reason {
                             hint("Identity blend: \(reason).")
                         }
                         deliverySection
                         toneSection
+                        if !model.extraKeys(group: "advanced").isEmpty {
+                            advancedSection
+                        }
                     }
                 }
                 .padding(12)
@@ -75,7 +80,7 @@ struct VoiceTab: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .accessibilityLabel("Voice")
-            if let note = model.untunableNote {
+            if let note = model.voiceNote {
                 hint(note)
             }
         }
@@ -214,9 +219,30 @@ struct VoiceTab: View {
         section("Delivery") {
             sliderRow("speed")
             sliderRow("pitch_cents")
-            if model.isTunable, model.value("pitch_cents") != 0,
-               let note = model.info?.notes?["pitch_cents"] {
+            if model.isTunable, model.value("pitch_cents") != model.range("pitch_cents").defaultValue,
+               let note = model.note("pitch_cents") {
                 hint(note)
+            }
+            ForEach(model.extraKeys(group: "delivery"), id: \.self) { key in
+                sliderRow(key)
+            }
+        }
+    }
+
+    /// A designed voice's finer settings, folded away by default.
+    private var advancedSection: some View {
+        section("Advanced") {
+            DisclosureGroup(isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(model.extraKeys(group: "advanced"), id: \.self) { key in
+                        sliderRow(key)
+                    }
+                }
+                .padding(.top, 4)
+            } label: {
+                Text("Pitch smoothing, band centres, sampling")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.textDim)
             }
         }
     }
@@ -280,7 +306,7 @@ struct VoiceTab: View {
                    in: range.min...range.max, step: range.step,
                    onEditingChanged: { model.sliderEditingChanged($0) })
                 .accessibilityLabel(range.label)
-            Text(Self.format(model.value(key), unit: range.unit))
+            Text(Self.format(model.value(key), unit: range.unit, step: range.step))
                 .font(.system(size: 11, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(enabled && model.isModified(key) ? AppTheme.attn : AppTheme.textDim)
@@ -288,7 +314,7 @@ struct VoiceTab: View {
         }
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
-        .help(model.info?.notes?[key] ?? "")
+        .help(model.note(key) ?? "")
     }
 
     private func section<Content: View>(_ title: String, trailing: String? = nil,
@@ -320,12 +346,13 @@ struct VoiceTab: View {
 
     // MARK: - Formatting (static, testable)
 
-    static func format(_ value: Double, unit: String) -> String {
+    static func format(_ value: Double, unit: String, step: Double = 0.01) -> String {
         switch unit {
         case "x": return String(format: "%.2f×", value)
         case "cents": return String(format: "%+.0f¢", value)
         case "dB": return String(format: "%+.1f dB", value)
-        default: return String(format: "%.2f", value)
+        case "Hz": return String(format: "%.0f Hz", value)
+        default: return String(format: step >= 1 ? "%.0f" : "%.2f", value)
         }
     }
 

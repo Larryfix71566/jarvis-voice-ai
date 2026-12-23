@@ -80,16 +80,52 @@ final class VoiceTuningModelTests: XCTestCase {
                 TunableVoice(voice: "bm_daniel", engine: "kokoro", tunable: true, knobs: kokoroKnobs, note: nil),
                 TunableVoice(voice: "bm_george", engine: "kokoro", tunable: true, knobs: kokoroKnobs, note: nil),
                 TunableVoice(voice: "designed:jarvis", engine: "designed", tunable: false, knobs: [],
-                             note: "Jarvis's pitch and tone aren't adjustable yet"),
+                             note: "This voice is still loading (loading); its sliders appear once it is ready."),
             ],
             blend: BlendInfo(available: true, maxVoices: 3, voices: ["bm_daniel", "bm_fable", "bm_george"], reason: nil),
             file: "/tmp/tuning.json", fileError: nil)
     }
 
-    private func makeModel(saved: [String: VoiceSettings] = [:], mic: Mic? = Mic(true))
+    /// Jarvis as a ready Full Isolation voice: its own knobs, ranges and notes,
+    /// the way GET /tuning reports them (services/mortimer-speech/tuning.py).
+    static let jarvisKnobs = ["speed", "pitch_cents", "expressiveness", "body_db", "mud_db", "presence_db",
+                              "air_db", "gain_db", "overlap", "body_hz", "top_k"]
+    static let jarvisRanges: [String: KnobRange] = [
+        "speed": KnobRange(label: "Pace", min: 0.8, max: 1.25, step: 0.05, defaultValue: 1, unit: "x", group: "delivery"),
+        "pitch_cents": KnobRange(label: "Pitch", min: -400, max: 600, step: 10, defaultValue: 100, unit: "cents",
+                                 group: "delivery"),
+        "expressiveness": KnobRange(label: "Expressiveness", min: 0.5, max: 1.1, step: 0.05, defaultValue: 0.9,
+                                    unit: "", group: "delivery"),
+        "body_db": KnobRange(label: "Body", min: -6, max: 6, step: 0.1, defaultValue: 1.9, unit: "dB", group: "tone"),
+        "mud_db": KnobRange(label: "Mud", min: -6, max: 6, step: 0.1, defaultValue: -1.5, unit: "dB", group: "tone"),
+        "presence_db": KnobRange(label: "Presence", min: -6, max: 6, step: 0.1, defaultValue: 1.8, unit: "dB",
+                                 group: "tone"),
+        "air_db": KnobRange(label: "Air", min: -6, max: 6, step: 0.05, defaultValue: 0.65, unit: "dB", group: "tone"),
+        "gain_db": KnobRange(label: "Volume", min: -12, max: 6, step: 0.5, defaultValue: 0, unit: "dB", group: "tone"),
+        "overlap": KnobRange(label: "Pitch smoothing", min: 3, max: 32, step: 1, defaultValue: 16, unit: "",
+                             group: "advanced"),
+        "body_hz": KnobRange(label: "Body centre", min: 120, max: 320, step: 5, defaultValue: 225, unit: "Hz",
+                             group: "advanced"),
+        "top_k": KnobRange(label: "Choices per step", min: 10, max: 100, step: 5, defaultValue: 50, unit: "",
+                           group: "advanced"),
+    ]
+
+    static func jarvisInfo(saved: [String: VoiceSettings] = [:], knobs: [String] = VoiceTuningModelTests.jarvisKnobs,
+                           note: String? = nil) -> VoiceTuningInfo {
+        let base = info(saved: saved)
+        var voices = base.voices.filter { $0.voice != "designed:jarvis" }
+        voices.append(TunableVoice(voice: "designed:jarvis", engine: "designed", tunable: true, knobs: knobs,
+                                   note: note, ranges: jarvisRanges,
+                                   notes: ["pitch_cents": "Jarvis is normally raised by 100."]))
+        return VoiceTuningInfo(saved: saved, defaults: base.defaults, ranges: base.ranges, notes: base.notes,
+                               voices: voices, blend: base.blend, file: base.file, fileError: nil)
+    }
+
+    private func makeModel(saved: [String: VoiceSettings] = [:], mic: Mic? = Mic(true),
+                           info: VoiceTuningInfo? = nil)
         async -> (VoiceTuningModel, FakeService, FakePlayer)
     {
-        let service = FakeService(info: Self.info(saved: saved))
+        let service = FakeService(info: info ?? Self.info(saved: saved))
         let player = FakePlayer()
         let model = VoiceTuningModel(service: service, player: player)
         if let mic {
@@ -200,7 +236,9 @@ final class VoiceTuningModelTests: XCTestCase {
         let (model, service, _) = await makeModel()
         model.select("designed:jarvis")
         XCTAssertFalse(model.isTunable)
-        XCTAssertEqual(model.untunableNote, "Jarvis's pitch and tone aren't adjustable yet")
+        XCTAssertEqual(model.untunableNote,
+                       "This voice is still loading (loading); its sliders appear once it is ready.")
+        XCTAssertEqual(model.voiceNote, model.untunableNote)
         model.setValue("speed", 1.5)
         XCTAssertEqual(model.changedCount, 0)
         XCTAssertFalse(model.canSave)
@@ -212,6 +250,65 @@ final class VoiceTuningModelTests: XCTestCase {
         model.sliderEditingChanged(false)
         await settle()
         XCTAssertEqual(service.synthCalls.count, 1)
+    }
+
+    func testJarvisDrawsItsOwnKnobsRangesAndDefaults() async {
+        let (model, _, _) = await makeModel(info: Self.jarvisInfo())
+        model.select("designed:jarvis")
+        XCTAssertTrue(model.isTunable)
+        XCTAssertNil(model.voiceNote)
+        XCTAssertEqual(model.value("pitch_cents"), 100)
+        XCTAssertEqual(model.value("body_db"), 1.9)
+        XCTAssertEqual(model.value("expressiveness"), 0.9)
+        XCTAssertEqual(model.range("speed").label, "Pace")
+        XCTAssertEqual(model.range("gain_db").label, "Volume")
+        XCTAssertEqual(model.note("pitch_cents"), "Jarvis is normally raised by 100.")
+        XCTAssertEqual(model.extraKeys(group: "delivery"), ["expressiveness"])
+        XCTAssertEqual(model.extraKeys(group: "advanced"), ["overlap", "body_hz", "top_k"])
+        XCTAssertFalse(model.blendAvailable)
+        XCTAssertEqual(model.changedCount, 0)
+        XCTAssertFalse(model.canSave)
+        // Back on Daniel, Kokoro's own ranges and defaults are untouched.
+        model.select("bm_daniel")
+        XCTAssertEqual(model.value("pitch_cents"), 0)
+        XCTAssertEqual(model.range("speed").label, "Speed")
+        XCTAssertEqual(model.knobKeys, VoiceTuningModel.numericKeys)
+        XCTAssertEqual(model.extraKeys(group: "advanced"), [])
+    }
+
+    func testJarvisPreviewAndSaveCarryItsKnobs() async {
+        let (model, service, _) = await makeModel(info: Self.jarvisInfo())
+        model.select("designed:jarvis")
+        model.setValue("pitch_cents", 150)
+        model.setValue("top_k", 30)
+        XCTAssertEqual(model.changedCount, 2)
+        model.sliderEditingChanged(false)
+        await settle()
+        let tune = service.synthCalls.last?.tune
+        XCTAssertEqual(service.synthCalls.last?.voice, "designed:jarvis")
+        XCTAssertEqual(tune?.values["pitch_cents"], 150)
+        XCTAssertEqual(tune?.values["top_k"], 30)
+        XCTAssertEqual(tune?.values["body_db"], 1.9)
+        XCTAssertEqual(Set(tune?.values.keys.map { $0 } ?? []), Set(Self.jarvisKnobs))
+        XCTAssertEqual(tune?.blend, [])
+        await model.save()
+        XCTAssertEqual(service.saves.last?.voice, "designed:jarvis")
+        XCTAssertEqual(model.changedCount, 0)
+    }
+
+    func testJarvisSavedValuesAndOldHelperNote() async {
+        let note = "Pace, pitch and pitch smoothing need the rebuilt pitch helper."
+        let knobs = Self.jarvisKnobs.filter { !["speed", "pitch_cents", "overlap"].contains($0) }
+        let (model, _, _) = await makeModel(info: Self.jarvisInfo(
+            saved: ["designed:jarvis": VoiceSettings(values: ["mud_db": -3])], knobs: knobs, note: note))
+        model.select("designed:jarvis")
+        XCTAssertEqual(model.voiceNote, note)
+        XCTAssertEqual(model.value("mud_db"), -3)
+        XCTAssertEqual(model.value("presence_db"), 1.8)
+        XCTAssertFalse(model.supports("pitch_cents"))
+        XCTAssertTrue(model.supports("mud_db"))
+        XCTAssertEqual(model.changedCount, 0)
+        XCTAssertNil(model.currentSettings().values["pitch_cents"])
     }
 
     // MARK: - Preview, replay, busy and unreachable
@@ -368,6 +465,9 @@ final class VoiceTuningModelTests: XCTestCase {
         XCTAssertEqual(VoiceTab.format(0.94, unit: "x"), "0.94×")
         XCTAssertEqual(VoiceTab.format(-150, unit: "cents"), "-150¢")
         XCTAssertEqual(VoiceTab.format(2, unit: "dB"), "+2.0 dB")
+        XCTAssertEqual(VoiceTab.format(2850, unit: "Hz", step: 50), "2850 Hz")
+        XCTAssertEqual(VoiceTab.format(16, unit: "", step: 1), "16")
+        XCTAssertEqual(VoiceTab.format(0.9, unit: "", step: 0.05), "0.90")
         XCTAssertEqual(VoiceTab.displayName("bm_daniel"), "Daniel (bm_daniel)")
         XCTAssertEqual(VoiceTab.displayName("designed:jarvis"), "Jarvis (designed)")
     }

@@ -57,7 +57,8 @@ struct BlendPart: Codable, Equatable, Sendable {
     var weight: Double
 }
 
-/// One slider's range, as `GET /tuning` reports it.
+/// One slider's range, as `GET /tuning` reports it. `group` is set only in a
+/// designed voice's own ranges: "delivery", "tone" or "advanced".
 struct KnobRange: Codable, Equatable, Sendable {
     let label: String
     let min: Double
@@ -65,19 +66,25 @@ struct KnobRange: Codable, Equatable, Sendable {
     let step: Double
     let defaultValue: Double
     let unit: String
+    var group: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case label, min, max, step, unit
+        case label, min, max, step, unit, group
         case defaultValue = "default"
     }
 }
 
+/// One row of `GET /tuning`'s voice list. A designed voice (Jarvis) carries
+/// its own `ranges` and `notes`: its knobs share keys with Kokoro's where they
+/// are the same place in the sound, but its defaults are its own sound.
 struct TunableVoice: Codable, Equatable, Sendable {
     let voice: String
     let engine: String
     let tunable: Bool
     let knobs: [String]
     let note: String?
+    var ranges: [String: KnobRange]? = nil
+    var notes: [String: String]? = nil
 }
 
 struct BlendInfo: Codable, Equatable, Sendable {
@@ -164,10 +171,14 @@ struct SpeechTuningHTTPClient: VoiceTuningService {
         self.session = URLSession(configuration: configuration)
     }
 
+    /// `preview: true` tells the service this is a tab preview: a designed
+    /// voice then uses a fixed seed (the same take on every replay), sends
+    /// the clip whole, and gives way to live speech (503 "busy").
     private struct SynthesizeBody: Encodable {
         let text: String
         let voice: String
         let tune: VoiceSettings?
+        let preview: Bool
     }
 
     func info() async throws -> VoiceTuningInfo {
@@ -193,7 +204,8 @@ struct SpeechTuningHTTPClient: VoiceTuningService {
         var request = URLRequest(url: baseURL.appending(path: "synthesize"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(SynthesizeBody(text: text, voice: voice, tune: tune))
+        request.httpBody = try JSONEncoder().encode(
+            SynthesizeBody(text: text, voice: voice, tune: tune, preview: true))
         let (data, response) = try await send(request)
         let rate = response.value(forHTTPHeaderField: "X-Sample-Rate").flatMap { Int($0) }
             ?? Self.defaultSampleRate
@@ -201,8 +213,8 @@ struct SpeechTuningHTTPClient: VoiceTuningService {
     }
 
     func save(voice: String, settings: VoiceSettings) async throws {
-        // The voice id goes in one path segment; "designed:jarvis" style ids
-        // are never saved (the tab refuses), but encode defensively anyway.
+        // The voice id goes in one path segment ("designed:jarvis" included;
+        // ":" is legal in a path). Encode defensively anyway.
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/")
         let segment = voice.addingPercentEncoding(withAllowedCharacters: allowed) ?? voice
