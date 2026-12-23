@@ -22,7 +22,7 @@ No new port, launchd label, migration or credential. New names, for the batch to
 
 ## What was run
 
-- `pytest tests/unit` on the cloud checkout (Python 3.11, `requirements-lock.txt`): 10441 passed, 133 skipped, 1 failed, 1 error. The failure, `test_current_request_arrival.py::…[interrupted-deferred-True]`, fails on a clean `origin/next` (8150604) too. The error, `test_ws_transport.py::test_build_websocket_transport_wraps_the_fastapi_transport`, passes when its file is run alone, on both trees.
+- `pytest tests/unit` on the cloud checkout (Python 3.11, `requirements-lock.txt`): 10441 passed, 133 skipped, 1 failed, 1 error. A full run of a clean `origin/next` (8150604) gave the same failure and the same error, with 10378 passed (63 fewer: the new file). The failure is `test_current_request_arrival.py::…[interrupted-deferred-True]`. The error is `test_ws_transport.py::test_build_websocket_transport_wraps_the_fastapi_transport`, which passes when its file runs alone.
 - The new `tests/unit/test_mortimer_speech_tuning.py` (63 cases) passes with numpy 1.26 (the bot venv) and with numpy 2.5.5 and kokoro-onnx 0.6.1 (the service's `requirements.txt`).
 - **Real Kokoro** (`bm_daniel`, kokoro-onnx 0.6.1, CPU, Linux). The old and new service gave the same SHA-256 for the same sentence with no settings file. A tuned request (blend 70/30 with `bm_george`, speed, pitch, EQ, gain) and a saved entry both returned audio with no clipping (peak −4.8 dBFS). Nobody listened to it.
 
