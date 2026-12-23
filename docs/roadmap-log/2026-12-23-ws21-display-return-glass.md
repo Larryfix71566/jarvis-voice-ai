@@ -2,7 +2,7 @@
 date: 2026-12-23
 system: claude
 rows: [WS-21, WS-17]
-prs: []
+prs: [575]
 ---
 
 # Bring a result back from the external monitor, and give that window the main window's glass
