@@ -7,7 +7,8 @@ import JarvisKit
 /// and are owned by DrawerState. View-models are owned by app-scoped DrawerModels,
 /// not by the tab views — a tab view unmounting on switch must not
 /// restart its poll or lose a half-finished draft (P6). "costs" added
-/// 2026-09-01 (MORTIMER_OPTIMIZATION_PLAN.md Phase 0 step 9).
+/// 2026-09-01 (MORTIMER_OPTIMIZATION_PLAN.md Phase 0 step 9); "voice"
+/// (WS-44 voice tuning) 2026-12-23.
 struct DrawerView: View {
     @EnvironmentObject private var client: JarvisClient
     @Environment(DrawerState.self) private var drawer
@@ -163,6 +164,8 @@ struct DrawerView: View {
             LogTab()
         case "costs":
             if let costsModel = models.costs { CostsTab(model: costsModel) }
+        case "voice":
+            if let voiceModel = models.voice { VoiceTab(model: voiceModel) }
         default:
             EmptyView()
         }

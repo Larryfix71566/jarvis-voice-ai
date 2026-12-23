@@ -10,7 +10,7 @@ final class DrawerTabStripRenderingTests: XCTestCase {
         _ = NSApplication.shared
         NSApplication.shared.accessibilitySetValue(true,
             forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
-        let view = NSHostingView(rootView: DrawerTabStrip(selectedTab: "costs", attention: [:], select: { _ in })
+        let view = NSHostingView(rootView: DrawerTabStrip(selectedTab: "voice", attention: [:], select: { _ in })
             .environment(\.mortimerReduceMotion, true)
             .padding(8).background(Color.black))
         view.frame = NSRect(x: 0, y: 0, width: 300, height: 64)
@@ -26,7 +26,7 @@ final class DrawerTabStripRenderingTests: XCTestCase {
             let labelSelector = NSSelectorFromString("accessibilityLabel")
             if element.responds(to: labelSelector),
                let label = element.perform(labelSelector)?.takeUnretainedValue() as? String,
-               label == "COSTS", element.responds(to: NSSelectorFromString("accessibilityFrame")),
+               label == "VOICE", element.responds(to: NSSelectorFromString("accessibilityFrame")),
                let frame = element.value(forKey: "accessibilityFrame") as? NSValue {
                 selectedFrames.append(frame.rectValue)
             }
@@ -175,7 +175,7 @@ final class DrawerTabStripRenderingTests: XCTestCase {
             }
             visit(view); return found
         }
-        for (arrow, endLabel) in [("Scroll tabs right", "COSTS"), ("Scroll tabs left", "REPO")] {
+        for (arrow, endLabel) in [("Scroll tabs right", "VOICE"), ("Scroll tabs left", "REPO")] {
             var presses = 0
             for _ in 0..<16 {
                 let button = try XCTUnwrap(controls()[arrow])

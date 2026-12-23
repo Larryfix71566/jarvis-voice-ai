@@ -47,12 +47,12 @@ final class DrawerTabStripKeyboardTests: XCTestCase {
 
         press(.end, in: window)
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
-        XCTAssertEqual(selection.tab, "costs", "End must select the last tab")
+        XCTAssertEqual(selection.tab, "voice", "End must select the last tab")
         try assertSelectedLabelVisible(selection.tab, view: view, window: window)
 
         press(.right, in: window)
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        XCTAssertEqual(selection.tab, "costs", "→ at the last tab must not wrap")
+        XCTAssertEqual(selection.tab, "voice", "→ at the last tab must not wrap")
 
         press(.home, in: window)
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
