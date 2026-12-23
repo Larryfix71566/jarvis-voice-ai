@@ -54,15 +54,20 @@ def helper_can_tune(executable: Path) -> bool:
 
     The first build ignores its arguments, so without this question a pitch
     slider would silently do nothing. That build sees end-of-input and exits.
+    Asked twice before believing "no": the answer holds until the next restart,
+    and one slow start on a busy Mac must not switch pitch off for that long.
     """
-    try:
-        answer = subprocess.run(
-            [str(executable), "--capabilities"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=PROBE_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return answer.returncode == 0 and answer.stdout == CAPABILITY
+    for _ in range(2):
+        try:
+            answer = subprocess.run(
+                [str(executable), "--capabilities"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=PROBE_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if answer.returncode == 0 and answer.stdout == CAPABILITY:
+            return True
+    return False
 
 
 class PitchPipe:

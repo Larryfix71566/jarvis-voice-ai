@@ -32,10 +32,10 @@ class NoVoices:
         return []
 
 
-def get(path="/tune", **headers):
+def get(path="/tune", method="GET", **headers):
     async def go():
         async with TestClient(TestServer(ms.make_app(NoVoices()))) as client:
-            reply = await client.get(path, headers=headers)
+            reply = await client.request(method, path, headers=headers)
             return reply.status, reply.headers, await reply.text()
     return asyncio.run(go())
 
@@ -60,11 +60,32 @@ def test_page_is_served_with_its_headers():
         "form-action": "'none'"}
 
 
-def test_a_link_or_frame_on_another_site_is_refused():
+def navigation(site="cross-site", mode="navigate", dest="document", **more):
+    return {"Sec-Fetch-Site": site, "Sec-Fetch-Mode": mode, "Sec-Fetch-Dest": dest, **more}
+
+
+def test_a_link_on_another_site_opens_the_page():
     for site in ("cross-site", "same-site"):
-        status, _, body = get(**{"Sec-Fetch-Site": site})
-        assert status == 403 and "<html" not in body
-    assert get(Host="evil.example")[0] == 403
+        assert get(**navigation(site))[0] == 200
+        assert get(method="HEAD", **navigation(site))[0] == 200
+
+
+def test_nothing_else_from_another_site_is_served():
+    refused = [
+        dict(headers=navigation(dest="iframe")), dict(headers=navigation(dest="frame")),
+        dict(headers=navigation(dest="embed")), dict(headers=navigation(mode="no-cors")),
+        dict(headers={"Sec-Fetch-Site": "cross-site"}),
+        dict(headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}),
+        dict(headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "document"}),
+        dict(headers=navigation(Host="evil.example")),
+        dict(headers=navigation(Origin="https://evil.example")),
+        dict(headers=navigation(), method="POST"),
+        *(dict(headers=navigation(), path=path)
+          for path in ("/tune/", "/tune/state", "/health", "/voices")),
+    ]
+    for case in refused:
+        status, _, body = get(case.get("path", "/tune"), case.get("method", "GET"), **case["headers"])
+        assert status == 403 and "<html" not in body, case
 
 
 # ---------------------------------------------------------------- what is in it
@@ -113,8 +134,22 @@ def test_sliders_are_drawn_from_the_state_not_listed_here():
     assert set(js_list("LEFT_FIRST")) <= {c.id for c in tuning.CONTROLS if c.group != "tone"}
 
 
-def test_page_knows_which_settings_need_the_new_helper():
-    assert js_list("HELPER_IDS") == list(tuning.HELPER_IDS)
+def test_the_service_says_which_settings_need_the_new_helper():
+    for kind in (tuning.KOKORO, tuning.DESIGNED, tuning.ISOLATION):
+        needing = {c.id for c in tuning.controls_for(kind) if c.as_json()["needs_helper"]}
+        assert needing == (set(tuning.HELPER_IDS) if kind == tuning.ISOLATION else set())
+    assert "c.needs_helper" in SCRIPT and "HELPER_IDS" not in SCRIPT
+
+
+def test_page_shows_the_warnings_the_service_sends():
+    assert "[service.warning, info.warning]" in SCRIPT
+    assert "if (worked) loadState();" in SCRIPT  # a save clears a settled one
+
+
+def test_a_voice_that_failed_to_load_is_retried_only_when_asked():
+    """Previews do not reload it, so the page's play button has to ask."""
+    assert "if (info.state !== 'ready' && info.state !== 'loading') warm();" in SCRIPT
+    assert "couldn’t start. Press play to try again" in SCRIPT
 
 
 def test_page_knows_mortimers_voice_list():
@@ -129,7 +164,7 @@ def test_every_unit_and_field_has_a_place():
     assert "c.stage === 'model'" in SCRIPT and "model" in {c.stage for c in tuning.CONTROLS}
     sent = set(tuning.CONTROLS[0].as_json())
     assert {"id", "label", "group", "help", "unit", "min", "max", "step", "default", "stage",
-            "integer", "advanced"} <= sent
+            "integer", "advanced", "needs_helper"} <= sent
 
 
 def test_every_refusal_the_service_can_send_is_worded():

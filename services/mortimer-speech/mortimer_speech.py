@@ -125,6 +125,9 @@ HELPER_TOO_OLD = (
     "The pitch helper installed on this Mac is an older build, so pitch, pace and pitch "
     "smoothing stay at their original values. Run setup.sh --pitch-helper, then restart "
     "the speech service.")
+SAVED_FAILED = (
+    "Mortimer could not speak with the settings saved for this voice, so he used its "
+    "original sound. Change them and save again, or reset to the original.")
 
 
 def _open_stream(engine: Any, text: str, voice: str, speed: float | None) -> AsyncIterator[bytes]:
@@ -163,14 +166,32 @@ class KokoroEngine:
 
     async def stream(self, text: str, voice: str, speed: float | None) -> AsyncIterator[bytes]:
         settings = self.store.get(voice, tuning.KOKORO) if self.store else {}
-        if speed is None:
-            speed = settings.get("pace", 1.0)
         self.cancel_preview()
         self._live += 1
+        spoke = False
+        reason = "no audio"
         try:
-            async with aclosing(self._samples(text, voice, speed)) as source:
-                async for samples in source:
-                    yield tuning.to_pcm(samples, settings)
+            # Saved settings that break the voice must not silence it: until
+            # something was heard, one more go with the original sound.
+            for chosen in ([settings, {}] if settings else [{}]):
+                pace = chosen.get("pace", 1.0) if speed is None else speed
+                try:
+                    async with aclosing(self._samples(text, voice, pace)) as source:
+                        async for samples in source:
+                            pcm = tuning.to_pcm(samples, chosen)
+                            spoke = spoke or bool(pcm)
+                            yield pcm
+                except Exception as exc:  # noqa: BLE001 - re-raised unless there is a second go
+                    if spoke or not chosen:
+                        raise
+                    reason = type(exc).__name__
+                if spoke:
+                    break
+            if spoke and settings:
+                if chosen:
+                    self.store.note_success(voice, tuning.KOKORO, settings)
+                else:
+                    self.store.note_failure(voice, tuning.KOKORO, settings, reason)
         finally:
             self._live -= 1
 
@@ -479,8 +500,15 @@ class DesignedVoiceEngine:
     def preview(self, text: str, voice: str, settings: dict[str, Any],
                 seed: int) -> tuple[bool, AsyncIterator[bytes]]:
         """(came from the cache, audio). Raises before any work if it cannot."""
-        if self._states[voice] != "ready":
-            raise VoiceNotReady(self.warm(voice))
+        state = self._states[voice]
+        if state == "cold":
+            state = self.warm(voice)
+        if state.startswith("failed"):
+            # Loading takes the one worker, and with it live speech on the other
+            # designed voices. Trying again is for /warm, when someone asks.
+            raise VoiceNotReady("failed")
+        if state != "ready":
+            raise VoiceNotReady(state)
         if self._helper_can_tune(voice) is False and any(
                 key in settings for key in tuning.HELPER_IDS):
             raise HelperTooOld()
@@ -560,27 +588,35 @@ class DesignedVoiceEngine:
                     pass
             pending.cancel()
 
-        def open_effects():
+        def open_effects(chosen: dict[str, Any]):
             from contextlib import nullcontext
 
             if effects is None:
                 return nullcontext()
-            return effects.stream(stop, settings) if settings else effects.stream(stop)
+            return effects.stream(stop, chosen) if chosen else effects.stream(stop)
 
-        def produce() -> None:
+        seeded = False
+        spoke = False  # audio was handed over; from here on nothing can be redone
+
+        def send(pcm: bytes) -> None:
+            nonlocal spoke
+            spoke = True
+            put("chunk", pcm)
+
+        def say(chosen: dict[str, Any]) -> None:
+            nonlocal seeded
             source = None
-            seeded = False
             heard: list = []
             try:
                 has_source_audio = False
-                with open_effects() as effect:
+                with open_effects(chosen) as effect:
                     if preview is not None and preview.take is not None:
                         source = iter(preview.take)
                     else:
                         if preview is not None:
                             seeded = True
                             self._seed(preview.seed)
-                        source = self._model_audio(spec, text, settings, stop)
+                        source = self._model_audio(spec, text, chosen, stop)
                     while not stop.is_set():
                         try:
                             audio = next(source)
@@ -599,26 +635,50 @@ class DesignedVoiceEngine:
                             # bot cannot tell from success. With no chunk at
                             # all it answers 500 and the bot falls back.
                             if len(audio):
-                                put("chunk", tuning.to_pcm(audio, settings))
+                                send(tuning.to_pcm(audio, chosen))
                         elif len(audio):
                             has_source_audio = True
                             for pcm in effect.feed(audio):
-                                put("chunk", pcm)
+                                send(pcm)
                     if effect is not None and not stop.is_set():
                         # An effects tail alone must not turn an empty model
                         # result into successful audio and suppress fallback.
                         if not has_source_audio:
                             raise RuntimeError("designed voice produced no audio")
                         for pcm in effect.finish():
-                            put("chunk", pcm)
+                            send(pcm)
+            finally:
+                close = getattr(source, "close", None)
+                if close is not None:
+                    close()
+
+        def second_chance() -> bool:
+            return preview is None and bool(settings) and not spoke and not stop.is_set()
+
+        def produce() -> None:
+            try:
+                reason = "no audio"
+                try:
+                    say(settings)
+                except Exception as exc:  # noqa: BLE001 - re-raised unless there is a second go
+                    if not second_chance():
+                        raise
+                    reason = type(exc).__name__
+                if second_chance():
+                    # Saved settings that break the voice must not leave every
+                    # sentence to the fallback voice: use the original sound.
+                    try:
+                        say({})
+                    finally:
+                        if spoke:  # so it was the settings, not the voice
+                            self.store.note_failure(voice, self._kind(voice), settings, reason)
+                elif preview is None and settings and spoke and not stop.is_set():
+                    self.store.note_success(voice, self._kind(voice), settings)
             except Exception as exc:  # noqa: BLE001 - surfaced to the consumer
                 if effects is not None and not stop.is_set():
                     log.warning("Full Isolation synthesis failed (%s)", type(exc).__name__)
                 put("error", exc if effects is None else VoiceNotReady("local synthesis failed"))
             finally:
-                close = getattr(source, "close", None)
-                if close is not None:
-                    close()
                 if seeded:
                     self._unseed()
                 put("done")
@@ -829,6 +889,7 @@ _PREVIEW_REFUSALS = {
     "replaced": "a newer preview took over",
     "busy": "the voice is still finishing something else; try again",
     "loading": "the voice is still loading; try again in a moment",
+    "failed": "the voice could not be loaded; POST /warm to try again",
 }
 
 
@@ -871,6 +932,13 @@ async def tune_page(request: web.Request) -> web.Response:
                         headers=TUNE_PAGE_HEADERS)
 
 
+def _voice_warning(store: Any, voice: str, helper_can_tune: bool | None) -> str | None:
+    parts = [HELPER_TOO_OLD] if helper_can_tune is False else []
+    if store and store.failed(voice):
+        parts.append(SAVED_FAILED)
+    return " ".join(parts) or None
+
+
 async def tune_state(request: web.Request) -> web.Response:
     engine: Any = request.app[ENGINE_KEY]
     store = getattr(engine, "store", None)
@@ -880,7 +948,7 @@ async def tune_state(request: web.Request) -> web.Response:
             "voice": voice, **info,
             "controls": [c.as_json() for c in tuning.controls_for(info["kind"])],
             "saved": store.get(voice, info["kind"]) if store else {},
-            "warning": HELPER_TOO_OLD if info["helper_can_tune"] is False else None,
+            "warning": _voice_warning(store, voice, info["helper_can_tune"]),
         })
     return web.json_response({
         "ok": True, "sample_rate": SAMPLE_RATE, "can_save": store is not None,
@@ -963,9 +1031,18 @@ def _refusal(request: web.Request) -> str | None:
         if origin.lower() != f"http://{hosts[0].lower()}":
             return "origin not allowed"
     for site in request.headers.getall("Sec-Fetch-Site", []):
-        if site.lower() not in ("same-origin", "none"):
+        if site.lower() not in ("same-origin", "none") and not _opens_the_page(request):
             return "request came from another site"
     return None
+
+
+def _opens_the_page(request: web.Request) -> bool:
+    """Someone clicked a link to the tuning page. The page opens in a tab of its
+    own, where the site with the link can neither read nor press anything; in a
+    frame the destination would be "iframe", and that stays refused."""
+    return (request.method in ("GET", "HEAD") and request.path == "/tune"
+            and request.headers.getall("Sec-Fetch-Mode", []) == ["navigate"]
+            and request.headers.getall("Sec-Fetch-Dest", []) == ["document"])
 
 
 @web.middleware

@@ -46,7 +46,9 @@ A client that hangs up mid-stream (barge-in) stops the synthesis.
 A request is refused with 403 unless its `Host` is this machine (`127.0.0.1`,
 `localhost` or `[::1]`), and if its `Origin` or `Sec-Fetch-Site` shows it came
 from another site. Without this, any page open in a browser could make Mortimer
-speak. The bot and `curl` send neither of the last two and are unaffected.
+speak. The bot and `curl` send neither of the last two and are unaffected. One
+exception: clicking a link to `/tune` from another site opens the page in its own
+tab. Putting it in a frame stays refused.
 
 ## Tuning the voice
 
@@ -69,12 +71,21 @@ defaults and a plain sentence for each.
 
 Send `Content-Type: application/json` on all but the first (415 otherwise). 400
 means a bad value and says which; 409 means the pitch helper is too old (below);
-503 carries a `state`: `speaking`, `loading`, `replaced` or `busy`.
+503 carries a `state`: `speaking`, `loading`, `failed`, `replaced` or `busy`. A
+preview loads a voice that was never loaded, but not one that failed to load:
+`POST /warm` (the page's play button) tries that again. In `/tune/state`, a
+setting with `"needs_helper": true` depends on the pitch helper below.
 
 - **File.** `models/tuning.json` (git-ignored, so deploys leave it alone),
   written whole or not at all. If it is unreadable, or one voice's entry is not
   valid, that voice uses the original sound, `/tune/state` says so, and the file
-  is left as it is until the next save or reset.
+  is left as it is until the next save or reset. That save first keeps the file
+  it could not use as `tuning.json.bad`; an earlier `.bad` is never overwritten.
+- **Settings that do not work.** If a live sentence with saved settings fails
+  before any sound, it is spoken once more with the original sound, and
+  `/tune/state` and the page say so until the settings work again, are saved
+  again or are reset. A failure after sound has started still cuts the sentence
+  short, as it always did, and is not reported on the page.
 - **Same sentence, same take.** The designed voice says a sentence differently
   every time. Previews fix the seed so that a slider is the only thing that
   changed. Live speech is never seeded. The last 8 takes are kept in memory, so

@@ -13,6 +13,7 @@ import importlib.util
 import json
 import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -21,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from aiohttp import ClientPayloadError
+from aiohttp import ClientPayloadError, ClientTimeout
 from aiohttp.test_utils import TestClient, TestServer
 from scipy.signal import firwin, lfilter
 
@@ -49,9 +50,9 @@ def speechlike(n=20000, level=0.3):
 # The accounting full_isolation_pitch.swift implements, with linear resampling
 # in place of Core Audio: it proves counts and timing, not sound quality.
 # cents and overlap nudge the level so their effect is visible in the output.
-HELPER = '''#!{python}
-import json, os, struct, sys
-import numpy as np
+# Plain Python, started bare: it is launched hundreds of times.
+HELPER = '''#!{python} -IS
+import array, json, os, sys
 OLD = {old}
 args = sys.argv[1:]
 with open(os.path.abspath(__file__) + ".log", "a") as fh:
@@ -64,29 +65,31 @@ gain = 1 + (int(opt.get("--cents", 100)) - 100) / 1000 + (int(opt.get("--overlap
 P, L, B = 12000, 4800, 7680
 floor = lambda x: x * 1000 // m
 tail, first = max(L, -(-L * 1000 // m)), floor(P)
+zeros = lambda n: array.array("f", bytes(4 * n))
 def read(n):
-    data = b""
-    while len(data) < n:
-        part = sys.stdin.buffer.read(n - len(data))
-        if not part:
-            if data: sys.exit(1)
-            return None
-        data += part
+    data = sys.stdin.buffer.read(n)
+    if len(data) < n:
+        if data: sys.exit(1)
+        return None
     return data
-buf, offered, done = np.zeros(P, "<f4"), P, floor(P - L)
+buf, offered, done = zeros(P), P, floor(P - L)
+def at(k):
+    i, part = divmod(k * m, 1000)
+    return buf[i] if not part else buf[i] + (buf[i + 1] - buf[i]) * part / 1000
 def send(end):
     global done
-    at = np.arange(max(done, first), max(end, first)) * m / 1000
-    if len(at) and at[-1] > len(buf) - 1 + 1e-9: sys.exit(1)   # read past the input
-    out = (np.interp(at, np.arange(len(buf)), buf) * gain).astype("<f4")
+    ks = range(max(done, first), max(end, first))
+    if len(ks) and ks[-1] * m > (len(buf) - 1) * 1000: sys.exit(1)   # read past the input
+    out = buf[ks.start:ks.stop] if m == 1000 else array.array("f", map(at, ks))
+    if gain != 1: out = array.array("f", (x * gain for x in out))
     done = max(done, end)
-    sys.stdout.buffer.write(struct.pack("<I", len(out)) + out.tobytes()); sys.stdout.buffer.flush()
+    sys.stdout.buffer.write(len(out).to_bytes(4, "little") + out.tobytes()); sys.stdout.buffer.flush()
 while (head := read(4)) is not None:
-    n, = struct.unpack("<I", head)
+    n = int.from_bytes(head, "little")
     if n == 0:
-        buf = np.concatenate([buf, np.zeros(P + L, "<f4")]); send(floor(offered) + tail); break
+        buf.extend(zeros(P + L)); send(floor(offered) + tail); break
     if n > B: sys.exit(1)
-    buf = np.concatenate([buf, np.frombuffer(read(4 * n), "<f4")]); offered += n
+    buf.frombytes(read(4 * n)); offered += n
     send(floor(offered - L))
 '''
 
@@ -127,6 +130,23 @@ class FakeDenoiser:
         return Denoised(np.zeros(961))
 
 
+class Closing:
+    """A generator that remembers whether anyone closed it. (Python would close
+    an abandoned real one by itself and hide the omission.)"""
+
+    def __init__(self, source):
+        self.source, self.closed = source, 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self.source)
+
+    def close(self):
+        self.closed += 1
+
+
 class FakeModel:
     """Unseeded, each take differs; the seed reaches it only on its own thread."""
 
@@ -138,6 +158,8 @@ class FakeModel:
         self.entered = threading.Event()
         self.random = threading.local()
         self.level = 0.3
+        self.refuses = None   # a generate() argument this model chokes on
+        self.runs = []
         self.generate_config = {"temperature": 0.9, "top_k": 50, "top_p": 1.0,
                                 "repetition_penalty": 1.05, "max_new_tokens": 8192}
 
@@ -146,6 +168,13 @@ class FakeModel:
 
     def generate(self, **kw):
         self.calls.append(kw)
+        if self.refuses is not None and self.refuses in kw:
+            raise ValueError(f"cannot do {self.refuses}")
+        run = Closing(self._chunks(kw))
+        self.runs.append(run)
+        return run
+
+    def _chunks(self, kw):
         rng = getattr(self.random, "rng", None) or np.random.default_rng()
         heat = kw.get("temperature", 0.9)
         for _ in range(self.chunks):
@@ -163,12 +192,15 @@ class FakeKokoroLib:
     def __init__(self, *_):
         self.speeds = []
         self.delay = 0.0
+        self.refuses = None   # a speed it chokes on
 
     def get_voices(self):
         return ["bm_daniel", "af_x"]
 
     async def create_stream(self, text, voice, speed, lang):
         self.speeds.append(speed)
+        if speed == self.refuses:
+            raise ValueError("bad speed")
         for _ in range(3):
             await asyncio.sleep(self.delay)
             yield speechlike(int(2400 / speed)), RATE
@@ -195,6 +227,16 @@ def render(isolation, audio, settings=None, chunk=7000) -> bytes:
     with stream as effect:
         out = [p for i in range(0, len(audio), chunk) for p in effect.feed(audio[i:i + chunk])]
         return b"".join(out + list(effect.finish()))
+
+
+async def serve(engine):
+    server = TestServer(ms.make_app(engine))
+    # Test servers cancel a handler whose client left, as the real one does. A
+    # request nobody ends must fail its test soon, not after aiohttp's minutes.
+    await server.start_server(shutdown_timeout=1)
+    client = TestClient(server, timeout=ClientTimeout(total=8))
+    await client.start_server()
+    return client
 
 
 class Rig:
@@ -228,8 +270,7 @@ class Rig:
         for voice in (ISO, PLAIN):
             self.designed.warm(voice)
         await until(lambda: set(self.designed.states().values()) == {"ready"})
-        self.client = TestClient(TestServer(ms.make_app(self.engine), handler_cancellation=True))
-        await self.client.start_server()
+        self.client = await serve(self.engine)
 
     async def stop(self):
         if self.model.gate is not None:
@@ -425,6 +466,15 @@ def test_limiter_leaves_quiet_audio_alone_and_never_exceeds_full_scale():
     assert np.abs(np.diff(tuning.soft_limit(np.linspace(0.7, 0.9, 2001)), 2)).max() < 1e-6  # no kink
 
 
+def test_volume_is_applied_before_the_limiter():
+    audio = np.array([0.1, 0.5, 0.7, 0.9, -0.9])
+    louder = 10 ** (6 / 20)
+    want = (tuning.soft_limit(audio * louder) * 32767).astype("<i2")
+    got = np.frombuffer(tuning.to_pcm(audio, {"volume_db": 6.0}), "<i2")
+    assert np.array_equal(got, want)
+    assert 0.8 * 32767 < got[2] < got[3] < 32767  # eased, neither one cut flat
+
+
 def test_everything_at_maximum_stays_in_range(tmp_path, monkeypatch):
     isolation, _ = make_isolation(tmp_path, monkeypatch)
     loud = {f"{band}_db": 6.0 for band in fi.EQ_BANDS} | {"volume_db": 6.0}
@@ -481,6 +531,20 @@ def test_swift_source_names_the_same_arguments_and_capability():
     assert f'Data("{fi.CAPABILITY.decode().strip()}\\n".utf8)' in source
 
 
+def test_swift_source_keeps_the_original_sound_and_framing():
+    """Text only, since nothing here can compile it: the numbers that make
+    "no arguments" mean the original sound, and the tail that keeps word ends."""
+    source = (SERVICE / "full_isolation_pitch.swift").read_text()
+    for line in ("private let lead = 4800", "private let preRoll = 12000",
+                 "private let block = 7680", "var cents = 100", "var rateMilli = 1000",
+                 "var overlap = 16", "pitch.pitch = Float(settings.cents)",
+                 "pitch.rate = Float(settings.rateMilli) / 1000",
+                 "pitch.overlap = Float(settings.overlap)",
+                 "let tail = max(Int64(lead), outputCeil(Int64(lead)))",
+                 "render(to: outputFloor(offered) + tail, sendFrom: start)"):
+        assert source.count(line) == 1, line
+
+
 def test_probe_survives_a_missing_or_hanging_helper(tmp_path, monkeypatch):
     monkeypatch.setattr(fi, "PROBE_SECONDS", 0.2)
     assert fi.helper_can_tune(tmp_path / "nothing") is False
@@ -488,6 +552,15 @@ def test_probe_survives_a_missing_or_hanging_helper(tmp_path, monkeypatch):
     slow.write_text("#!/bin/sh\nexec sleep 5\n")
     slow.chmod(0o755)
     assert fi.helper_can_tune(slow) is False
+
+
+def test_one_slow_start_does_not_make_the_helper_old(tmp_path, monkeypatch):
+    monkeypatch.setattr(fi, "PROBE_SECONDS", 0.5)
+    helper = tmp_path / "helper"
+    helper.write_text(f"#!/bin/sh\nif [ ! -e {tmp_path}/warm ]; then : > {tmp_path}/warm; "
+                      "exec sleep 5; fi\necho tune-1\n")
+    helper.chmod(0o755)
+    assert fi.helper_can_tune(helper) is True
 
 
 async def test_old_helper_live_speech_keeps_pitch_and_applies_the_rest(
@@ -695,6 +768,277 @@ async def test_a_newer_preview_replaces_the_running_one(rig):
         assert (await resp.json())["state"] == "replaced"
 
 
+async def test_kokoro_speech_stops_a_designed_preview(rig):
+    rig.model.gate = threading.Event()
+    preview = asyncio.create_task(rig.client.post("/tune/preview", json={
+        "voice": PLAIN, "text": "Preview."}))
+    await until(rig.model.entered.is_set)
+    assert await rig.say("bm_daniel")
+    resp = await asyncio.wait_for(preview, 5)
+    assert resp.status == 503 and (await resp.json())["state"] == "speaking"
+
+
+@pytest.mark.parametrize("running,newer", [(PLAIN, "bm_daniel"), ("bm_daniel", PLAIN)])
+async def test_a_preview_replaces_one_on_the_other_engine(rig, running, newer):
+    rig.model.gate = threading.Event()
+    rig.kokoro._kokoro.delay = 0.1
+    first = asyncio.create_task(rig.client.post("/tune/preview", json={
+        "voice": running, "text": "First."}))
+    await until(lambda: rig.model.entered.is_set() or rig.kokoro._halt is not None)
+    second = asyncio.create_task(rig.preview(newer))
+    resp = await asyncio.wait_for(first, 5)
+    assert resp.status == 503 and (await resp.json())["state"] == "replaced"
+    rig.model.gate.set()
+    assert (await second)[1]
+
+
+async def test_a_waiting_sentence_blocks_previews_and_lets_go_when_the_client_leaves(rig):
+    rig.model.gate = threading.Event()
+    preview = asyncio.create_task(rig.client.post("/tune/preview", json={
+        "voice": PLAIN, "text": "Stuck."}))
+    await until(rig.model.entered.is_set)
+    live = asyncio.create_task(rig.client.post("/synthesize", json={"voice": ISO, "text": "Hi."}))
+    await until(lambda: rig.designed._live_waiting == 1)
+    resp = await rig.client.post("/tune/preview", json={"voice": ISO, "text": "Me too."})
+    assert resp.status == 503 and (await resp.json())["state"] == "speaking"
+    live.cancel()
+    await until(lambda: rig.designed._live_waiting == 0)
+    await asyncio.wait_for(preview, 5)
+    rig.model.gate.set()
+    await until(lambda: not rig.designed._busy())
+    assert (await rig.preview(PLAIN))[1]  # and previews work again
+
+
+async def test_a_cancelled_preview_is_told_at_once_and_plays_nothing_more(rig):
+    rig.model.chunks = 10
+    _, audio = rig.designed.preview("Hello.", PLAIN, {}, 1)
+    assert await anext(audio)
+    await until(rig.designed._queue.full)  # two chunks are ready and waiting
+    rig.designed.cancel_preview("speaking")
+    with pytest.raises(ms.VoiceNotReady, match="speaking"):
+        await asyncio.wait_for(anext(audio), 2)
+    await until(lambda: not rig.designed._busy())
+
+
+async def test_an_interrupted_take_is_never_kept(rig):
+    rig.model.gate = threading.Event()
+    _, audio = rig.designed.preview("Hello.", PLAIN, {}, 1)
+    first = asyncio.ensure_future(anext(audio))
+    await until(rig.model.entered.is_set)
+    rig.designed.cancel_preview()     # while the model is making a chunk
+    rig.model.gate.set()
+    with pytest.raises(ms.VoiceNotReady):
+        await asyncio.wait_for(first, 2)
+    await until(lambda: not rig.designed._busy())
+    assert not rig.designed._takes._takes
+
+    _, audio = rig.kokoro.preview("Hello.", "bm_daniel", {}, 1)
+    await anext(audio)
+    await audio.aclose()
+    assert not rig.kokoro._takes._takes and rig.kokoro._halt is None
+
+
+async def test_the_model_is_closed_after_a_full_and_a_broken_off_sentence(rig):
+    await rig.say(PLAIN)
+    rig.model.chunks = 50
+    audio = rig.designed.stream("Hello.", PLAIN, None)
+    await anext(audio)
+    await audio.aclose()
+    await until(lambda: not rig.designed._busy())
+    assert [run.closed for run in rig.model.runs] == [1, 1]
+
+
+async def test_a_take_belongs_to_one_voice_and_one_sentence(rig):
+    assert (await rig.preview("bm_daniel", text="One."))[0] == "0"
+    assert (await rig.preview("af_x", text="One."))[0] == "0"
+    assert (await rig.preview("bm_daniel", text="Two."))[0] == "0"
+    assert (await rig.preview("bm_daniel", text="One."))[0] == "1"
+    assert (await rig.preview(PLAIN, text="One."))[0] == "0"
+    assert (await rig.preview(ISO, text="One."))[0] == "0"
+    assert (await rig.preview(ISO, text="Two."))[0] == "0"
+
+
+# ----------------------------------------------- saved settings that do not work
+
+async def warning_for(rig, voice):
+    state = await (await rig.client.get("/tune/state")).json()
+    return next(v for v in state["voices"] if v["voice"] == voice)["warning"]
+
+
+def break_helper(rig, when="if opt: sys.exit(1)"):
+    text = rig.helper.read_text()
+    rig.helper.write_text(text.replace("m = int(opt", when + "\nm = int(opt", 1))
+    return text
+
+
+async def test_a_helper_that_dies_on_saved_settings_does_not_cost_the_voice(rig, caplog):
+    working = break_helper(rig)
+    assert (await rig.save(ISO, {"pitch_cents": 200}))[1]["warning"] is None  # a plain save
+    for _ in range(2):
+        assert await rig.say(ISO)              # Jarvis, not 503 and the fallback
+        assert helper_runs(rig.helper)[-2:] == [
+            ["--cents", "200", "--rate-milli", "1000", "--overlap", "16"], []]
+    assert "original sound" in await warning_for(rig, ISO)
+    assert await warning_for(rig, PLAIN) is None
+    logged = [r.getMessage() for r in caplog.records if "could not be spoken" in r.getMessage()]
+    assert len(logged) == 1 and ISO in logged[0]
+    assert "Hello." not in caplog.text
+
+    rig.helper.write_text(working)             # it recovers: the warning goes
+    await rig.say(ISO)
+    assert await warning_for(rig, ISO) is None
+
+
+@pytest.mark.parametrize("voice", [ISO, PLAIN])
+async def test_a_value_the_model_refuses_does_not_cost_the_voice(rig, voice):
+    rig.model.refuses = "temperature"
+    await rig.save(voice, {"expressiveness": 0.5, "volume_db": -3})
+    assert await rig.say(voice)
+    assert "temperature" in rig.model.calls[0] and "temperature" not in rig.model.calls[1]
+    assert await warning_for(rig, voice)
+    await rig.save(voice, {"volume_db": -3})   # a save settles it
+    assert await warning_for(rig, voice) is None
+    await rig.say(voice)
+    assert len(rig.model.calls) == 3
+
+
+async def test_settings_that_leave_the_model_silent_are_tried_without_too(rig):
+    chunks = rig.model._chunks
+    rig.model._chunks = lambda kw: iter(()) if "top_k" in kw else chunks(kw)
+    await rig.save(PLAIN, {"top_k": 20})
+    assert await rig.say(PLAIN)
+    assert await warning_for(rig, PLAIN)
+
+
+async def test_kokoro_gets_the_same_second_go(rig):
+    rig.kokoro._kokoro.refuses = 1.2
+    original = await rig.say("bm_daniel")
+    await rig.save("bm_daniel", {"pace": 1.2, "volume_db": -6})
+    assert await rig.say("bm_daniel") == original
+    assert await warning_for(rig, "bm_daniel")
+    rig.kokoro._kokoro.refuses = None
+    assert await rig.say("bm_daniel") != original
+    assert await warning_for(rig, "bm_daniel") is None
+    rig.kokoro._kokoro.refuses = 1.2
+    await rig.say("bm_daniel")
+    await rig.client.delete("/tune/settings", json={"voice": "bm_daniel"})  # a reset settles it
+    assert await warning_for(rig, "bm_daniel") is None
+    # a speed the caller asked for is kept on the second go, and fails like today
+    await rig.save("bm_daniel", {"volume_db": -6})
+    resp = await rig.client.post("/synthesize", json={
+        "voice": "bm_daniel", "text": "Hi.", "speed": 1.2})
+    assert resp.status == 500 and rig.kokoro._kokoro.speeds[-2:] == [1.2, 1.2]
+    assert await warning_for(rig, "bm_daniel") is None  # the settings were not to blame
+
+
+async def test_without_saved_settings_there_is_no_second_go(rig):
+    rig.model.generate = lambda **kw: rig.model.calls.append(kw) or 1 / 0
+    for voice, status in ((ISO, 503), (PLAIN, 500)):
+        resp = await rig.client.post("/synthesize", json={"voice": voice, "text": "Hi."})
+        assert resp.status == status
+        await until(lambda: not rig.designed._busy())
+    assert len(rig.model.calls) == 2
+
+
+async def test_a_voice_that_is_simply_broken_is_not_blamed_on_the_settings(rig):
+    await rig.save(PLAIN, {"volume_db": -3})
+    rig.model.generate = lambda **kw: rig.model.calls.append(kw) or 1 / 0
+    resp = await rig.client.post("/synthesize", json={"voice": PLAIN, "text": "Hi."})
+    assert resp.status == 500 and len(rig.model.calls) == 2
+    assert await warning_for(rig, PLAIN) is None
+
+
+async def test_no_second_go_once_audio_was_sent(rig):
+    await rig.save(PLAIN, {"top_k": 20})
+
+    def breaks_off(kw):
+        yield types.SimpleNamespace(sample_rate=RATE, audio=speechlike(7680))
+        raise RuntimeError("late")
+
+    rig.model._chunks = breaks_off
+    resp = await rig.client.post("/synthesize", json={"voice": PLAIN, "text": "Hi."})
+    with pytest.raises(ClientPayloadError):
+        await resp.read()
+    await until(lambda: not rig.designed._busy())
+    assert len(rig.model.calls) == 1
+
+
+async def test_kokoro_has_no_second_go_once_audio_was_sent(rig, monkeypatch):
+    await rig.save("bm_daniel", {"volume_db": -6})
+    tries = []
+
+    async def breaks_off(text, voice, speed, lang):
+        tries.append(speed)
+        yield speechlike(2400), RATE
+        raise RuntimeError("late")
+
+    monkeypatch.setattr(rig.kokoro._kokoro, "create_stream", breaks_off)
+    resp = await rig.client.post("/synthesize", json={"voice": "bm_daniel", "text": "Hi."})
+    with pytest.raises(ClientPayloadError):
+        await resp.read()
+    assert tries == [1.0]
+
+
+async def test_no_second_go_once_the_client_left(rig, monkeypatch):
+    await rig.save(ISO, {"top_k": 20})
+    opened, stream = [], rig.isolation.stream
+    monkeypatch.setattr(rig.isolation, "stream", lambda *a: opened.append(a) or stream(*a))
+    gate, entered = threading.Event(), threading.Event()
+
+    def fails_later(kw):
+        entered.set()
+        gate.wait(5)
+        raise RuntimeError("too late")
+        yield
+
+    rig.model._chunks = fails_later
+    gone = asyncio.create_task(rig.client.post("/synthesize", json={"voice": ISO, "text": "Hi."}))
+    await until(entered.is_set)
+    gone.cancel()
+    await until(rig.designed._stop.is_set)
+    gate.set()
+    await until(lambda: not rig.designed._busy())
+    # neither the model nor the effects were started again
+    assert len(rig.model.calls) == len(opened) == 1
+    assert await warning_for(rig, ISO) is None
+
+
+async def test_previews_do_not_get_a_second_go(rig):
+    rig.model.refuses = "temperature"
+    resp = await rig.client.post("/tune/preview", json={
+        "voice": PLAIN, "text": "Hi.", "settings": {"expressiveness": 0.5}})
+    assert resp.status == 500 and len(rig.model.calls) == 1  # say so, do not pretend
+
+
+async def test_a_failure_with_settings_changed_meanwhile_warns_about_nothing(rig):
+    rig.store.save(ISO, tuning.ISOLATION, {"pace": 1.1})
+    rig.store.note_failure(ISO, tuning.ISOLATION, {"pace": 0.9}, "OSError")
+    assert rig.store.failed(ISO) is False
+
+
+async def test_a_preview_does_not_reload_a_voice_that_failed(rig):
+    loads = []
+
+    def broken(path):
+        loads.append(path)
+        raise OSError("no network")
+
+    rig.designed._load_reference = broken
+    rig.designed._states[PLAIN] = "failed: no network"
+    for _ in range(3):
+        resp = await rig.client.post("/tune/preview", json={"voice": PLAIN, "text": "Hi."})
+        assert resp.status == 503 and (await resp.json())["state"] == "failed"
+    assert loads == [] and rig.designed.states()[PLAIN].startswith("failed")
+    assert await rig.say(ISO)
+    # asking for it, and live speech, still load it as before
+    resp = await rig.client.post("/warm", json={"voice": PLAIN})
+    assert (await resp.json())["state"] == "loading"
+    await until(lambda: len(loads) == 1 and rig.designed.states()[PLAIN].startswith("failed"))
+    resp = await rig.client.post("/synthesize", json={"voice": PLAIN, "text": "Hi."})
+    assert resp.status == 503 and (await resp.json())["state"] == "loading"
+    await until(lambda: len(loads) == 2)
+
+
 # --------------------------------------------------------------------- the store
 
 def test_store_round_trip_reset_and_no_file_until_a_save(tmp_path):
@@ -770,8 +1114,78 @@ def test_saves_from_many_threads_all_land(tmp_path):
     assert len(json.loads((tmp_path / "tuning.json").read_text())["voices"]) == 20
 
 
+def test_a_slow_disk_does_not_hold_up_live_speech(tmp_path, monkeypatch):
+    store = tuning.TuningStore(tmp_path / "tuning.json")
+    store.save(ISO, tuning.ISOLATION, {"pace": 1.1})
+    syncing, go_on = threading.Event(), threading.Event()
+    monkeypatch.setattr(os, "fsync", lambda _: (syncing.set(), go_on.wait(5)))
+    saves = [threading.Thread(target=store.save, args=(ISO, tuning.ISOLATION, {"pace": pace}))
+             for pace in (0.9, 0.8)]
+    saves[0].start()
+    assert syncing.wait(5)
+    saves[1].start()
+    read = []
+    reader = threading.Thread(target=lambda: read.append(
+        (store.get(ISO, tuning.ISOLATION), store.warning(), store.failed(ISO))))
+    reader.start()
+    reader.join(2)
+    assert read == [({"pace": 1.1}, None, False)]  # still the old value: not on disk yet
+    go_on.set()
+    for save in saves:
+        save.join(5)
+    assert store.get(ISO, tuning.ISOLATION) == {"pace": 0.8}  # writers stayed in line
+    assert json.loads((tmp_path / "tuning.json").read_text())["voices"][ISO] == {"pace": 0.8}
+
+
+def test_the_new_file_is_on_the_disk_before_it_takes_the_name(tmp_path, monkeypatch):
+    order = []
+    sync, replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: order.append("sync") or sync(fd))
+    monkeypatch.setattr(os, "replace", lambda *a: order.append("replace") or replace(*a))
+    tuning.TuningStore(tmp_path / "tuning.json").save(ISO, tuning.ISOLATION, {"pace": 1.1})
+    assert order == ["sync", "replace"]
+
+
+@pytest.mark.parametrize("text", ["{not json", '{"version": 2, "voices": {"x": {"pace": 1.1}}}'])
+@pytest.mark.parametrize("act", ["save", "reset"])
+def test_a_file_we_could_not_use_is_kept_beside_the_new_one(tmp_path, text, act):
+    path, bad = tmp_path / "tuning.json", tmp_path / "tuning.json.bad"
+    path.write_text(text)
+    store = tuning.TuningStore(path)
+    if act == "save":
+        store.save(ISO, tuning.ISOLATION, {"pace": 1.1})
+    else:
+        store.reset(ISO)
+    assert bad.read_text() == text and json.loads(path.read_text())["version"] == 1
+    path.write_text("second bad file")
+    tuning.TuningStore(path).save(ISO, tuning.ISOLATION, {"pace": 0.9})
+    assert bad.read_text() == text  # the first one stays
+    assert tuning.TuningStore(path).get(ISO, tuning.ISOLATION) == {"pace": 0.9}
+    # an ordinary save makes no copy
+    bad.unlink()
+    tuning.TuningStore(path).save(ISO, tuning.ISOLATION, {"pace": 0.8})
+    assert not bad.exists()
+
+
+@pytest.mark.parametrize("depth", [2, 900, 100000])
+def test_a_deeply_nested_entry_does_not_stop_a_save(tmp_path, depth):
+    path = tmp_path / "tuning.json"
+    text = ('{"version": 1, "voices": {"other": {"pace": ' + "[" * depth + "]" * depth
+            + '}, "bm_daniel": {"pace": 1.1}}}')
+    path.write_text(text)
+    store = tuning.TuningStore(path)
+    assert store.get("other", tuning.KOKORO) == {} and store.warning()
+    assert store.save(ISO, tuning.ISOLATION, {"pace": 0.9}) == {"pace": 0.9}
+    assert store.warning() is None
+    assert (tmp_path / "tuning.json.bad").read_text() == text
+    voices = json.loads(path.read_text())["voices"]
+    assert voices[ISO] == {"pace": 0.9} and "other" not in voices
+    if depth == 2:  # the deepest one makes the whole file unreadable
+        assert voices["bm_daniel"] == {"pace": 1.1}
+
+
 async def test_a_disk_failure_is_reported_as_not_saved(rig, monkeypatch):
-    monkeypatch.setattr(rig.store, "_write", lambda *_: (_ for _ in ()).throw(OSError("full")))
+    monkeypatch.setattr(rig.store, "_write", lambda *_, **__: (_ for _ in ()).throw(OSError("full")))
     status, body = await rig.save(ISO, {"pace": 1.1})
     assert status == 500 and "nothing was changed" in body["error"]
     assert rig.store.get(ISO, tuning.ISOLATION) == {}
@@ -799,7 +1213,8 @@ async def test_state_describes_every_voice(rig):
         "id": "pitch_cents", "label": "Pitch", "group": "voice", "unit": "cents",
         "help": "How high or low the voice sits; 100 is one piano key up.",
         "min": -400, "max": 600, "step": 10, "default": 100, "stage": "effect",
-        "integer": True, "advanced": False}
+        "integer": True, "advanced": False, "needs_helper": True}
+    assert not any(c["needs_helper"] for c in daniel["controls"])
 
 
 def test_model_defaults_are_unknown_rather_than_wrong():
@@ -849,8 +1264,7 @@ async def test_bad_previews_are_refused(rig, change):
 
 async def test_preview_of_a_voice_that_is_not_loaded_starts_loading_it(tmp_path, monkeypatch):
     rig = Rig(tmp_path, monkeypatch)
-    rig.client = TestClient(TestServer(ms.make_app(rig.engine)))
-    await rig.client.start_server()
+    rig.client = await serve(rig.engine)
     try:
         state = await (await rig.client.get("/tune/state")).json()
         iso = next(v for v in state["voices"] if v["voice"] == ISO)
@@ -885,8 +1299,7 @@ async def test_an_engine_without_tuning_offers_nothing_and_still_speaks():
             assert speed == 1.0  # not None: older engines know nothing of saved pace
             yield b"\x01\x00"
 
-    client = TestClient(TestServer(ms.make_app(Plain())))
-    await client.start_server()
+    client = await serve(Plain())
     try:
         state = await (await client.get("/tune/state")).json()
         assert state["voices"] == [] and state["can_save"] is False
@@ -936,3 +1349,57 @@ async def test_tuning_writes_need_a_json_request(rig):
         assert await ask(rig, {"Content-Type": "text/plain"}, method, path) == 415
         assert await ask(rig, json_type | {"Origin": "https://evil.example"}, method, path) == 403
         assert await ask(rig, json_type, method, path) == 200
+
+
+# ------------------------------------------------------------- start and set-up
+
+def test_the_service_starts_with_one_settings_file_for_both_engines(tmp_path, monkeypatch):
+    home = tmp_path / "designed" / "iso"
+    home.mkdir(parents=True)
+    (home / "reference.wav").write_bytes(b"RIFF")
+    (home / "voice.json").write_text(json.dumps({
+        "voice": ISO, "ref_audio": "reference.wav", "ref_text": "hello",
+        "reference_sha256": hashlib.sha256(b"RIFF").hexdigest()}))
+    for name in (ms.MODEL_FILE, ms.VOICES_FILE):
+        (tmp_path / name).write_bytes(b"")
+    monkeypatch.setenv("MORTIMER_SPEECH_MODEL_DIR", str(tmp_path))
+    monkeypatch.setenv("MORTIMER_SPEECH_DESIGNED_DIR", str(tmp_path / "designed"))
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", types.SimpleNamespace(Kokoro=FakeKokoroLib))
+    assert ms.TUNING_FILE == SERVICE / "models" / "tuning.json"
+    monkeypatch.setattr(ms, "TUNING_FILE", tmp_path / "tuning.json")
+    apps = []
+    monkeypatch.setattr(ms.web, "run_app", lambda app, **_: apps.append(app))
+    assert ms.main([]) == 0
+    engine = apps[0][ms.ENGINE_KEY]
+    try:
+        store = engine.store
+        assert store is engine._kokoro.store is engine._designed.store
+        store.save("bm_daniel", tuning.KOKORO, {"pace": 1.1})
+        assert (tmp_path / "tuning.json").exists()
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("answer,replaced", [("tune-1", True), ("something else", False), ("", False)])
+def test_setup_keeps_the_old_helper_unless_the_new_one_answers(tmp_path, answer, replaced):
+    """The real setup.sh with a stand-in compiler."""
+    work, tools = tmp_path / "service", tmp_path / "tools"
+    (work / ".venv" / "bin").mkdir(parents=True)
+    tools.mkdir()
+    for name in ("setup.sh", "full_isolation_pitch.swift"):
+        (work / name).write_text((SERVICE / name).read_text())
+    helper = work / ".venv" / "bin" / "mortimer-full-isolation-pitch"
+    helper.write_text("the old helper")
+    (work / ".venv" / "bin" / "python").write_text("#!/bin/sh\n")
+    (work / ".venv" / "bin" / "python").chmod(0o755)
+    built = f"#!/bin/sh\n[ \"$1\" = --capabilities ] && echo '{answer}'\n"
+    (tools / "built").write_text(built)
+    (tools / "xcrun").write_text(  # xcrun swiftc -O source -o target
+        f'#!/bin/sh\nfor target; do :; done\ncp {tools}/built "$target"\nchmod +x "$target"\n')
+    (tools / "xcrun").chmod(0o755)
+    run = subprocess.run(["bash", str(work / "setup.sh"), "--pitch-helper"],
+                         env={"PATH": f"{tools}:/usr/bin:/bin"}, capture_output=True, text=True)
+    assert (run.returncode == 0) is replaced, run.stderr
+    assert helper.read_text() == (built if replaced else "the old helper")
+    assert sorted(p.name for p in helper.parent.iterdir()) == [
+        "mortimer-full-isolation-pitch", "python"]  # nothing left behind

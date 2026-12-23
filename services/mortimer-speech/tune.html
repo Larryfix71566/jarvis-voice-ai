@@ -185,9 +185,6 @@ const SENTENCES = [
 ];
 // Mortimer's voice list: the local_voice entries of config/voices.yaml.
 const IN_USE = ['designed:jarvis', 'bm_daniel'];
-// The settings an older pitch helper cannot apply. The service refuses a
-// preview that names one, but the state does not say which they are.
-const HELPER_IDS = ['pitch_cents', 'pace', 'overlap'];
 // The service counts pitch in hundredths of a semitone; the page shows semitones.
 const HELP = { pitch_cents: 'How high or low the voice sits. One semitone is one piano key.' };
 const LEFT_FIRST = ['pitch_cents', 'pace', 'expressiveness', 'volume_db'];
@@ -238,12 +235,14 @@ let tries = [];
 let undo = null;              // what "Undo reset" puts back
 let notice = '';              // footer message until the next change
 let saving = false;
+let writes = 0;               // saves and resets so far, to spot an outdated state
 const drafts = new Map();     // unsaved sliders of the voices visited so far
 
 // ------------------------------------------------------------------ settings
 const byId = id => info.controls.find(c => c.id === id);
 const canPitch = () => info.helper_can_tune !== false;
-const stuckSlider = c => !canPitch() && HELPER_IDS.includes(c.id);
+/** An older pitch helper cannot apply these, and the service refuses a preview that names one. */
+const stuckSlider = c => !canPitch() && c.needs_helper;
 /** What the voice does when nothing is chosen; null when only the model knows. */
 function original(c) {
   if (c.default !== null) return c.default;
@@ -291,7 +290,7 @@ const clips = new Map();
 const takes = new Set();      // recordings the service has, to word the wait
 function request(lane) {
   const settings = trim(lane === 'now' ? info.saved : asked);
-  if (!canPitch()) for (const id of HELPER_IDS) delete settings[id];
+  for (const c of info.controls) if (stuckSlider(c)) delete settings[c.id];
   const base = { voice: info.voice, text: askedText.trim(), seed: isKokoro() ? null : seed };
   const model = {};
   for (const c of info.controls) if (c.stage === 'model' && c.id in settings) model[c.id] = settings[c.id];
@@ -491,6 +490,7 @@ function refused(problem, what) {
     if (problem.state === 'busy') return tryLater('The voice is finishing something else. Trying again…', what);
     if (problem.state === 'replaced') return cutOff('Another tuning page is using the voice. Trying again…', what);
     if (problem.state === 'loading') { info.state = 'loading'; return sync(); }
+    if (problem.state === 'failed') { info.state = 'failed'; want = heard ? heard.lane : null; return render(); }
     return giveUp(what, 'The voice stopped before it finished. Press play to try again. If it keeps happening, restart the speech service.');
   }
   if (problem.status === 409) {       // the helper is older than we thought
@@ -582,13 +582,15 @@ async function write(method, voice, settings) {
     body: JSON.stringify(method === 'DELETE' ? { voice } : { voice, settings }) });
   if (!reply.ok) throw await readProblem(reply);
   const body = await reply.json();
+  writes += 1;
   service.voices.find(v => v.voice === voice).saved = body.saved || {};
   if (body.warning) showWarning(body.warning);
 }
 async function saveWith(work, done) {
   if (saving) return;
   saving = true; notice = 'Saving…'; render();
-  try { await work(); hideBanner(); done(); }
+  let worked = false;
+  try { await work(); hideBanner(); done(); worked = true; }
   catch (e) {
     notice = '';
     if (e && e.status) notice = e.status === 409 ? 'This service is running without a settings file, so nothing can be saved.'
@@ -598,6 +600,7 @@ async function saveWith(work, done) {
   }
   saving = false;
   drawSliders(); sync(); render();
+  if (worked) loadState();    // a save or a reset can settle a warning
 }
 const sameVoice = v => info && info.voice === v;
 
@@ -917,12 +920,14 @@ function showWarning(text) {
 // ------------------------------------------------------------------- loading
 async function loadState() {
   let next;
+  const before = writes;
   try {
     const reply = await fetch('/tune/state', { cache: 'no-store' });
     if (!reply.ok) throw new Error(String(reply.status));
     next = await reply.json();
   } catch (e) { unreachable(); return false; }
   hideBanner();
+  if (saving || before !== writes) return false;   // read before a save: out of date
   const mine = next.voices.filter(v => /^(designed:|[ab])/.test(v.voice));
   next.voices = mine;
   const first = !service;
@@ -981,6 +986,8 @@ function showVoice() {
 $('text').value = SENTENCES[0];
 for (const lane of ['now', 'yours']) $('play-' + lane).append(icon(ICON.play, 16));
 new ResizeObserver(() => { if (info) render(); }).observe($('wave-now'));
+// Back from talking to Mortimer: his last sentence may have left a warning.
+window.addEventListener('focus', () => { if (service && !saving) loadState(); });
 loadState();
 })();
 </script>

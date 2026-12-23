@@ -49,6 +49,8 @@ class Control(NamedTuple):
         out = self._asdict()
         del out["kinds"]
         out["advanced"] = self.group == "advanced"
+        # Kokoro has a pace too, but does it without the pitch helper.
+        out["needs_helper"] = self.id in HELPER_IDS and self.stage == "effect"
         return out
 
 
@@ -243,14 +245,20 @@ class TuningStore:
     Reading never raises: a bad file or a bad entry means today's sound plus a
     warning, because a typo must not cost Mortimer his voice. The file is only
     written by an explicit save or reset.
+
+    Live speech reads this on the event loop, so readers never wait for the
+    disk: `_writing` keeps writers in line, `_lock` only guards memory.
     """
 
     def __init__(self, path: Path):
         self._path = Path(path)
+        self._writing = threading.Lock()
         self._lock = threading.Lock()
         self._voices: dict[str, Any] = {}
         self._file_warning: str | None = None
         self._voice_warnings: dict[str, str] = {}
+        self._failed: set[str] = set()         # last try with saved settings failed
+        self._failure_logged: set[str] = set()
         self._load()
 
     def _load(self) -> None:
@@ -290,26 +298,59 @@ class TuningStore:
 
     def save(self, voice: str, kind: str, settings: Any) -> dict[str, float | int]:
         chosen = validate(kind, settings)
-        with self._lock:
+        with self._writing:
             self._replace(voice, chosen)
         return dict(chosen)
 
     def reset(self, voice: str) -> None:
-        with self._lock:
+        with self._writing:
             if voice in self._voices or self._file_warning:
                 self._replace(voice, {})
 
+    # ---- how live speech got on with the saved settings
+
+    def note_failure(self, voice: str, kind: str, used: dict[str, Any], reason: str) -> None:
+        """These settings could not be spoken; the original sound was used."""
+        if self.get(voice, kind) != used:
+            return  # changed while he was speaking: says nothing about the new ones
+        with self._lock:
+            self._failed.add(voice)
+            first = voice not in self._failure_logged
+            self._failure_logged.add(voice)
+        if first:
+            log.warning("saved settings for %s could not be spoken (%s); "
+                        "using the original sound", voice, reason)
+
+    def note_success(self, voice: str, kind: str, used: dict[str, Any]) -> None:
+        if voice in self._failed and self.get(voice, kind) == used:
+            with self._lock:
+                self._failed.discard(voice)
+
+    def failed(self, voice: str) -> bool:
+        with self._lock:
+            return voice in self._failed
+
+    # ---- writing; the caller holds `_writing`
+
     def _replace(self, voice: str, chosen: dict[str, Any]) -> None:
-        voices = {k: v for k, v in self._voices.items() if k != voice}
+        # A nested entry is never a set of settings, and a deep one cannot even
+        # be written back. Leaving it behind counts as losing something.
+        dropped = {k for k, v in self._voices.items() if k != voice and not _flat(v)}
+        voices = {k: v for k, v in self._voices.items() if k != voice and k not in dropped}
         if chosen:
             voices[voice] = chosen
-        self._write({"version": FILE_VERSION, "voices": voices})
+        self._write({"version": FILE_VERSION, "voices": voices},
+                    keep_old=bool(self._file_warning or dropped))
         # Only after the file is safely in place: memory and disk agree.
-        self._voices = voices
-        self._file_warning = None
-        self._voice_warnings.pop(voice, None)
+        with self._lock:
+            self._voices = voices
+            self._file_warning = None
+            for name in dropped | {voice}:
+                self._voice_warnings.pop(name, None)
+            self._failed.discard(voice)
+            self._failure_logged.discard(voice)
 
-    def _write(self, data: dict[str, Any]) -> None:
+    def _write(self, data: dict[str, Any], keep_old: bool = False) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(dir=self._path.parent, prefix=".tuning-", suffix=".tmp")
         try:
@@ -318,10 +359,28 @@ class TuningStore:
                 fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())
+            if keep_old:
+                self._keep_old_file()
             os.replace(name, self._path)
         except BaseException:
             Path(name).unlink(missing_ok=True)
             raise
+
+    def _keep_old_file(self) -> None:
+        """Give the file we could not use a second name before replacing it.
+
+        A link, not a move: the original stays in place until the new file
+        lands on it, and an earlier .bad file is never overwritten.
+        """
+        try:
+            os.link(self._path, self._path.with_name(self._path.name + ".bad"))
+        except (FileExistsError, FileNotFoundError):
+            pass  # an earlier copy is kept, or someone removed the file
+
+
+def _flat(entry: Any) -> bool:
+    return isinstance(entry, dict) and not any(
+        isinstance(value, (dict, list)) for value in entry.values())
 
 
 class TakeCache:
