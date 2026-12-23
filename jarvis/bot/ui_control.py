@@ -54,7 +54,7 @@ MAP_PLACE_MAX_LEN = 80
 
 UI_TABS = frozenset({
     "repo", "edit", "memory", "runs", "agents", "output", "transcript",
-    "costs",
+    "costs", "voice",
 })
 
 # Actions for which a tab argument is meaningful. drawer_tab REQUIRES it;

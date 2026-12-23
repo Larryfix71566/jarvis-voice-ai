@@ -13,10 +13,11 @@ final class DrawerState {
     /// only ever receives one of these. "costs" added 2026-09-01
     /// (MORTIMER_OPTIMIZATION_PLAN.md Phase 0 step 9) — kept in lockstep
     /// with jarvis/bot/ui_control.py's UI_TABS in the same commit.
-    static let tabKeys = ["repo", "edit", "memory", "runs", "agents", "output", "transcript", "costs"]
+    static let tabKeys = ["repo", "edit", "memory", "runs", "agents", "output", "transcript", "costs", "voice"]
     static let tabLabels: [String: String] = [
         "repo": "Repo", "edit": "Edit", "memory": "Memory", "runs": "Runs",
         "agents": "Agents", "output": "Output", "transcript": "Log", "costs": "Costs",
+        "voice": "Voice",
     ]
 
     /// Set once the WS-37 reset of the saved open state has run.

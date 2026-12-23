@@ -13,6 +13,10 @@ final class DrawerModels {
     private(set) var runs: RunsViewModel?
     private(set) var costs: CostsViewModel?
     private(set) var council: CouncilViewModel?
+    /// WS-44 Voice tab. Talks to the speech service (127.0.0.1:7863), not
+    /// the admin sidecar, so it does not depend on JarvisConfig and is
+    /// built once.
+    private(set) var voice: VoiceTuningModel?
     /// Remembered reading position per tab, restored when a presentation
     /// of that tab mounts (dock → pop-out → dock keeps the place).
     var scrollOffsets: [String: Double] = [:]
@@ -35,6 +39,7 @@ final class DrawerModels {
         if let runs { runs.updateAPI(api) } else { runs = RunsViewModel(api: api) }
         if let costs { costs.updateAPI(costsAPI) } else { costs = CostsViewModel(api: costsAPI) }
         if let council { council.updateAPI(api) } else { council = CouncilViewModel(api: api) }
+        if voice == nil { voice = VoiceTuningModel(service: SpeechTuningHTTPClient()) }
         config = next
         for tab in Set(leases.values) { start(tab) }
     }
@@ -88,6 +93,7 @@ final class DrawerModels {
         case "runs": runs?.startPolling()
         case "costs": costs?.startPolling()
         case "agents": council?.startPolling()
+        case "voice": voice?.start()   // loads once; no poll to stop
         default: break
         }
     }
