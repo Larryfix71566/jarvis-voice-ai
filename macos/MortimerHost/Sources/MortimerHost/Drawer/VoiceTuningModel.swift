@@ -116,7 +116,7 @@ final class VoiceTuningModel {
     var blendSlots: [BlendSlot] = []
     private(set) var savedValues: [String: Double] = [:]
     private(set) var savedSlots: [BlendSlot] = []
-    var previewText = VoiceTuningModel.defaultPreviewText
+    var previewText = ""
     var autoReplay = true
     private(set) var notice: String?
     private(set) var phase: PreviewPhase = .idle
@@ -136,6 +136,7 @@ final class VoiceTuningModel {
     init(service: VoiceTuningService, player: PreviewPlaying? = nil) {
         self.service = service
         self.player = player ?? AVPreviewPlayer()
+        previewText = Self.defaultPreviewText
     }
 
     // MARK: - Derived state
@@ -230,13 +231,13 @@ final class VoiceTuningModel {
     /// nothing is blended), then up to two others. A hand-edited file that
     /// blends three voices other than this one shows only the first two.
     static func slots(for voice: String, blend: [BlendPart]) -> [BlendSlot] {
-        var slots = [BlendSlot(voice: voice,
-                               weight: blend.isEmpty ? 1.0 : (blend.first(where: { $0.voice == voice })?.weight ?? 0))]
-        for part in blend where part.voice != voice && slots.count < blendSlotCount {
-            slots.append(BlendSlot(voice: part.voice, weight: part.weight))
+        let own = blend.isEmpty ? 1.0 : (blend.first(where: { $0.voice == voice })?.weight ?? 0)
+        var out = [BlendSlot(voice: voice, weight: own)]
+        for part in blend where part.voice != voice && out.count < blendSlotCount {
+            out.append(BlendSlot(voice: part.voice, weight: part.weight))
         }
-        while slots.count < blendSlotCount { slots.append(BlendSlot(voice: nil, weight: 0)) }
-        return slots
+        while out.count < blendSlotCount { out.append(BlendSlot(voice: nil, weight: 0)) }
+        return out
     }
 
     static func initialVoice(_ info: VoiceTuningInfo) -> String {
