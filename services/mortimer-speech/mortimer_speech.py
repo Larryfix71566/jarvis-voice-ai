@@ -8,18 +8,27 @@ environment so the bot can keep numpy==1.26.4. It listens on 127.0.0.1 only
   GET  /voices      -> {"voices": [...], "sample_rate": 24000}
   POST /warm        -> body {"voice"}; starts loading a designed voice
                        (see "Designed voices" below); never blocks.
-  POST /synthesize  -> body {"text", "voice", "speed"?, "tune"?}; the response
-                       is raw 16-bit signed little-endian mono PCM at 24000
-                       Hz, streamed one chunk per phrase as Kokoro produces
-                       it. Header X-Sample-Rate repeats the rate.
+  POST /synthesize  -> body {"text", "voice", "speed"?, "tune"?, "preview"?};
+                       the response is raw 16-bit signed little-endian mono
+                       PCM at 24000 Hz, streamed one chunk per phrase as
+                       Kokoro produces it. Header X-Sample-Rate repeats the
+                       rate. "preview": true marks a tuning-tab preview: for a
+                       designed voice it is seeded, sent whole, and gives way
+                       to live speech (503 state "busy"); Kokoro ignores it.
   GET  /tuning      -> saved per-voice settings, defaults, ranges, and which
-                       knobs each voice has (see tuning.py).
-  PUT  /tuning/{voice} -> replace and save one Kokoro voice's settings.
+                       knobs each voice has (see tuning.py). A designed
+                       voice's row carries its own "ranges" and "notes".
+  PUT  /tuning/{voice} -> replace and save one voice's settings.
 
-Voice tuning (optional): a Kokoro voice's saved settings (tuning.json, see
+POST /synthesize, POST /warm and PUT /tuning refuse any request with an
+Origin header (403): browsers send one, the bot and the native app do not.
+
+Voice tuning (optional): a voice's saved settings (tuning.json, see
 tuning.py) apply to every request for it that does not override them, so the
 live bot, which sends only {text, voice}, picks a save up on its next
 sentence. With no settings file the output is byte-for-byte what it was.
+A designed voice whose saved settings fail before any audio speaks that
+sentence with its original sound, not the fallback voice.
 
 Designed voices (optional): a Qwen3-TTS Base model (mlx-audio, Apple silicon)
 conditioned on a reference WAV that was generated locally by VoiceDesign. Each
@@ -74,6 +83,12 @@ VOICE_DESIGN_MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
 VOICE_FILE = "voice.json"
 STREAMING_INTERVAL_S = 0.32
 FULL_ISOLATION = "full-isolation-v1"
+# A tuning preview of a designed voice uses this seed, so moving one slider
+# replays the same take; live speech stays unseeded (see _unseed).
+PREVIEW_SEED = 1
+# How long a live sentence waits for a preview to let go of the designed
+# voice's one worker. The model stops between chunks (0.32 s of audio each).
+PREEMPT_WAIT_S = 2.0
 
 ENGINE_KEY: "web.AppKey[Any]" = web.AppKey("engine")
 TUNING_KEY: "web.AppKey[Any]" = web.AppKey("tuning")
@@ -281,13 +296,42 @@ def _default_load_isolation(spec: DesignedVoice) -> Any:
     return PreparedIsolation(spec.ref_audio.parent, helper, stop=threading.Event())
 
 
+def _default_seed(value: int) -> None:
+    """MLX's sampler draws from mlx.core.random; seed it on the worker thread,
+    the thread that then calls generate()."""
+    import mlx.core as mx
+    mx.random.seed(value)
+
+
+class DesignedTune(NamedTuple):
+    """What the HTTP layer hands a designed voice beyond {text, voice}.
+
+    settings: only values that differ from today's sound (tuning.designed_settings).
+    preview: a tuning-tab preview: seeded, and it gives way to live speech.
+    saved: the settings came from the saved file, so a failure before any audio
+      is retried once with the original sound, and ``report(ok, reason)`` is
+      called on the event loop afterwards.
+    """
+    settings: dict
+    preview: bool = False
+    saved: bool = False
+    report: Any = None
+
+
 class DesignedVoiceEngine:
-    """Qwen3-TTS Base voice cloning. All MLX work runs on one thread."""
+    """Qwen3-TTS Base voice cloning. All MLX work runs on one thread.
+
+    One worker, two kinds of work: live speech always wins over a tuning
+    preview. A live sentence that finds a preview running stops it (at the
+    model's next chunk) and waits up to PREEMPT_WAIT_S; a preview that finds
+    live speech is refused as busy. Two live sentences never wait for each
+    other: the second is refused as busy, as before.
+    """
 
     name = "qwen3-tts"
 
     def __init__(self, voices: dict[str, DesignedVoice], *, load_model=None,
-                 load_reference=None, load_isolation=None):
+                 load_reference=None, load_isolation=None, seed=None):
         self._voices = dict(voices)
         self._load_model = load_model or _default_load_model
         self._load_reference = load_reference or _default_load_reference
@@ -301,12 +345,30 @@ class DesignedVoiceEngine:
         self._stop: threading.Event | None = None
         self._pending: set[Any] = set()
         self._speed_logged = False
+        self._seed = seed or _default_seed
+        self._model_defaults: dict[str, Any] = {}
+        self._queue: asyncio.Queue | None = None
+        self._turn_is_preview = False
+        self._live_waiting = 0
 
     def voices(self) -> list[str]:
         return sorted(self._voices)
 
     def states(self) -> dict[str, str]:
         return dict(self._states)
+
+    def designed_info(self, voice: str) -> dict[str, Any]:
+        """What GET /tuning and the request plan need to know about one voice."""
+        spec = self._voices[voice]
+        effects = self._effects.get(voice)
+        return {
+            "kind": tuning.designed_kind(spec.output_effect),
+            "state": self._states[voice],
+            # None: no pitch helper for this voice, or not loaded yet.
+            "helper_can_tune": (None if effects is None
+                                else bool(getattr(effects, "can_tune_pitch", False))),
+            "model_defaults": self._model_defaults.get(spec.model),
+        }
 
     def _load(self, voice: str) -> None:
         spec = self._voices[voice]
@@ -317,6 +379,7 @@ class DesignedVoiceEngine:
             if model is None:
                 model = self._load_model(spec.model)
                 self._models[spec.model] = model
+                self._model_defaults[spec.model] = tuning.model_defaults(model)
             self._refs[voice] = self._load_reference(str(spec.ref_audio))
             self._states[voice] = "ready"
             log.info("designed voice %s ready", voice)
@@ -339,22 +402,77 @@ class DesignedVoiceEngine:
             return "loading"  # the worker may already have finished; report the start
         return state
 
-    async def stream(self, text: str, voice: str, speed: float) -> AsyncIterator[bytes]:
+    # ---- live speech beats a preview
+
+    def _busy(self) -> bool:
+        return self._turn is not None and not self._turn.done()
+
+    def cancel_preview(self) -> None:
+        """Stop a running preview at the model's next chunk; its listener gets
+        VoiceNotReady("busy") at once (a stopped worker posts nothing more)."""
+        if not (self._busy() and self._turn_is_preview) or self._stop is None or self._stop.is_set():
+            return
+        self._stop.set()
+        if self._queue is not None:
+            while not self._queue.empty():
+                self._queue.get_nowait()
+            self._queue.put_nowait(("error", VoiceNotReady("busy")))
+
+    async def _claim_worker(self, preview: bool) -> None:
+        """Return once the worker is free. Nothing may await between this and
+        starting the turn, or two callers could both think it is theirs.
+
+        A running preview is stopped for live speech and for a newer preview
+        (the tab replays on every slider release). A preview never waits for
+        live speech, and live speech never waits for live speech.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PREEMPT_WAIT_S
+        waiting = 0 if preview else 1
+        self._live_waiting += waiting
+        try:
+            while self._busy():
+                if not self._turn_is_preview or (preview and self._live_waiting):
+                    raise VoiceNotReady("busy")
+                self.cancel_preview()
+                left = deadline - loop.time()
+                if left <= 0:
+                    raise VoiceNotReady("busy")
+                await asyncio.wait({self._turn}, timeout=left)
+            if preview and self._live_waiting:
+                raise VoiceNotReady("busy")
+        finally:
+            self._live_waiting -= waiting
+
+    def _unseed(self) -> None:
+        """Live speech varies from take to take; a preview's fixed seed must
+        not leak into the next live sentence."""
+        try:
+            self._seed(int.from_bytes(os.urandom(4), "little"))
+        except Exception as exc:  # noqa: BLE001 - the preview itself was fine
+            log.warning("could not reseed after a preview (%s)", type(exc).__name__)
+
+    async def stream(self, text: str, voice: str, speed: float,
+                     tune: DesignedTune | None = None) -> AsyncIterator[bytes]:
         state = self._states[voice]
         if state != "ready":
             raise VoiceNotReady(self.warm(voice))
         if speed != 1.0 and not self._speed_logged:
             self._speed_logged = True
-            log.debug("designed voices ignore speed (got %s)", speed)
+            log.debug("designed voices ignore the request's speed (got %s)", speed)
+        preview = tune is not None and tune.preview
+        settings = dict(tune.settings) if tune is not None else {}
+        retry = tune is not None and tune.saved and bool(settings) and not preview
+        await self._claim_worker(preview)
         spec = self._voices[voice]
         model = self._models[spec.model]
         ref = self._refs[voice]
         effects = self._effects.get(voice)
-        if self._turn is not None and not self._turn.done():
-            raise VoiceNotReady("busy")
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=2)
         stop = self._stop = threading.Event()
+        self._queue = queue
+        self._turn_is_preview = preview
 
         def put(kind: str, value: Any = None) -> None:
             if stop.is_set():
@@ -373,19 +491,34 @@ class DesignedVoiceEngine:
                     pass
             pending.cancel()
 
-        def produce() -> None:
+        spoke = False  # audio was handed over; from here on nothing can be redone
+
+        def send(pcm: bytes) -> None:
+            nonlocal spoke
+            spoke = True
+            put("chunk", pcm)
+
+        def open_effects(chosen: dict[str, Any]):
             from contextlib import nullcontext
 
+            if effects is None:
+                return nullcontext()
+            params = tuning.isolation_params(chosen)
+            # Today's call exactly when nothing applies to the effects.
+            return effects.stream(stop) if params is None else effects.stream(stop, params)
+
+        def say(chosen: dict[str, Any]) -> None:
             gen = None
             try:
                 import numpy as np  # lazy: only the real engine path needs it
 
                 has_source_audio = False
-                with (effects.stream(stop) if effects is not None else nullcontext()) as effect:
+                with open_effects(chosen) as effect:
                     gen = model.generate(
                         text=text, ref_audio=ref, ref_text=spec.ref_text,
                         lang_code=spec.lang_code, stream=True,
                         streaming_interval=STREAMING_INTERVAL_S,
+                        **tuning.generate_args(chosen),
                     )
                     results = iter(gen)
                     while not stop.is_set():
@@ -406,22 +539,18 @@ class DesignedVoiceEngine:
                             # bot cannot tell from success. With no chunk at
                             # all it answers 500 and the bot falls back.
                             if len(audio):
-                                put("chunk", (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+                                send(tuning.designed_pcm(audio, chosen))
                         elif len(audio):
                             has_source_audio = True
                             for pcm in effect.feed(audio):
-                                put("chunk", pcm)
+                                send(pcm)
                     if effect is not None and not stop.is_set():
                         # An effects tail alone must not turn an empty model
                         # result into successful audio and suppress fallback.
                         if not has_source_audio:
                             raise RuntimeError("designed voice produced no audio")
                         for pcm in effect.finish():
-                            put("chunk", pcm)
-            except Exception as exc:  # noqa: BLE001 - surfaced to the consumer
-                if effects is not None and not stop.is_set():
-                    log.warning("Full Isolation synthesis failed (%s)", type(exc).__name__)
-                put("error", exc if effects is None else VoiceNotReady("local synthesis failed"))
+                            send(pcm)
             finally:
                 close = getattr(gen, "close", None)
                 if close is not None:
@@ -429,6 +558,39 @@ class DesignedVoiceEngine:
                         close()
                     except Exception:  # noqa: BLE001
                         pass
+
+        def report(ok: bool, reason: str) -> None:
+            if tune is not None and tune.report is not None:
+                loop.call_soon_threadsafe(tune.report, ok, reason)
+
+        def produce() -> None:
+            seeded = False
+            try:
+                if preview:
+                    seeded = True
+                    self._seed(PREVIEW_SEED)
+                reason = "no audio"
+                try:
+                    say(settings)
+                except Exception as exc:  # noqa: BLE001 - re-raised unless there is a second go
+                    if not (retry and not spoke and not stop.is_set()):
+                        raise
+                    reason = type(exc).__name__
+                if retry and not spoke and not stop.is_set():
+                    # Saved settings that break the voice must not hand every
+                    # sentence to the fallback voice: use the original sound.
+                    say({})
+                    if spoke:  # so it was the settings, not the voice
+                        report(False, reason)
+                elif retry and spoke and not stop.is_set():
+                    report(True, "")
+            except Exception as exc:  # noqa: BLE001 - surfaced to the consumer
+                if effects is not None and not stop.is_set():
+                    log.warning("Full Isolation synthesis failed (%s)", type(exc).__name__)
+                put("error", exc if effects is None else VoiceNotReady("local synthesis failed"))
+            finally:
+                if seeded:
+                    self._unseed()
                 put("done")
 
         turn = self._turn = loop.run_in_executor(self._executor, produce)
@@ -464,8 +626,11 @@ class CombinedEngine:
         return list(self._kokoro.voices()) + sorted(self._designed.voices())
 
     def stream(self, text: str, voice: str, speed: float,
-               blend: list[tuple[str, float]] | None = None) -> AsyncIterator[bytes]:
+               blend: list[tuple[str, float]] | None = None,
+               tune: DesignedTune | None = None) -> AsyncIterator[bytes]:
         if voice.startswith(DESIGNED_PREFIX):
+            if tune is not None:
+                return self._designed.stream(text, voice, speed, tune)
             return self._designed.stream(text, voice, speed)
         if blend is not None:
             return self._kokoro.stream(text, voice, speed, blend=blend)
@@ -478,6 +643,11 @@ class CombinedEngine:
 
     def designed_states(self) -> dict[str, str]:
         return self._designed.states()
+
+    def designed_info(self, voice: str) -> dict[str, Any] | None:
+        if voice not in self._designed.voices():
+            return None
+        return self._designed.designed_info(voice)
 
     def shutdown(self) -> None:
         self._designed.shutdown()
@@ -524,6 +694,8 @@ def _parse(body: Any, known: list[str]) -> tuple[str, str, float | None, Any] | 
         if not MIN_SPEED <= float(speed) <= MAX_SPEED:
             return _bad(f"speed must be between {MIN_SPEED} and {MAX_SPEED}")
         speed = float(speed)
+    if "preview" in body and not isinstance(body["preview"], bool):
+        return _bad("preview must be true or false")
     return text, voice, speed, body.get("tune")
 
 
@@ -538,17 +710,77 @@ class _Plan(NamedTuple):
     speed: float
     blend: list[tuple[str, float]] | None
     chain: Any
+    designed: Any = None   # DesignedTune, or None for exactly today's call
+    buffered: bool = False  # a designed-voice preview: send it whole (see synthesize)
+
+
+def _designed_info(engine: Any, voice: str) -> dict[str, Any] | None:
+    """None when this engine cannot tune designed voices (then they keep
+    #570's behaviour: not tunable)."""
+    fn = getattr(engine, "designed_info", None)
+    return fn(voice) if fn is not None else None
+
+
+def _saved_designed(store: Any, voice: str, kind: str, defaults: Any) -> dict[str, Any]:
+    """A designed voice's saved settings, or {} (logged once) when invalid."""
+    raw = store.raw(voice)
+    if raw is None:
+        return {}
+    try:
+        return tuning.designed_settings(kind, raw, defaults)
+    except tuning.TuningError as exc:
+        store.log_bad_designed(voice, str(exc))
+        return {}
+
+
+def _plan_designed(app: web.Application, engine: Engine, voice: str, body_speed: float | None,
+                   tune: Any, preview: bool) -> _Plan | web.Response:
+    speed = body_speed if body_speed is not None else 1.0  # designed voices ignore it
+    info = _designed_info(engine, voice)
+    if info is None:
+        if tune not in (None, {}):
+            return _bad(f"voice {voice!r} is not tunable ({tuning.DESIGNED_NOTE})")
+        return _Plan(speed, None, None)
+    kind, defaults = info["kind"], info["model_defaults"]
+    store = app[TUNING_KEY]
+    saved = _saved_designed(store, voice, kind, defaults)
+    if tune is None:
+        chosen = dict(saved)
+    else:
+        try:
+            override = tuning.designed_settings(kind, tune, defaults)
+        except tuning.TuningError as exc:
+            return _bad(f"tune: {exc}")
+        # The keys tune names replace the saved ones, even when set back to
+        # today's sound (which designed_settings leaves out).
+        named = set(tune) - {"blend"}
+        chosen = {k: v for k, v in saved.items() if k not in named}
+        chosen.update(override)
+    chosen = tuning.drop_model_defaults(chosen, defaults)
+    from_file = tune is None and bool(chosen)
+    if not chosen and not preview:
+        return _Plan(speed, None, None)  # exactly today's call
+
+    used = dict(chosen)
+
+    def report(ok: bool, reason: str) -> None:
+        if ok:
+            store.note_success(voice, used)
+        else:
+            store.note_failure(voice, used, reason)
+
+    return _Plan(speed, None, None,
+                 DesignedTune(chosen, preview=preview, saved=from_file,
+                              report=report if from_file else None),
+                 buffered=preview)
 
 
 def _plan(app: web.Application, engine: Engine, voice: str, body_speed: float | None,
-          tune: Any) -> _Plan | web.Response:
+          tune: Any, preview: bool = False) -> _Plan | web.Response:
     """Saved settings for ``voice``, overridden by ``tune`` and a top-level
     ``speed`` (``tune.speed`` wins over both), then defaults."""
     if voice.startswith(DESIGNED_PREFIX):
-        if tune not in (None, {}):
-            return _bad(f"voice {voice!r} is not tunable yet ({tuning.DESIGNED_NOTE})")
-        # Designed voices keep their own sound and ignore speed, as before.
-        return _Plan(body_speed if body_speed is not None else 1.0, None, None)
+        return _plan_designed(app, engine, voice, body_speed, tune, preview)
     known = _kokoro_voices(engine)
     blend_ok = bool(getattr(engine, "supports_blend", False))
     override: dict[str, Any] = {}
@@ -588,7 +820,30 @@ async def _post_stream(source: AsyncIterator[bytes], chain: Any) -> AsyncIterato
             await aclose()
 
 
+async def _buffered(source: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """All of ``source`` as one chunk, so a failure or a preview stopped by live
+    speech is still an HTTP error, not a cut stream. The tab waits for the whole
+    clip before playing it, so nothing is lost by holding it here."""
+    try:
+        chunks = [chunk async for chunk in source]
+    finally:
+        aclose = getattr(source, "aclose", None)
+        if aclose is not None:
+            await aclose()
+    if chunks:
+        yield b"".join(chunks)
+
+
+def _from_a_browser(request: web.Request) -> bool:
+    # Browsers send Origin on every cross-site POST, even a "simple" one that
+    # needs no preflight; the bot (aiohttp), the native app (URLSession) and
+    # local scripts send none.
+    return "Origin" in request.headers
+
+
 async def synthesize(request: web.Request) -> web.StreamResponse:
+    if _from_a_browser(request):
+        return _bad("speech can only be requested by Mortimer itself", status=403)
     engine: Engine = request.app[ENGINE_KEY]
     try:
         body = await request.json()
@@ -598,7 +853,7 @@ async def synthesize(request: web.Request) -> web.StreamResponse:
     if isinstance(parsed, web.Response):
         return parsed
     text, voice, body_speed, tune = parsed
-    plan = _plan(request.app, engine, voice, body_speed, tune)
+    plan = _plan(request.app, engine, voice, body_speed, tune, body.get("preview") is True)
     if isinstance(plan, web.Response):
         return plan
     speed = plan.speed
@@ -606,12 +861,16 @@ async def synthesize(request: web.Request) -> web.StreamResponse:
     resp = web.StreamResponse(
         headers={"Content-Type": "application/octet-stream",
                  "X-Sample-Rate": str(SAMPLE_RATE)})
-    if plan.blend is None:
+    if plan.designed is not None:
+        gen = engine.stream(text, voice, speed, tune=plan.designed)
+    elif plan.blend is None:
         gen = engine.stream(text, voice, speed)
     else:
         gen = engine.stream(text, voice, speed, blend=plan.blend)
     if plan.chain is not None:
         gen = _post_stream(gen, plan.chain)
+    if plan.buffered:
+        gen = _buffered(gen)
     started = False
     try:
         async for chunk in gen:
@@ -649,6 +908,8 @@ async def synthesize(request: web.Request) -> web.StreamResponse:
 
 
 async def warm(request: web.Request) -> web.Response:
+    if _from_a_browser(request):
+        return _bad("voices can only be loaded by Mortimer itself", status=403)
     engine: Engine = request.app[ENGINE_KEY]
     try:
         body = await request.json()
@@ -667,6 +928,31 @@ async def warm(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "voice": voice, "state": state})
 
 
+def _designed_row(store: Any, voice: str, info: dict[str, Any] | None) -> tuple[dict, dict]:
+    """(GET /tuning row, saved entry) for a designed voice. The row carries
+    its own ranges and notes: its knobs share keys with Kokoro's where they
+    mean the same place in the sound, but their defaults are Jarvis's own."""
+    if info is None:
+        return ({"voice": voice, "engine": "designed", "tunable": False, "knobs": [],
+                 "note": tuning.DESIGNED_NOTE}, {})
+    if info["state"] != "ready":
+        return ({"voice": voice, "engine": "designed", "tunable": False, "knobs": [],
+                 "note": tuning.DESIGNED_LOADING_NOTE.format(state=info["state"])}, {})
+    kind, defaults = info["kind"], info["model_defaults"]
+    helper = info["helper_can_tune"] if kind == tuning.ISOLATION else True
+    knobs = tuning.designed_knobs(kind, helper_can_tune=helper, model_defaults=defaults)
+    parts = []
+    if kind == tuning.ISOLATION and helper is not True:
+        parts.append(tuning.HELPER_TOO_OLD)
+    if store.failed(voice):
+        parts.append(tuning.SAVED_FAILED)
+    entry = _saved_designed(store, voice, kind, defaults)
+    return ({"voice": voice, "engine": "designed", "tunable": True, "knobs": knobs,
+             "ranges": tuning.designed_ranges(knobs, defaults),
+             "notes": {k: tuning.DESIGNED_NOTES[k] for k in knobs if k in tuning.DESIGNED_NOTES},
+             "note": " ".join(parts) or None}, entry)
+
+
 async def get_tuning(request: web.Request) -> web.Response:
     engine: Engine = request.app[ENGINE_KEY]
     store = request.app[TUNING_KEY]
@@ -677,8 +963,10 @@ async def get_tuning(request: web.Request) -> web.Response:
     rows = []
     for v in engine.voices():
         if v.startswith(DESIGNED_PREFIX):
-            rows.append({"voice": v, "engine": "designed", "tunable": False, "knobs": [],
-                         "note": tuning.DESIGNED_NOTE})
+            row, entry = _designed_row(store, v, _designed_info(engine, v))
+            rows.append(row)
+            if entry:
+                saved[v] = entry
         else:
             rows.append({"voice": v, "engine": "kokoro", "tunable": True, "knobs": kokoro_knobs})
     return web.json_response({
@@ -711,15 +999,21 @@ async def put_tuning(request: web.Request) -> web.Response:
     known = engine.voices()
     if voice not in known:
         return _bad(f"unknown voice {voice!r}", voices=known)
-    if voice.startswith(DESIGNED_PREFIX):
-        return _bad(f"voice {voice!r} is not tunable yet ({tuning.DESIGNED_NOTE})")
+    info = _designed_info(engine, voice) if voice.startswith(DESIGNED_PREFIX) else None
+    if voice.startswith(DESIGNED_PREFIX) and info is None:
+        return _bad(f"voice {voice!r} is not tunable ({tuning.DESIGNED_NOTE})")
     try:
         body = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
         return _bad("body is not valid JSON")
     try:
-        entry = tuning.validate_entry(body, kokoro_voices=_kokoro_voices(engine),
-                                      blend_available=bool(getattr(engine, "supports_blend", False)))
+        if info is not None:
+            # Only what differs from today's sound is written, so "every slider
+            # back where it started" saves an empty entry: the original sound.
+            entry = tuning.designed_settings(info["kind"], body, info["model_defaults"])
+        else:
+            entry = tuning.validate_entry(body, kokoro_voices=_kokoro_voices(engine),
+                                          blend_available=bool(getattr(engine, "supports_blend", False)))
     except tuning.TuningError as exc:
         return _bad(str(exc))
     store = request.app[TUNING_KEY]
@@ -729,7 +1023,8 @@ async def put_tuning(request: web.Request) -> web.Response:
         log.warning("could not save tuning for %s: %s", voice, exc)
         return _bad(f"could not save settings: {exc}", status=500)
     log.info("tuning saved for %s", voice)
-    return web.json_response({"ok": True, "voice": voice, "saved": store.get(voice)})
+    return web.json_response({"ok": True, "voice": voice,
+                              "saved": entry if info is not None else store.get(voice)})
 
 
 def make_app(engine: Engine, tuning_store: Any = None) -> web.Application:

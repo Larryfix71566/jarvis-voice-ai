@@ -17,8 +17,13 @@ biquads are turned into one FIR (their impulse response, computed once per
 setting) and applied with FFT overlap-add, and the resampler is a windowed
 sinc written out in numpy.
 
-The designed ("Jarvis") voice is not tunable here: its sound is the Full
-Isolation chain, which this module never touches.
+Designed voices ("Jarvis") have their own table, ``DESIGNED_KNOBS``, with
+absolute values whose defaults are today's sound. ``designed_settings`` keeps
+only the values that differ from those defaults, so a voice with nothing saved
+(or with every slider where it started) takes exactly the code path it took
+before tuning existed. The values reach three places: the Qwen3-TTS
+``generate()`` call (sampling), the Full Isolation chain's EQ bands and pitch
+helper (``isolation_params``), and the output level (``designed_pcm``).
 """
 from __future__ import annotations
 
@@ -39,7 +44,13 @@ SAMPLE_RATE = 24000
 FILE_VERSION = 1
 MAX_BLEND = 3
 DESIGNED_PREFIX = "designed:"
-DESIGNED_NOTE = "Jarvis's pitch and tone aren't adjustable yet"
+DESIGNED_NOTE = "This designed voice isn't adjustable with this speech service"
+DESIGNED_LOADING_NOTE = ("This voice is still loading ({state}); its sliders appear once it "
+                         "is ready. Press Revert to check again.")
+HELPER_TOO_OLD = ("Pace, pitch and pitch smoothing need the rebuilt pitch helper: run "
+                  "setup.sh --pitch-helper, then restart the speech service.")
+SAVED_FAILED = ("Mortimer couldn't speak with the settings saved for this voice, so he used "
+                "its original sound. Change them and save again.")
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_TUNING_FILE = HERE / "models" / "tuning.json"
@@ -209,6 +220,9 @@ class TuningStore:
         self._voices: dict[str, dict[str, Any]] = {}  # voice -> validated entry
         self.error: str | None = None
         self._logged: set[tuple[Any, ...]] = set()
+        # Designed voices whose saved settings could not be spoken (the
+        # original sound was used instead): voice -> the settings that failed.
+        self._failed: dict[str, dict[str, Any]] = {}
 
     def _log_once(self, key: tuple[Any, ...], msg: str, *args: Any) -> None:
         if key not in self._logged:
@@ -244,9 +258,10 @@ class TuningStore:
         voices: dict[str, dict[str, Any]] = {}
         bad: list[str] = []
         for voice, entry in raw.items():
-            if not isinstance(voice, str) or voice.startswith(DESIGNED_PREFIX):
-                self._log_once(("designed", voice, stamp), "tuning entry %r ignored: not tunable yet", voice)
+            if not isinstance(voice, str):
                 continue
+            if voice.startswith(DESIGNED_PREFIX):
+                continue  # validated where the voice's kind is known: raw()
             try:
                 voices[voice] = validate_entry(entry)
             except TuningError as exc:
@@ -258,6 +273,33 @@ class TuningStore:
     def get(self, voice: str) -> dict[str, Any]:
         self.reload()
         return dict(self._voices.get(voice, {}))
+
+    def raw(self, voice: str) -> Any:
+        """A designed voice's entry as stored (None when there is none). The
+        caller validates it with designed_settings, which needs the voice's
+        kind and its model's defaults."""
+        self.reload()
+        entry = self._raw.get(voice)
+        return dict(entry) if isinstance(entry, dict) else entry
+
+    def log_bad_designed(self, voice: str, reason: str) -> None:
+        self._log_once(("designed", voice, self._stamp), "tuning entry %r ignored: %s", voice, reason)
+
+    # How live speech got on with a designed voice's saved settings.
+
+    def note_failure(self, voice: str, used: dict[str, Any], reason: str) -> None:
+        first = voice not in self._failed
+        self._failed[voice] = dict(used)
+        if first:
+            log.warning("saved settings for %s could not be spoken (%s); used the original sound",
+                        voice, reason)
+
+    def note_success(self, voice: str, used: dict[str, Any]) -> None:
+        if self._failed.get(voice) == used:
+            del self._failed[voice]
+
+    def failed(self, voice: str) -> bool:
+        return voice in self._failed
 
     def all(self) -> dict[str, dict[str, Any]]:
         self.reload()
@@ -284,6 +326,7 @@ class TuningStore:
                 pass
             raise
         self._stamp = None  # force the next read to pick up what was written
+        self._failed.pop(voice, None)
         self.reload()
 
 
@@ -521,3 +564,238 @@ class PostChain:
         if self.resampler is None:
             return b""
         return self._shape(self.resampler.finish())
+
+
+# --------------------------------------------------------------------------
+# Designed voices (Jarvis)
+# --------------------------------------------------------------------------
+#
+# Ported from PR #571's control table (WS-44, 2026-12-22), recast in this
+# module's knob shape. The four bands reuse the Kokoro keys because they are
+# the same four places in the spectrum (see BANDS above); for a designed voice
+# they are the Full Isolation chain's own peaking filters, so their defaults
+# are that chain's gains rather than 0.
+
+ISOLATION = "isolation"   # a designed voice with output_effect full-isolation-v1
+DESIGNED = "designed"     # a designed voice with no output effect
+
+_ISO = (ISOLATION,)
+_ALL = (ISOLATION, DESIGNED)
+
+# key -> (label, min, max, step, default, unit, group, kinds, stage, integer).
+# default None: "whatever the loaded model uses" (read from the model; the
+# knob is offered only once that is known). stage: model | helper | effect |
+# output. group: where the tab draws it.
+DESIGNED_KNOBS: dict[str, tuple] = {
+    "speed": ("Pace", 0.8, 1.25, 0.05, 1.0, "x", "delivery", _ISO, "helper", False),
+    "pitch_cents": ("Pitch", -400.0, 600.0, 10.0, 100.0, "cents", "delivery", _ISO, "helper", True),
+    "expressiveness": ("Expressiveness", 0.5, 1.1, 0.05, None, "", "delivery", _ALL, "model", False),
+    "body_db": ("Body", -6.0, 6.0, 0.1, 1.9, "dB", "tone", _ISO, "effect", False),
+    "mud_db": ("Mud", -6.0, 6.0, 0.1, -1.5, "dB", "tone", _ISO, "effect", False),
+    "presence_db": ("Presence", -6.0, 6.0, 0.1, 1.8, "dB", "tone", _ISO, "effect", False),
+    "air_db": ("Air", -6.0, 6.0, 0.05, 0.65, "dB", "tone", _ISO, "effect", False),
+    "gain_db": ("Volume", -12.0, 6.0, 0.5, 0.0, "dB", "tone", _ALL, "output", False),
+    "overlap": ("Pitch smoothing", 3.0, 32.0, 1.0, 16.0, "", "advanced", _ISO, "helper", True),
+    "body_hz": ("Body centre", 120.0, 320.0, 5.0, 225.0, "Hz", "advanced", _ISO, "effect", False),
+    "body_q": ("Body focus", 0.3, 3.0, 0.05, 0.85, "", "advanced", _ISO, "effect", False),
+    "mud_hz": ("Mud centre", 280.0, 600.0, 5.0, 360.0, "Hz", "advanced", _ISO, "effect", False),
+    "mud_q": ("Mud focus", 0.3, 3.0, 0.05, 0.85, "", "advanced", _ISO, "effect", False),
+    "presence_hz": ("Presence centre", 1800.0, 4500.0, 50.0, 2850.0, "Hz", "advanced", _ISO, "effect", False),
+    "presence_q": ("Presence focus", 0.3, 3.0, 0.05, 0.9, "", "advanced", _ISO, "effect", False),
+    "air_hz": ("Air centre", 4500.0, 9000.0, 100.0, 5300.0, "Hz", "advanced", _ISO, "effect", False),
+    "air_q": ("Air focus", 0.3, 3.0, 0.05, 1.1, "", "advanced", _ISO, "effect", False),
+    "top_p": ("Sound range", 0.7, 1.0, 0.05, None, "", "advanced", _ALL, "model", False),
+    "top_k": ("Choices per step", 10.0, 100.0, 5.0, None, "", "advanced", _ALL, "model", True),
+    # mlx-audio 0.6.9 raises anything below 1.5 to 1.5 when cloning from a
+    # reference (qwen3_tts.py, ICL mode), so lower values would do nothing.
+    "repetition_penalty": ("Repeat avoidance", 1.5, 2.0, 0.05, None, "", "advanced", _ALL, "model", False),
+}
+
+# Our name for a model setting -> the generate() argument it becomes
+# (mlx-audio 0.6.9 Qwen3TTS.generate takes all four by these names).
+GENERATE_ARGS = {"expressiveness": "temperature", "top_p": "top_p", "top_k": "top_k",
+                 "repetition_penalty": "repetition_penalty"}
+HELPER_KEYS = tuple(k for k, v in DESIGNED_KNOBS.items() if v[8] == "helper")
+MODEL_KEYS = tuple(GENERATE_ARGS)
+BAND_NAMES = ("body", "mud", "presence", "air")
+# Any of these can push a peak past full scale, so they switch the limiter on.
+LEVEL_KEYS = frozenset(["gain_db"] + [f"{b}_{p}" for b in BAND_NAMES for p in ("db", "hz", "q")])
+# Raw-file keys a designed entry may carry besides its knobs: the app always
+# sends "blend": [] (it is a Kokoro knob), so an empty one is accepted.
+_DESIGNED_IGNORED = ("blend",)
+
+DESIGNED_NOTES = {
+    "speed": "Pace without changing pitch, done by the pitch helper (needs the rebuilt helper).",
+    "pitch_cents": ("100 cents is one semitone; Jarvis is normally raised by 100. "
+                    "Formants are kept (time-pitch, not tape)."),
+    "expressiveness": ("The model's sampling temperature: lower is steadier, higher is livelier "
+                       "but can stumble. Previews use a fixed seed so you hear the same take."),
+    "body_db": "Peak filter before the denoiser (centre below): chest and warmth.",
+    "mud_db": "Peak filter after the pitch helper: cut it to clear a boxy sound.",
+    "presence_db": "Peak filter after the pitch helper: articulation and forwardness.",
+    "air_db": "Peak filter after the pitch helper: breath and crispness on S and T.",
+    "gain_db": "Output level. A soft limiter keeps boosts from clipping.",
+    "overlap": "How finely the pitch and pace change is blended; higher is smoother.",
+    "top_p": "Lower keeps to the model's most likely sounds; 1 allows all of them.",
+    "top_k": "How many candidate sounds the model picks from at each step.",
+    "repetition_penalty": "How hard the model avoids repeating a sound; too high can distort words.",
+}
+
+
+def designed_kind(output_effect: str | None) -> str:
+    return ISOLATION if output_effect else DESIGNED
+
+
+def designed_knobs(kind: str, *, helper_can_tune: bool | None = True,
+                   model_defaults: dict[str, Any] | None = None) -> list[str]:
+    """The knobs one designed voice offers now, in table order.
+
+    Helper knobs need a rebuilt pitch helper; model knobs need the model's own
+    defaults (so an untouched slider can be recognised and left out).
+    """
+    out = []
+    for key, spec in DESIGNED_KNOBS.items():
+        if kind not in spec[7]:
+            continue
+        if spec[8] == "helper" and helper_can_tune is not True:
+            continue
+        if spec[8] == "model" and (model_defaults is None or key not in model_defaults):
+            continue
+        out.append(key)
+    return out
+
+
+def designed_default(key: str, model_defaults: dict[str, Any] | None) -> float | None:
+    default = DESIGNED_KNOBS[key][4]
+    if default is None and model_defaults is not None:
+        default = model_defaults.get(key)
+    return None if default is None else float(default)
+
+
+def designed_ranges(keys: list[str], model_defaults: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    out = {}
+    for key in keys:
+        label, lo, hi, step, _d, unit, group, _k, _s, _i = DESIGNED_KNOBS[key]
+        default = designed_default(key, model_defaults)
+        if default is None:
+            continue
+        # A checkpoint whose own default sits outside the slider still shows it.
+        out[key] = {"label": label, "min": min(lo, default), "max": max(hi, default),
+                    "step": step, "default": default, "unit": unit, "group": group}
+    return out
+
+
+def designed_settings(kind: str, entry: Any,
+                      model_defaults: dict[str, Any] | None = None) -> dict[str, float | int]:
+    """Only the values that differ from today's sound; TuningError says why not.
+
+    A model knob is kept when the model's defaults are not known yet; it is
+    compared again when the voice speaks (``drop_model_defaults``).
+    """
+    if not isinstance(entry, dict):
+        raise TuningError("settings must be a JSON object")
+    out: dict[str, float | int] = {}
+    for key, value in entry.items():
+        if key in _DESIGNED_IGNORED:
+            if value not in ([], None):
+                raise TuningError("only Kokoro voices can be blended")
+            continue
+        spec = DESIGNED_KNOBS.get(key)
+        if spec is None or kind not in spec[7]:
+            raise TuningError(f"unknown setting {str(key)[:40]!r} for this voice")
+        label, lo, hi, step, _d, _u, _g, _k, _stage, integer = spec
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise TuningError(f"{key} must be a number")
+        default = designed_default(key, model_defaults)
+        lo2 = lo if default is None else min(lo, default)
+        hi2 = hi if default is None else max(hi, default)
+        if not lo2 <= float(value) <= hi2:
+            raise TuningError(f"{key} must be between {lo:g} and {hi:g}")
+        if default is not None and abs(float(value) - default) < 1e-9:
+            continue  # untouched slider, even when the default is off the grid
+        # Snap to the slider's grid, so 0.8500000000000001 is 0.85.
+        snapped = min(round(lo + round((float(value) - lo) / step) * step, 6), hi)
+        snapped = max(snapped, lo)
+        if default is not None and abs(snapped - default) < 1e-9:
+            continue
+        out[key] = int(round(snapped)) if integer else float(snapped)
+    return out
+
+
+def drop_model_defaults(settings: dict[str, Any], model_defaults: dict[str, Any] | None) -> dict[str, Any]:
+    """Model knobs equal to what the model uses anyway do not change the call."""
+    if not model_defaults:
+        return dict(settings)
+    return {k: v for k, v in settings.items()
+            if not (k in MODEL_KEYS and k in model_defaults
+                    and abs(float(v) - float(model_defaults[k])) < 1e-9)}
+
+
+def generate_args(settings: dict[str, Any]) -> dict[str, Any]:
+    """Extra generate() keyword arguments; empty unless a model knob is set."""
+    return {arg: settings[key] for key, arg in GENERATE_ARGS.items() if key in settings}
+
+
+def model_defaults(model: Any) -> dict[str, float | int] | None:
+    """What the loaded Qwen3-TTS model uses when we pass nothing, by knob name.
+
+    mlx-audio 0.6.9 resolves unset options in Qwen3TTS._resolve_generation_options
+    (checkpoint generation_config, then 0.9 / 50 / 1.0 / 1.05). That is an
+    internal method, so any surprise means "unknown" and the model knobs stay
+    hidden, never an error.
+    """
+    try:
+        resolve = getattr(model, "_resolve_generation_options", None)
+        if resolve is None:
+            return None
+        options = resolve(temperature=None, max_tokens=None, top_k=None,
+                          top_p=None, repetition_penalty=None)
+        found: dict[str, float | int] = {}
+        for key, arg in GENERATE_ARGS.items():
+            value = options[arg]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                return None
+            found[key] = value
+        # Cloning from a reference never runs below 1.5 (see the table).
+        found["repetition_penalty"] = max(float(found["repetition_penalty"]), 1.5)
+        return found
+    except Exception:  # noqa: BLE001 - optional information only
+        return None
+
+
+def _effect(settings: dict[str, Any], key: str) -> float:
+    return float(settings.get(key, DESIGNED_KNOBS[key][4]))
+
+
+def helper_args(settings: dict[str, Any]) -> tuple[tuple[str, ...], int]:
+    """(arguments, rate in thousandths) for the pitch helper.
+
+    No arguments at all when no helper knob differs, so today's sound runs
+    today's exact command, whichever build of the helper is installed.
+    """
+    if not any(k in settings for k in HELPER_KEYS):
+        return (), 1000
+    rate = int(round(_effect(settings, "speed") * 1000))
+    return ("--cents", str(int(round(_effect(settings, "pitch_cents")))),
+            "--rate-milli", str(rate),
+            "--overlap", str(int(round(_effect(settings, "overlap"))))), rate
+
+
+def designed_pcm(audio: np.ndarray, settings: dict[str, Any]) -> bytes:
+    """Float audio to int16 PCM: today's conversion unless a level knob is set,
+    then the volume and the soft limiter (the same one Kokoro's chain uses)."""
+    if LEVEL_KEYS.isdisjoint(settings):
+        return (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+    gain = 10.0 ** (float(settings.get("gain_db", 0.0)) / 20.0)
+    return to_int16(soft_limit(np.asarray(audio, dtype=np.float64) * gain))
+
+
+def isolation_params(settings: dict[str, Any]) -> dict[str, Any] | None:
+    """What full_isolation.IsolationStream takes, or None for today's sound."""
+    if not any(DESIGNED_KNOBS[k][8] in ("helper", "effect", "output") for k in settings):
+        return None
+    args, rate = helper_args(settings)
+    bands = tuple((_effect(settings, f"{b}_hz"), _effect(settings, f"{b}_q"), _effect(settings, f"{b}_db"))
+                  for b in BAND_NAMES)
+    post = None if LEVEL_KEYS.isdisjoint(settings) else (lambda audio: designed_pcm(audio, settings))
+    return {"bands": bands, "helper_args": args, "rate_milli": rate, "post": post}

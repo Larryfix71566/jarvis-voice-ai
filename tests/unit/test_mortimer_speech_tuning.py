@@ -142,7 +142,7 @@ def test_bad_entry_is_ignored_but_others_load_and_survive_a_save(store, caplog):
     store.path.write_text(json.dumps({"version": 1, "voices": {
         "bm_a": {"speed": 9},                      # out of range
         "bf_b": {"gain_db": -2},
-        "designed:jarvis": {"pitch_cents": 100},   # not tunable yet
+        "designed:jarvis": {"pitch_cents": 100},   # kept raw; validated at use
     }}))
     with caplog.at_level(logging.WARNING):
         assert store.all() == {"bf_b": {"gain_db": -2.0}}
@@ -276,7 +276,7 @@ async def test_designed_voice_refuses_tune_but_plays_without_one(store):
     try:
         r = await c.post("/synthesize", json={"text": "x", "voice": "designed:jarvis",
                                               "tune": {"pitch_cents": 50}})
-        assert r.status == 400 and "not tunable yet" in (await r.json())["error"]
+        assert r.status == 400 and "not tunable" in (await r.json())["error"]
         r = await c.post("/synthesize", json={"text": "x", "voice": "designed:jarvis", "tune": {}})
         assert r.status == 200
         assert eng.calls == [("x", "designed:jarvis", 1.0)]
@@ -326,7 +326,7 @@ async def test_get_tuning_describes_voices_ranges_and_saved(store):
         assert rows["bm_a"]["tunable"] and "blend" in rows["bm_a"]["knobs"]
         assert rows["designed:jarvis"] == {"voice": "designed:jarvis", "engine": "designed",
                                            "tunable": False, "knobs": [],
-                                           "note": "Jarvis's pitch and tone aren't adjustable yet"}
+                                           "note": tn.DESIGNED_NOTE}
         assert body["blend"]["available"] and body["blend"]["voices"] == ["bm_a", "bf_b"]
     finally:
         await c.close()
@@ -350,7 +350,7 @@ async def test_put_refuses_origin_unknown_designed_and_bad_bodies(store):
         r = await c.put("/tuning/bm_zz", json={"speed": 0.9})
         assert r.status == 400 and "unknown voice" in (await r.json())["error"]
         r = await c.put("/tuning/designed:jarvis", json={"pitch_cents": 50})
-        assert r.status == 400 and "not tunable yet" in (await r.json())["error"]
+        assert r.status == 400 and "not tunable" in (await r.json())["error"]
         r = await c.put("/tuning/bm_a", json={"speed": 3})
         assert r.status == 400
         r = await c.put("/tuning/bm_a", data=b"{nope")
