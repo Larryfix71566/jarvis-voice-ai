@@ -8,10 +8,18 @@ environment so the bot can keep numpy==1.26.4. It listens on 127.0.0.1 only
   GET  /voices      -> {"voices": [...], "sample_rate": 24000}
   POST /warm        -> body {"voice"}; starts loading a designed voice
                        (see "Designed voices" below); never blocks.
-  POST /synthesize  -> body {"text", "voice", "speed"?}; the response is raw
-                       16-bit signed little-endian mono PCM at 24000 Hz,
-                       streamed one chunk per phrase as Kokoro produces it.
-                       Header X-Sample-Rate repeats the rate.
+  POST /synthesize  -> body {"text", "voice", "speed"?, "tune"?}; the response
+                       is raw 16-bit signed little-endian mono PCM at 24000
+                       Hz, streamed one chunk per phrase as Kokoro produces
+                       it. Header X-Sample-Rate repeats the rate.
+  GET  /tuning      -> saved per-voice settings, defaults, ranges, and which
+                       knobs each voice has (see tuning.py).
+  PUT  /tuning/{voice} -> replace and save one Kokoro voice's settings.
+
+Voice tuning (optional): a Kokoro voice's saved settings (tuning.json, see
+tuning.py) apply to every request for it that does not override them, so the
+live bot, which sends only {text, voice}, picks a save up on its next
+sentence. With no settings file the output is byte-for-byte what it was.
 
 Designed voices (optional): a Qwen3-TTS Base model (mlx-audio, Apple silicon)
 conditioned on a reference WAV that was generated locally by VoiceDesign. Each
@@ -29,6 +37,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -67,6 +76,23 @@ STREAMING_INTERVAL_S = 0.32
 FULL_ISOLATION = "full-isolation-v1"
 
 ENGINE_KEY: "web.AppKey[Any]" = web.AppKey("engine")
+TUNING_KEY: "web.AppKey[Any]" = web.AppKey("tuning")
+
+
+def _load_tuning_module() -> Any:
+    """tuning.py sits beside this file. Loaded by path under a unique name so
+    it works however this module was loaded (script, or by path in tests)."""
+    name = "mortimer_speech_tuning"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, HERE / "tuning.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+tuning = _load_tuning_module()
 
 
 class Engine(Protocol):
@@ -75,7 +101,13 @@ class Engine(Protocol):
     def voices(self) -> list[str]: ...
 
     def stream(self, text: str, voice: str, speed: float) -> AsyncIterator[bytes]:
-        """Yield int16 mono PCM chunks at SAMPLE_RATE."""
+        """Yield int16 mono PCM chunks at SAMPLE_RATE.
+
+        An engine that can mix voices sets ``supports_blend = True`` and also
+        accepts ``blend=[(name, weight), ...]`` (weights summing to 1). The
+        HTTP layer passes ``blend`` only when there is a mix to make, so an
+        engine without it is called exactly as before.
+        """
         ...
 
 
@@ -93,14 +125,34 @@ class KokoroEngine:
 
         self._np = np
         self._kokoro = Kokoro(str(model_path), str(voices_path))
+        self._styles: dict[tuple[tuple[str, float], ...], Any] = {}
+        # kokoro-onnx's create()/create_stream() take a voice name OR a style
+        # array, and get_voice_style(name) returns the array (upstream
+        # examples/with_blending.py). Its version is not pinned here, so the
+        # mix is offered only when that method exists.
+        self.supports_blend = callable(getattr(self._kokoro, "get_voice_style", None))
 
     def voices(self) -> list[str]:
         return sorted(self._kokoro.get_voices())
 
-    async def stream(self, text: str, voice: str, speed: float) -> AsyncIterator[bytes]:
+    def _style(self, blend: list[tuple[str, float]]) -> Any:
+        key = tuple((n, round(float(w), 6)) for n, w in blend)
+        style = self._styles.get(key)
+        if style is None:
+            np = self._np
+            style = sum(float(w) * np.asarray(self._kokoro.get_voice_style(n), dtype=np.float32)
+                        for n, w in blend).astype(np.float32)
+            if len(self._styles) >= 16:
+                self._styles.clear()
+            self._styles[key] = style
+        return style
+
+    async def stream(self, text: str, voice: str, speed: float,
+                     blend: list[tuple[str, float]] | None = None) -> AsyncIterator[bytes]:
         np = self._np
+        style: Any = voice if blend is None else self._style(blend)
         async for samples, rate in self._kokoro.create_stream(
-            text, voice=voice, speed=speed, lang=lang_for_voice(voice)
+            text, voice=style, speed=speed, lang=lang_for_voice(voice)
         ):
             if rate != SAMPLE_RATE:  # never expected; fail loudly, not silently
                 raise RuntimeError(f"kokoro returned {rate} Hz, expected {SAMPLE_RATE}")
@@ -406,13 +458,17 @@ class CombinedEngine:
         self._kokoro = kokoro
         self._designed = designed
         self.name = f"{kokoro.name}+qwen3-tts"
+        self.supports_blend = bool(getattr(kokoro, "supports_blend", False))
 
     def voices(self) -> list[str]:
         return list(self._kokoro.voices()) + sorted(self._designed.voices())
 
-    def stream(self, text: str, voice: str, speed: float) -> AsyncIterator[bytes]:
+    def stream(self, text: str, voice: str, speed: float,
+               blend: list[tuple[str, float]] | None = None) -> AsyncIterator[bytes]:
         if voice.startswith(DESIGNED_PREFIX):
             return self._designed.stream(text, voice, speed)
+        if blend is not None:
+            return self._kokoro.stream(text, voice, speed, blend=blend)
         return self._kokoro.stream(text, voice, speed)
 
     def warm(self, voice: str) -> str:
@@ -447,7 +503,8 @@ async def voices(request: web.Request) -> web.Response:
     return web.json_response({"voices": engine.voices(), "sample_rate": SAMPLE_RATE})
 
 
-def _parse(body: Any, known: list[str]) -> tuple[str, str, float] | web.Response:
+def _parse(body: Any, known: list[str]) -> tuple[str, str, float | None, Any] | web.Response:
+    """(text, voice, speed or None when absent, tune or None when absent)."""
     if not isinstance(body, dict):
         return _bad("body must be a JSON object")
     text = body.get("text")
@@ -460,12 +517,75 @@ def _parse(body: Any, known: list[str]) -> tuple[str, str, float] | web.Response
         return _bad("voice is required (see GET /voices)")
     if voice not in known:
         return _bad(f"unknown voice {voice!r}", voices=known)
-    speed = body.get("speed", 1.0)
-    if isinstance(speed, bool) or not isinstance(speed, (int, float)):
-        return _bad("speed must be a number")
-    if not MIN_SPEED <= float(speed) <= MAX_SPEED:
-        return _bad(f"speed must be between {MIN_SPEED} and {MAX_SPEED}")
-    return text, voice, float(speed)
+    speed = body.get("speed")
+    if speed is not None:
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+            return _bad("speed must be a number")
+        if not MIN_SPEED <= float(speed) <= MAX_SPEED:
+            return _bad(f"speed must be between {MIN_SPEED} and {MAX_SPEED}")
+        speed = float(speed)
+    return text, voice, speed, body.get("tune")
+
+
+def _kokoro_voices(engine: Engine) -> list[str]:
+    return [v for v in engine.voices() if not v.startswith(DESIGNED_PREFIX)]
+
+
+_blend_warned: set[str] = set()
+
+
+class _Plan(NamedTuple):
+    speed: float
+    blend: list[tuple[str, float]] | None
+    chain: Any
+
+
+def _plan(app: web.Application, engine: Engine, voice: str, body_speed: float | None,
+          tune: Any) -> _Plan | web.Response:
+    """Saved settings for ``voice``, overridden by ``tune`` and a top-level
+    ``speed`` (``tune.speed`` wins over both), then defaults."""
+    if voice.startswith(DESIGNED_PREFIX):
+        if tune not in (None, {}):
+            return _bad(f"voice {voice!r} is not tunable yet ({tuning.DESIGNED_NOTE})")
+        # Designed voices keep their own sound and ignore speed, as before.
+        return _Plan(body_speed if body_speed is not None else 1.0, None, None)
+    known = _kokoro_voices(engine)
+    blend_ok = bool(getattr(engine, "supports_blend", False))
+    override: dict[str, Any] = {}
+    if tune is not None:
+        try:
+            override = tuning.validate_entry(tune, kokoro_voices=known, blend_available=blend_ok)
+        except tuning.TuningError as exc:
+            return _bad(f"tune: {exc}")
+    if body_speed is not None and "speed" not in override:
+        override["speed"] = body_speed
+    eff = tuning.merge(app[TUNING_KEY].get(voice), override)
+    blend = None
+    if eff["blend"]:
+        if blend_ok:
+            blend = tuning.normalised_blend(voice, eff["blend"], known)
+        elif voice not in _blend_warned:
+            _blend_warned.add(voice)
+            log.warning("saved blend for %s ignored: this Kokoro install cannot blend", voice)
+    speed, _step = tuning.plan_speed(eff["speed"], eff["pitch_cents"])
+    chain = tuning.PostChain(eff) if tuning.needs_post(eff) else None
+    return _Plan(speed, blend, chain)
+
+
+async def _post_stream(source: AsyncIterator[bytes], chain: Any) -> AsyncIterator[bytes]:
+    """Run the engine's chunks through the post chain, then flush its tail."""
+    try:
+        async for chunk in source:
+            out = chain.process(chunk)
+            if out:
+                yield out
+        tail = chain.finish()
+        if tail:
+            yield tail
+    finally:
+        aclose = getattr(source, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 async def synthesize(request: web.Request) -> web.StreamResponse:
@@ -477,12 +597,21 @@ async def synthesize(request: web.Request) -> web.StreamResponse:
     parsed = _parse(body, engine.voices())
     if isinstance(parsed, web.Response):
         return parsed
-    text, voice, speed = parsed
+    text, voice, body_speed, tune = parsed
+    plan = _plan(request.app, engine, voice, body_speed, tune)
+    if isinstance(plan, web.Response):
+        return plan
+    speed = plan.speed
 
     resp = web.StreamResponse(
         headers={"Content-Type": "application/octet-stream",
                  "X-Sample-Rate": str(SAMPLE_RATE)})
-    gen = engine.stream(text, voice, speed)
+    if plan.blend is None:
+        gen = engine.stream(text, voice, speed)
+    else:
+        gen = engine.stream(text, voice, speed, blend=plan.blend)
+    if plan.chain is not None:
+        gen = _post_stream(gen, plan.chain)
     started = False
     try:
         async for chunk in gen:
@@ -538,9 +667,77 @@ async def warm(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "voice": voice, "state": state})
 
 
-def make_app(engine: Engine) -> web.Application:
+async def get_tuning(request: web.Request) -> web.Response:
+    engine: Engine = request.app[ENGINE_KEY]
+    store = request.app[TUNING_KEY]
+    saved = store.all()
+    kokoro = _kokoro_voices(engine)
+    blend_ok = bool(getattr(engine, "supports_blend", False))
+    kokoro_knobs = [k for k in tuning.KNOB_ORDER if blend_ok or k != "blend"]
+    rows = []
+    for v in engine.voices():
+        if v.startswith(DESIGNED_PREFIX):
+            rows.append({"voice": v, "engine": "designed", "tunable": False, "knobs": [],
+                         "note": tuning.DESIGNED_NOTE})
+        else:
+            rows.append({"voice": v, "engine": "kokoro", "tunable": True, "knobs": kokoro_knobs})
+    return web.json_response({
+        "ok": True,
+        "version": tuning.FILE_VERSION,
+        "sample_rate": SAMPLE_RATE,
+        "file": str(store.path),
+        "file_error": store.error,
+        "saved": saved,
+        "defaults": tuning.defaults(),
+        "ranges": tuning.ranges(),
+        "notes": tuning.NOTES,
+        "voices": rows,
+        "blend": {
+            "available": blend_ok,
+            "max_voices": tuning.MAX_BLEND,
+            "voices": kokoro,
+            "reason": None if blend_ok else "this Kokoro install cannot blend voices",
+        },
+    })
+
+
+async def put_tuning(request: web.Request) -> web.Response:
+    # A browser always sends Origin on a cross-site PUT; the native app and
+    # local scripts send none. Refusing any Origin keeps websites out.
+    if "Origin" in request.headers:
+        return _bad("settings can only be saved from Mortimer itself", status=403)
+    engine: Engine = request.app[ENGINE_KEY]
+    voice = request.match_info["voice"]
+    known = engine.voices()
+    if voice not in known:
+        return _bad(f"unknown voice {voice!r}", voices=known)
+    if voice.startswith(DESIGNED_PREFIX):
+        return _bad(f"voice {voice!r} is not tunable yet ({tuning.DESIGNED_NOTE})")
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return _bad("body is not valid JSON")
+    try:
+        entry = tuning.validate_entry(body, kokoro_voices=_kokoro_voices(engine),
+                                      blend_available=bool(getattr(engine, "supports_blend", False)))
+    except tuning.TuningError as exc:
+        return _bad(str(exc))
+    store = request.app[TUNING_KEY]
+    try:
+        store.put(voice, entry)
+    except OSError as exc:
+        log.warning("could not save tuning for %s: %s", voice, exc)
+        return _bad(f"could not save settings: {exc}", status=500)
+    log.info("tuning saved for %s", voice)
+    return web.json_response({"ok": True, "voice": voice, "saved": store.get(voice)})
+
+
+def make_app(engine: Engine, tuning_store: Any = None) -> web.Application:
     app = web.Application()
     app[ENGINE_KEY] = engine
+    app[TUNING_KEY] = tuning_store if tuning_store is not None else tuning.TuningStore(tuning.tuning_path())
+    app.router.add_get("/tuning", get_tuning)
+    app.router.add_put("/tuning/{voice}", put_tuning)
     app.router.add_post("/warm", warm)
     app.router.add_get("/health", health)
     app.router.add_get("/voices", voices)

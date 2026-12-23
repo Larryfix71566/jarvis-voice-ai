@@ -43,6 +43,50 @@ Under launchd: `python scripts/launchd_gen.py --install --only speech`
 
 A client that hangs up mid-stream (barge-in) stops the synthesis.
 
+## Voice tuning (Kokoro voices)
+
+The native app's drawer has a **Voice** tab that plays a line, lets you move
+sliders, and saves the result. Everything it does goes through three
+additions to this service (`tuning.py`); the bot is not involved.
+
+| Route | Result |
+|---|---|
+| `GET /tuning` | saved settings, `defaults`, slider `ranges`, `notes`, each voice's `knobs` (all for Kokoro voices, none for designed voices), and the Kokoro voices `blend` can use |
+| `PUT /tuning/{voice}` | replaces one Kokoro voice's settings and saves them; 403 if the request carries an `Origin` header (browsers always do), 400 for an unknown voice, a designed voice ("not tunable yet") or a bad value |
+| `POST /synthesize` `"tune": {...}` | optional; overrides the saved settings for that request only |
+
+Settings live in `models/tuning.json` (git-ignored; override the path with
+`MORTIMER_SPEECH_TUNING_FILE`), keyed by the voice id the bot sends:
+
+```json
+{"version": 1, "voices": {"bm_daniel": {
+  "speed": 0.94, "pitch_cents": 0,
+  "blend": [{"voice": "bm_daniel", "weight": 0.7}, {"voice": "bm_george", "weight": 0.3}],
+  "body_db": 0, "mud_db": 0, "presence_db": 0, "air_db": 0, "gain_db": 0}}}
+```
+
+Precedence per field: `tune`, then a top-level `speed`, then the saved entry,
+then the default. Every request re-checks the file's mtime, so a save is heard
+on Mortimer's next sentence with no restart. Writes are atomic (temp file then
+`os.replace`). An unreadable file, or one bad entry, is logged once and
+ignored. **No file is today's sound byte for byte**; deleting the file is the
+undo.
+
+| Knob | Range | What it does |
+|---|---|---|
+| `blend` | up to 3 Kokoro voices, weights 0 to 1 (normalised) | mixes the voices' style vectors (`get_voice_style`); offered only when the installed kokoro-onnx has that method |
+| `speed` | 0.5 to 2.0 | Kokoro's own pace |
+| `pitch_cents` | -400 to +400 | tape-style: windowed-sinc resampling, with the engine's speed compensated so the length stays put (formants move too; the engine speed is clamped to 0.5..2.0) |
+| `body_db` | -12 to +12 | low shelf, 220 Hz |
+| `mud_db` | -12 to +12 | peak, 360 Hz |
+| `presence_db` | -12 to +12 | peak, 2.85 kHz |
+| `air_db` | -12 to +12 | peak, 5.3 kHz |
+| `gain_db` | -12 to +6 | output level, then a soft limiter above about -1 dBFS |
+
+The EQ, pitch and gain run in numpy on each streamed chunk with state carried
+across chunks; they run only when one of them is non-zero. Designed voices
+(Jarvis) are not tunable yet: their sound is the Full Isolation chain.
+
 ## Designed voice (optional)
 
 A designed voice is Qwen3-TTS 0.6B Base (`mlx-audio==0.6.9`, Apple silicon, Python
@@ -109,6 +153,8 @@ nothing (it says so).
 
 `tests/unit/test_mortimer_speech_service.py` uses a fake engine and needs only
 `aiohttp`; it skips if that is absent. Kokoro itself is never needed by tests.
+`test_mortimer_speech_tuning.py` covers the settings file, the tuning routes and
+the post chain the same way (aiohttp and numpy).
 `test_mortimer_speech_designed.py` and `test_design_voice.py` cover the designed
 voice with injected fake loaders; mlx is never needed.
 
