@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import select
@@ -13,12 +14,19 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import firwin, lfilter
 
+from tuning import EQ_BANDS, HELPER_IDS, effect_value, to_pcm
+
+log = logging.getLogger("mortimer_speech")
+
 MODEL_FILE = "dpdfnet8_48khz_hr.onnx"
 MODEL_SHA256 = "7b3afbb260a08fe9af3d16e3bda992971be1e7e951d1dee7c2d235f5c43f5631"
 RATE = 24000
 BLOCK = 7680  # 320 ms
-MAX_REPLY = 9600  # two pitch lookahead windows on flush
+LEAD = 4800  # pitch lookahead: the helper stays this many samples behind
+NORMAL_RATE = 1000  # the helper takes pace in thousandths
 PIPE_SECONDS = 5
+PROBE_SECONDS = 3
+CAPABILITY = b"tune-1\n"
 HEADER = struct.Struct("<I")
 DECIMATE = firwin(63, 0.46)
 
@@ -27,11 +35,42 @@ class IsolationError(RuntimeError):
     """The optional local effects could not produce valid audio."""
 
 
+def helper_settings(settings):
+    """(arguments, rate in thousandths) for the pitch helper.
+
+    No arguments at all when nothing differs, so today's sound runs exactly
+    today's command, whichever build of the helper is installed.
+    """
+    if not any(key in settings for key in HELPER_IDS):
+        return (), NORMAL_RATE
+    rate = round(effect_value(settings, "pace") * 1000)
+    return ("--cents", str(effect_value(settings, "pitch_cents")),
+            "--rate-milli", str(rate),
+            "--overlap", str(effect_value(settings, "overlap"))), rate
+
+
+def helper_can_tune(executable: Path) -> bool:
+    """Ask the installed helper whether it understands the arguments above.
+
+    The first build ignores its arguments, so without this question a pitch
+    slider would silently do nothing. That build sees end-of-input and exits.
+    """
+    try:
+        answer = subprocess.run(
+            [str(executable), "--capabilities"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=PROBE_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return answer.returncode == 0 and answer.stdout == CAPABILITY
+
+
 class PitchPipe:
-    def __init__(self, executable: Path, stop):
+    def __init__(self, executable: Path, stop, args=(), rate=NORMAL_RATE):
         self._stop = stop
+        self._rate = rate
         self._proc = subprocess.Popen(
-            [str(executable)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [str(executable), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, bufsize=0,
         )
 
@@ -68,6 +107,17 @@ class PitchPipe:
             result.extend(part)
         return result
 
+    def _output_frames(self, n):
+        """Frames that n input frames become at this pace, rounded up."""
+        return -(-n * 1000 // self._rate)
+
+    def _reply_limit(self, n):
+        # A flush returns the lookahead still owed plus the effect's tail.
+        # At normal pace these are the block itself and 9600 frames.
+        if n:
+            return self._output_frames(n)
+        return self._output_frames(LEAD) + max(LEAD, self._output_frames(LEAD))
+
     def exchange(self, audio):
         n = len(audio)
         if n > BLOCK:
@@ -79,7 +129,7 @@ class PitchPipe:
             self._ready(fd, write=True, deadline=deadline)
             data = data[os.write(fd, data[:512]):]
         count, = HEADER.unpack(self._read(HEADER.size, deadline))
-        if count > (MAX_REPLY if n == 0 else n):
+        if count > self._reply_limit(n):
             raise IsolationError("pitch helper returned an invalid frame count")
         result = np.frombuffer(self._read(count * 4, deadline), dtype="<f4")
         if not np.all(np.isfinite(result)):
@@ -133,25 +183,45 @@ class PreparedIsolation:
         # Prove the helper can render before marking the voice ready.
         with PitchPipe(pitch, stop) as pipe:
             pipe.exchange(np.zeros(BLOCK, dtype=np.float32))
+        self.can_tune_pitch = helper_can_tune(pitch)
+        self._warned = False
 
-    def stream(self, stop):
-        return IsolationStream(self._denoiser, self._pitch, stop)
+    def stream(self, stop, tuning=None):
+        settings = dict(tuning or {})
+        if not self.can_tune_pitch and any(key in settings for key in HELPER_IDS):
+            # Speak with today's pitch and pace rather than not at all.
+            settings = {k: v for k, v in settings.items() if k not in HELPER_IDS}
+            if not self._warned:
+                self._warned = True
+                log.warning("the installed pitch helper is an older build: saved pitch, "
+                            "pace and smoothing are not applied until it is rebuilt")
+        return IsolationStream(self._denoiser, self._pitch, stop, settings)
+
+
+def _band(settings, name):
+    return Filter(*_peaking(*(effect_value(settings, f"{name}_{part}")
+                              for part in ("hz", "q", "db"))))
 
 
 class IsolationStream:
-    def __init__(self, denoiser, pitch, stop):
+    """One utterance. Its settings are fixed here on purpose: swapping filter
+    values in the middle of a sentence can click."""
+
+    def __init__(self, denoiser, pitch, stop, tuning=None):
+        self._settings = dict(tuning or {})
         self._denoiser = denoiser
         self._pitch = pitch
         self._stop = stop
-        self._richness = Filter(*_peaking(225, 0.85, 1.9))
+        richness, *clarity = EQ_BANDS
+        self._richness = _band(self._settings, richness)
         self._decimator = Filter(DECIMATE, (1.0,))
         self._phase = 0
-        self._clarity = [Filter(*_peaking(*params)) for params in
-                         [(360, 0.85, -1.5), (2850, 0.9, 1.8), (5300, 1.1, 0.65)]]
+        self._clarity = [_band(self._settings, name) for name in clarity]
 
     def __enter__(self):
         self._denoiser.reset()
-        self._pipe = PitchPipe(self._pitch, self._stop)
+        args, rate = helper_settings(self._settings)
+        self._pipe = PitchPipe(self._pitch, self._stop, args, rate)
         return self
 
     def __exit__(self, *exc):
@@ -172,7 +242,7 @@ class IsolationStream:
     def _pcm(self, audio):
         for filter_ in self._clarity:
             audio = filter_.run(audio)
-        return (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+        return to_pcm(audio, self._settings)
 
     def _pitch_blocks(self, audio):
         for start in range(0, len(audio), BLOCK):

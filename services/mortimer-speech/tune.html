@@ -1,0 +1,988 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mortimer’s voice</title>
+<!--
+  The voice tuning page, served by mortimer_speech.py at GET /tune.
+  One file on purpose: no build step, no libraries, no network but this service.
+  Sliders are drawn from GET /tune/state, so a control added to tuning.py shows
+  up here by itself. All text from the service or the user goes in as
+  textContent, never as markup.
+-->
+<style>
+:root { color-scheme: dark; --page: #15191d; --well: #11151a; --line: #3a4650; --rule: #2a343d;
+  --ink: #e2f1f9; --soft: #a3b8c6; --mine: #e07020; --mine-text: #f08a42; --link: #2cc9ff; }
+html { scroll-padding-bottom: 90px; }  /* keep a focused slider clear of the footer */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--page); color: var(--ink);
+  font: 15px/1.45 -apple-system, 'Segoe UI', system-ui, sans-serif; }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+button[aria-disabled=true] { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+h1 { margin: 0; font-size: 26px; font-weight: 600; }
+p { margin: 0; }
+.soft { color: var(--soft); }
+.small { font-size: 13px; }
+main { width: 100%; max-width: 1180px; margin: 0 auto; padding: 28px 24px 24px; display: flex; flex-direction: column; gap: 22px; flex: 1; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.between { justify-content: space-between; }
+.plain { min-height: 48px; padding: 0 16px; border-radius: 9px; border: 1px solid var(--line); background: transparent; color: var(--ink); }
+.plain:hover { background: #1c2228; }
+.link { min-height: 44px; padding: 0; border: 0; background: transparent; color: var(--link); text-align: left; }
+.link:hover { color: var(--ink); }
+.field { min-height: 48px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--well); color: var(--ink); min-width: 0; }
+.voice { display: flex; align-items: center; gap: 10px; }
+.voice select { max-width: 240px; }
+.sentence { flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.stack { display: flex; flex-direction: column; gap: 6px; }
+
+.banner { padding: 12px 16px; border-radius: 9px; border: 1px solid #8a5a2c; background: #2a1d14; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; }
+.banner p { flex: 1 1 320px; }
+
+.lanes { background: var(--well); border-radius: 14px; padding: 8px 20px; }
+.lane { display: flex; align-items: center; gap: 18px; padding: 12px 0; opacity: .8; --tint: var(--soft); }
+.lane.yours { --tint: var(--mine); }
+.lane.on { opacity: 1; }
+.play { width: 48px; height: 48px; flex: none; padding: 0; border-radius: 50%; border: 2px solid var(--tint); background: transparent; color: var(--tint); display: grid; place-items: center; }
+.lane.on .play { background: var(--tint); color: var(--page); }
+.lane.waiting .play { animation: breathe 1.1s ease-in-out infinite alternate; }
+@keyframes breathe { to { opacity: .4; } }
+.name { width: 100px; flex: none; }
+.name b { font-weight: 600; display: block; }
+.wave { position: relative; flex: 1; min-width: 0; height: 56px; cursor: pointer; border-radius: 6px; touch-action: manipulation; }
+.wave canvas { display: block; width: 100%; height: 56px; }
+.head { position: absolute; top: 0; left: 0; width: 2px; height: 56px; background: var(--ink); pointer-events: none; }
+.hint { padding: 2px 0 6px; font-size: 14px; color: var(--soft); }
+.hint p { flex: 1 1 300px; }
+.check { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; color: var(--ink); }
+.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--mine); }
+
+.tries b { font-weight: 600; padding-right: 4px; }
+.chip { display: flex; border-radius: 9px; border: 2px solid var(--line); }
+.chip.on { border-color: var(--mine); background: #2a1d14; }
+.chip button { min-height: 44px; border: 0; background: transparent; color: var(--ink); padding: 0 16px; border-radius: 7px; }
+.chip button + button { padding: 0; width: 44px; margin-left: -12px; color: var(--soft); }
+.chip button + button:hover { color: var(--ink); }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); column-gap: 56px; row-gap: 18px; }
+.top { display: flex; align-items: flex-end; gap: 8px; min-height: 22px; }
+.top label { font-weight: 600; flex: 1; }
+.value { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 14px; color: var(--soft); white-space: nowrap; user-select: none; -webkit-user-select: none; }
+.changed .value { color: var(--mine-text); }
+/* A 44 px target that reaches up into the gap, so it never covers the slider. */
+.back { width: 44px; height: 44px; margin: -20px -4px -2px 0; padding: 0; border: 0; border-radius: 9px; background: transparent; color: var(--link); display: grid; place-items: end center; padding-bottom: 4px; }
+.back:hover { color: var(--ink); }
+.track { position: relative; margin: -6px 0; }
+.tick { position: absolute; top: 13px; width: 2px; height: 18px; background: var(--soft); }
+input[type=range] { -webkit-appearance: none; appearance: none; position: relative; display: block; width: 100%; height: 44px; margin: 0; background: transparent; cursor: pointer; border-radius: 9px; }
+input[type=range]:focus-visible { outline: none; }
+input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--line); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; margin-top: -8px; border-radius: 50%; background: var(--mine); border: 0; }
+input[type=range]::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line); }
+input[type=range]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 50%; background: var(--mine); border: 0; }
+input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--page), 0 0 0 5px var(--link); }
+input[type=range]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 3px var(--page), 0 0 0 5px var(--link); }
+input[type=range]:disabled { cursor: default; }
+input[type=range]:disabled::-webkit-slider-thumb { background: #6b7a85; }
+input[type=range]:disabled::-moz-range-thumb { background: #6b7a85; }
+
+footer { position: sticky; bottom: 0; z-index: 2; background: var(--well); border-top: 1px solid var(--rule); }
+footer > div { max-width: 1180px; margin: 0 auto; padding: 12px 24px; }
+footer .plain { min-height: 44px; }
+.say { display: flex; flex-wrap: wrap; align-items: center; gap: 0 14px; flex: 1 1 300px; min-height: 44px; color: var(--soft); }
+.save { min-height: 44px; padding: 0 20px; border-radius: 9px; border: 0; background: var(--mine); color: var(--page); font-weight: 600; }
+.save:hover { background: var(--mine-text); }
+
+@media (max-width: 600px) {
+  main { padding: 20px 16px; }
+  .lanes { padding: 8px 14px; }
+  .lane { gap: 12px; }
+  .name { width: 84px; }
+  footer > div { padding: 8px 16px; }
+  footer .plain, .save { padding: 0 12px; }
+}
+@media (max-height: 560px) { footer { position: static; } }
+@media (prefers-reduced-motion: reduce) { .lane.waiting .play { animation: none; border-style: dashed; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="row between">
+    <h1>Mortimer’s voice</h1>
+    <div class="voice"><label for="voice" class="soft">Voice</label><select id="voice" class="field"></select></div>
+  </div>
+
+  <div id="banner" class="banner" role="alert" hidden><p id="banner-text"></p><button id="banner-go" type="button" class="link">Try again</button></div>
+  <div id="warning" class="banner" role="status" hidden><p id="warning-text"></p></div>
+
+  <div class="stack">
+    <div class="row" style="align-items: flex-end">
+      <div class="sentence"><label for="text" class="soft">Sentence</label><input id="text" class="field" type="text" autocomplete="off"></div>
+      <button id="another" type="button" class="plain">Pick another</button>
+      <button id="take" type="button" class="plain" aria-describedby="take-why">New take</button>
+    </div>
+    <p id="take-why" class="soft small">He never says a line the same way twice, so both lanes share one take and only your sliders change. New take gives both a fresh one.</p>
+  </div>
+
+  <section class="lanes" aria-label="Listen">
+    <div class="lane now" id="lane-now">
+      <button type="button" class="play" id="play-now"></button>
+      <div class="name"><b>Current</b><span class="soft small" id="sub-now"></span></div>
+      <div class="wave" id="wave-now" role="slider" tabindex="0" aria-label="Place in the sentence, Current" aria-valuemin="0" aria-valuemax="100"><canvas aria-hidden="true"></canvas><div class="head" hidden></div></div>
+    </div>
+    <div class="lane yours" id="lane-yours">
+      <button type="button" class="play" id="play-yours"></button>
+      <div class="name"><b>Yours</b><span class="soft small">Your sliders</span></div>
+      <div class="wave" id="wave-yours" role="slider" tabindex="0" aria-label="Place in the sentence, Yours" aria-valuemin="0" aria-valuemax="100"><canvas aria-hidden="true"></canvas><div class="head" hidden></div></div>
+    </div>
+    <div class="row between hint">
+      <p><span id="playing" role="status"></span><span id="progress" aria-hidden="true"></span></p>
+      <label class="check"><input id="repeat" type="checkbox" checked>Repeat</label>
+    </div>
+  </section>
+
+  <div class="row tries" role="group" aria-labelledby="tries-label">
+    <b id="tries-label">Compare</b>
+    <div id="tries" class="row"></div>
+    <button id="keep" type="button" class="link">Keep this try</button>
+  </div>
+
+  <p id="note" class="soft" hidden></p>
+  <div id="main-sliders" class="grid"></div>
+
+  <div class="stack">
+    <button id="more" type="button" class="link" style="align-self: flex-start" aria-expanded="false" aria-controls="more-sliders" hidden></button>
+    <div id="more-sliders" class="grid" hidden></div>
+  </div>
+</main>
+
+<footer><div class="row between">
+  <div class="say"><span id="status" role="status"></span><button id="undo" type="button" class="link" hidden>Undo reset</button></div>
+  <div class="row">
+    <button id="reset" type="button" class="plain">Reset to original</button>
+    <button id="save" type="button" class="save">Save for Mortimer</button>
+  </div>
+</div></footer>
+
+<script>
+(function () {
+'use strict';
+
+// ---------------------------------------------------------------- constants
+const SENTENCES = [
+  'Good evening, Larry. The front door is locked. Shall I read the evening brief?',
+  'All set. Anything else?',
+  'Would you like me to move your two o’clock meeting, or leave it where it is?',
+  'It’s 81 degrees outside, your next call is at 3:45, and you have 12 new messages.',
+  'The first test passed, and the system restarts itself at six sharp, so let’s see the results.',
+  'Here’s your brief. Two tasks finished overnight, one is waiting for your approval, and the weather stays clear until late afternoon, so if you want to get outside, this morning is the best time.',
+  'I couldn’t finish that one. The calendar didn’t answer, so nothing was changed.',
+  'I found three options. The second one is quieter, costs less, and can be here by Thursday.'
+];
+// Mortimer's voice list: the local_voice entries of config/voices.yaml.
+const IN_USE = ['designed:jarvis', 'bm_daniel'];
+// The settings an older pitch helper cannot apply. The service refuses a
+// preview that names one, but the state does not say which they are.
+const HELPER_IDS = ['pitch_cents', 'pace', 'overlap'];
+// The service counts pitch in hundredths of a semitone; the page shows semitones.
+const HELP = { pitch_cents: 'How high or low the voice sits. One semitone is one piano key.' };
+const LEFT_FIRST = ['pitch_cents', 'pace', 'expressiveness', 'volume_db'];
+const MAX_TRIES = 8;
+const FADE = 0.03;          // seconds, one lane into the other
+const PAUSE_AT_END = 0.5;   // silence before a repeat
+const SLIDER_WAIT = 250, TEXT_WAIT = 800;
+const RETRY_WAIT = 1000, MAX_RETRIES = 45, MAX_CUTS = 6;
+const MAX_CLIPS = 16;
+const ICON = { play: 'M4 2l10 6-10 6z', pause: 'M3 2h4v12H3zM9 2h4v12H9z',
+  back: 'M6.5 2.5L3 6l3.5 3.5V7H10a2.5 2.5 0 010 5H5v1.5h5a4 4 0 000-8H6.5z' };
+const DEFAULT_HINT = 'Switch lanes while it plays. It carries on from the same word.';
+
+// ------------------------------------------------------------ small helpers
+const $ = id => document.getElementById(id);
+function make(tag, props, kids) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (key in node) node[key] = value; else node.setAttribute(key, value);
+  }
+  for (const kid of kids || []) node.append(kid);
+  return node;
+}
+function icon(path, size) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg'), shape = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', size); svg.setAttribute('height', size);
+  svg.setAttribute('aria-hidden', 'true');
+  shape.setAttribute('d', path); shape.setAttribute('fill', 'currentColor');
+  svg.append(shape);
+  return svg;
+}
+function say(node, text) { if (node.textContent !== text) node.textContent = text; }
+const tidy = x => Math.round(x * 1e6) / 1e6;
+const clamp = (x, low, high) => Math.min(high, Math.max(low, x));
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+// -------------------------------------------------------------------- state
+let service = null;           // the last good GET /tune/state
+let info = null;              // the chosen voice in it
+let yours = {};               // slider values that were set, by control id
+let asked = {};               // the same, once the slider has rested
+let askedText = SENTENCES[0];
+let picked = 0;               // which sentence "Pick another" showed last
+let seed = 1;
+let tries = [];
+let undo = null;              // what "Undo reset" puts back
+let notice = '';              // footer message until the next change
+let saving = false;
+const drafts = new Map();     // unsaved sliders of the voices visited so far
+
+// ------------------------------------------------------------------ settings
+const byId = id => info.controls.find(c => c.id === id);
+const canPitch = () => info.helper_can_tune !== false;
+const stuckSlider = c => !canPitch() && HELPER_IDS.includes(c.id);
+/** What the voice does when nothing is chosen; null when only the model knows. */
+function original(c) {
+  if (c.default !== null) return c.default;
+  const own = (info.model_defaults || {})[c.id];
+  return typeof own === 'number' ? own : null;
+}
+const valueOf = (settings, c) => c.id in settings ? settings[c.id] : original(c);
+/** Only what differs from the original sound, in a fixed order. */
+function trim(settings) {
+  const out = {};
+  for (const c of info.controls) {
+    if (c.id in settings && settings[c.id] !== original(c)) out[c.id] = settings[c.id];
+  }
+  return out;
+}
+const differing = (a, b) => info.controls.filter(c => valueOf(a, c) !== valueOf(b, c));
+const isKokoro = () => info.kind === 'kokoro';
+
+function show(c, value) {
+  if (value === null) return 'Model’s own';
+  const sign = value > 0 ? '+' : value < 0 ? '−' : '', size = Math.abs(value);
+  if (c.unit === 'cents') return sign + (size / 100).toFixed(1) + ' semitones';
+  if (c.unit === 'dB') return sign + size.toFixed(c.step < 0.1 ? 2 : 1) + ' dB';
+  if (c.unit === 'x') return size.toFixed(2) + '×';
+  const text = c.integer || c.step >= 1 ? String(value) : value.toFixed(2);
+  return c.unit ? text + ' ' + c.unit : text;
+}
+
+function voiceName(id) {
+  if (id.startsWith('designed:')) {
+    const name = id.slice(9);
+    return name.charAt(0).toUpperCase() + name.slice(1);
+  }
+  const name = id.slice(id.indexOf('_') + 1);
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+function voiceLabel(id) {
+  const who = id.startsWith('designed:') ? '' : { m: ' (male)', f: ' (female)' }[id.charAt(1)] || '';
+  return voiceName(id) + who;
+}
+
+// ----------------------------------------------------------------- the clips
+// A clip is one finished recording. The key says exactly what was asked for.
+const clips = new Map();
+const takes = new Set();      // recordings the service has, to word the wait
+function request(lane) {
+  const settings = trim(lane === 'now' ? info.saved : asked);
+  if (!canPitch()) for (const id of HELPER_IDS) delete settings[id];
+  const base = { voice: info.voice, text: askedText.trim(), seed: isKokoro() ? null : seed };
+  const model = {};
+  for (const c of info.controls) if (c.stage === 'model' && c.id in settings) model[c.id] = settings[c.id];
+  return { ...base, lane, settings, key: JSON.stringify([base, settings]), take: JSON.stringify([base, model]) };
+}
+function remember(key, clip) {
+  clips.delete(key); clips.set(key, clip);
+  while (clips.size > MAX_CLIPS) clips.delete(clips.keys().next().value);
+}
+function decode(chunks, bytes, asked_) {
+  const all = new Uint8Array(bytes);
+  let at = 0;
+  for (const chunk of chunks) { all.set(chunk, at); at += chunk.length; }
+  const view = new DataView(all.buffer), n = bytes >> 1, samples = new Float32Array(n);
+  for (let i = 0; i < n; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
+  const rate = service.sample_rate;
+  return { samples, rate, seconds: n / rate, text: asked_.text, voice: asked_.voice, buffer: null };
+}
+
+// ---------------------------------------------------------------- the player
+let ctx = null;
+let heard = null;             // what sounds now: {lane, clip, source, gain, at, from}
+let want = null;              // the lane that should sound, or null
+let place = 0;                // where to start next time, 0 to 1
+let jump = null;              // a click on a waveform, waiting for its sound
+
+function wakeAudio() {        // only ever called from a click or a key
+  if (!ctx) {
+    // At the recording's own rate. Left at 48 kHz, Chrome's buffer player
+    // softens 24 kHz sound (measured: -1 dB at 5 kHz, -4 dB at 10 kHz), and
+    // the Crispness slider would be judged through that.
+    try { ctx = new AudioContext({ sampleRate: service.sample_rate }); }
+    catch (e) { ctx = new AudioContext(); }
+  }
+  if (ctx.state !== 'running') ctx.resume().catch(() => {});
+}
+function position() {         // seconds into the buffer that sounds now
+  if (!heard) return 0;
+  const whole = heard.clip.buffer.duration;
+  const at = heard.from + Math.max(0, ctx.currentTime - heard.at);
+  return heard.source.loop ? at % whole : Math.min(at, whole);
+}
+function fraction() {
+  return heard ? Math.min(1, position() / heard.clip.seconds) : place;
+}
+function fadeOut(old, at) {
+  const level = old.gain.gain.value;
+  old.gain.gain.cancelScheduledValues(at);
+  old.gain.gain.setValueAtTime(level, at);
+  old.gain.gain.linearRampToValueAtTime(0, at + FADE);
+  old.source.stop(at + FADE + 0.005);
+}
+function start(lane, clip) {
+  if (!clip.buffer) {
+    const pad = Math.round(PAUSE_AT_END * clip.rate);
+    clip.buffer = ctx.createBuffer(1, clip.samples.length + pad, clip.rate);
+    clip.buffer.copyToChannel(clip.samples, 0);
+  }
+  const old = heard, at = ctx.currentTime + 0.01;
+  let from;
+  if (jump !== null) from = jump * clip.seconds;
+  else if (old && old.clip.text === clip.text && old.clip.voice === clip.voice) {
+    const pos = position() + 0.01;
+    from = pos <= old.clip.seconds ? pos / old.clip.seconds * clip.seconds
+                                   : clip.seconds + (pos - old.clip.seconds);
+  } else from = old ? 0 : place * clip.seconds;
+  if (from >= clip.buffer.duration) from = 0;
+  jump = null;
+
+  const source = ctx.createBufferSource(), gain = ctx.createGain();
+  source.buffer = clip.buffer;
+  source.loop = $('repeat').checked;
+  source.connect(gain); gain.connect(ctx.destination);
+  gain.gain.setValueAtTime(0, at);
+  gain.gain.linearRampToValueAtTime(1, at + (old ? FADE : 0.005));
+  const mine = heard = { lane, clip, source, gain, at, from };
+  source.onended = () => {
+    source.disconnect(); gain.disconnect(); source.buffer = null;
+    if (heard === mine) { heard = null; want = null; place = 0; render(); }
+  };
+  source.start(at, from);
+  if (old) fadeOut(old, at);
+  tick();
+}
+function silence() {
+  if (!heard) return;
+  place = fraction() >= 1 ? 0 : fraction();
+  const old = heard;
+  heard = null;
+  fadeOut(old, ctx.currentTime);
+}
+
+// ------------------------------------------------------ asking for the sound
+// One request at a time: a second preview would cancel the first. The lane that
+// is wanted goes first, then the other, so switching is instant.
+let job = null;               // {lane, key, stop, seconds, fresh}
+let trouble = '';             // why there is no sound, in plain words
+let blocked = null;           // the key that failed; not asked again by itself
+let cooling = 0, retries = 0, cuts = 0, settle = 0, polling = 0;
+
+function calmDown() {         // the user did something: start with a clean slate
+  clearTimeout(cooling); cooling = 0; retries = 0; cuts = 0; blocked = null; trouble = '';
+}
+function sync() {
+  if (!info || want === null) return render();
+  const text = askedText.trim();
+  if (!text) { trouble = 'Type a sentence first.'; dropJob(); silence(); want = null; return render(); }
+  const first = request(want), other = request(want === 'now' ? 'yours' : 'now');
+  const clip = clips.get(first.key);
+  if (clip) {
+    remember(first.key, clip);
+    if (!heard || heard.clip !== clip || jump !== null) start(want, clip);
+    heard.lane = want;
+  }
+  const next = [first, other].find(r => !clips.has(r.key));
+  if (job && (!next || job.key !== next.key)) dropJob();
+  if (next && !job && !cooling && next.key !== blocked) {
+    if (info.state === 'ready') fetchClip(next);
+    else if (info.state === 'loading') awaitVoice();
+    else if (info.state === 'cold') warm();
+    else want = heard ? heard.lane : null;   // it could not start; the hint says so
+  }
+  render();
+}
+function dropJob() { if (job) { job.stop.abort(); job = null; } }
+
+async function fetchClip(what) {
+  const mine = job = { lane: what.lane, key: what.key, stop: new AbortController(), seconds: 0, fresh: !takes.has(what.take) };
+  const body = { voice: what.voice, text: what.text, settings: what.settings };
+  if (what.seed !== null) body.seed = what.seed;
+  let reply;
+  try {
+    reply = await fetch('/tune/preview', { method: 'POST', cache: 'no-store', signal: mine.stop.signal,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  } catch (e) { if (job === mine) { job = null; unreachable(); } return; }
+  if (job !== mine) return;
+  try {
+    if (!reply.ok) {
+      const problem = await readProblem(reply);
+      if (job === mine) { job = null; refused(problem, what); }
+      return;
+    }
+    mine.fresh = reply.headers.get('X-Tune-Cached') !== '1';
+    const chunks = [], reader = reply.body.getReader();
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (job !== mine) return;
+      if (done) break;
+      chunks.push(value); bytes += value.length;
+      mine.seconds = bytes / 2 / service.sample_rate;
+      renderHint();
+    }
+    if (bytes < 2) throw new Error('empty');
+    takes.add(what.take);
+    remember(what.key, decode(chunks, bytes, what));
+    job = null; retries = 0; cuts = 0; trouble = ''; hideBanner();
+    sync();
+  } catch (e) {
+    // Cut off partway: live speech took over, or the service stopped. Asking
+    // again tells which.
+    if (job === mine) { job = null; cutOff('The recording was interrupted. Trying again…', what); }
+  }
+}
+async function readProblem(reply) {
+  let body = {};
+  try { body = await reply.json(); } catch (e) { /* not JSON: the status says enough */ }
+  return { status: reply.status, error: String(body.error || ''), state: String(body.state || '') };
+}
+function tryLater(text, what, wait) {
+  if (retries >= MAX_RETRIES) {
+    return giveUp(what, 'The voice is still in use. Press play to try again when he has finished.');
+  }
+  retries += 1; trouble = text;
+  clearTimeout(cooling);
+  cooling = setTimeout(() => { cooling = 0; sync(); }, wait || RETRY_WAIT);
+  render();
+}
+/** Two of these pages cancel each other's recordings, so wait a longer and
+ *  random time each round, and stop soon if it goes on. */
+function cutOff(text, what) {
+  cuts += 1;
+  if (cuts > MAX_CUTS) {
+    return giveUp(what, 'Something keeps taking over the voice. Close any other tuning page, then press play.');
+  }
+  // The first retry is quick: the answer says whether Mortimer is talking.
+  tryLater(text, what, cuts === 1 ? 250 : RETRY_WAIT * (1 + 2 * cuts * Math.random()));
+}
+function giveUp(what, text) {
+  trouble = text; blocked = what.key; retries = 0; cuts = 0;
+  if (!heard) want = null; else want = heard.lane;
+  render();
+}
+function refused(problem, what) {
+  if (problem.status === 503) {
+    if (problem.state === 'speaking') return tryLater('Mortimer is talking. Trying again…', what);
+    if (problem.state === 'busy') return tryLater('The voice is finishing something else. Trying again…', what);
+    if (problem.state === 'replaced') return cutOff('Another tuning page is using the voice. Trying again…', what);
+    if (problem.state === 'loading') { info.state = 'loading'; return sync(); }
+    return giveUp(what, 'The voice stopped before it finished. Press play to try again. If it keeps happening, restart the speech service.');
+  }
+  if (problem.status === 409) {       // the helper is older than we thought
+    showWarning(problem.error);
+    return loadState().then(ok => { if (ok && !canPitch()) sync(); else giveUp(what, 'That change needs the newer pitch helper.'); });
+  }
+  if (problem.status === 400) {
+    return giveUp(what, 'The speech service didn’t accept that (' + (problem.error || 'no reason given') + '). Reload the page and try again.');
+  }
+  giveUp(what, 'The voice couldn’t say that. Press play to try again, or try another sentence.');
+}
+function unreachable() {
+  if (!heard) want = null;
+  say($('banner-text'), 'The speech service isn’t answering. If it is restarting, give it a moment. If not, start it, then try again.');
+  $('banner').hidden = false;
+  render();
+}
+function hideBanner() { $('banner').hidden = true; }
+
+/** Not loaded yet: ask it to load once, then look every so often. */
+function awaitVoice() {
+  if (polling) return;
+  const voice = info.voice;
+  polling = setTimeout(async () => {
+    polling = 0;
+    if (info.voice !== voice) return;
+    if (await loadState()) sync(); else render();
+    if (info.voice === voice && info.state === 'loading') awaitVoice();
+  }, 1500);
+}
+async function warm() {
+  const voice = info.voice;
+  info.state = 'loading';
+  render();
+  try {
+    await fetch('/warm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice }) });
+  } catch (e) { return unreachable(); }
+  if (info.voice === voice) awaitVoice();
+}
+
+// ------------------------------------------------------------------ actions
+function rest() {             // the sliders and the sentence count from now on
+  clearTimeout(settle); settle = 0;
+  asked = { ...yours }; askedText = $('text').value;
+}
+function later(ms) {
+  clearTimeout(settle);
+  settle = setTimeout(() => { rest(); blocked = null; sync(); }, ms);
+}
+function hear(lane) {
+  if (!info) return;
+  wakeAudio(); rest(); calmDown();
+  want = lane;
+  if (info.state !== 'ready' && info.state !== 'loading') warm();
+  sync();
+}
+function press(lane) {
+  if (want === lane) { calmDown(); dropJob(); silence(); want = null; jump = null; return render(); }
+  hear(lane);
+}
+function seek(lane, to) { jump = clamp(to, 0, 0.999); place = jump; hear(lane); }
+
+function change(id, value) {
+  const c = byId(id);
+  yours = { ...yours, [id]: value };
+  if (value === null || value === original(c)) delete yours[id];
+  changed();
+}
+function changed() {
+  notice = '';
+  later(SLIDER_WAIT);
+  drawSliders(); render();
+}
+function putBack(c) {
+  change(c.id, c.id in info.saved ? info.saved[c.id] : null);
+}
+function load(settings) {     // a try or the saved values, into the sliders
+  const next = {};
+  for (const c of info.controls) {
+    const from = stuckSlider(c) ? info.saved : settings;
+    if (c.id in from) next[c.id] = from[c.id];
+  }
+  yours = trim(next); notice = '';
+  drawSliders();
+}
+
+async function write(method, voice, settings) {
+  const reply = await fetch('/tune/settings', { method, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(method === 'DELETE' ? { voice } : { voice, settings }) });
+  if (!reply.ok) throw await readProblem(reply);
+  const body = await reply.json();
+  service.voices.find(v => v.voice === voice).saved = body.saved || {};
+  if (body.warning) showWarning(body.warning);
+}
+async function saveWith(work, done) {
+  if (saving) return;
+  saving = true; notice = 'Saving…'; render();
+  try { await work(); hideBanner(); done(); }
+  catch (e) {
+    notice = '';
+    if (e && e.status) notice = e.status === 409 ? 'This service is running without a settings file, so nothing can be saved.'
+      : e.status === 400 ? 'Not saved: the speech service didn’t accept a setting (' + e.error + '). Reload the page and try again.'
+      : 'Not saved, and nothing was changed. Check that the disk isn’t full, then try again.';
+    else unreachable();
+  }
+  saving = false;
+  drawSliders(); sync(); render();
+}
+const sameVoice = v => info && info.voice === v;
+
+$('save').onclick = () => {
+  if (saving || !service) return;
+  if (!service.can_save) { notice = 'This service is running without a settings file, so nothing can be saved.'; return render(); }
+  if (!differing(yours, info.saved).length) { notice = 'Nothing to save. Your sliders match the current voice.'; return render(); }
+  const voice = info.voice, name = voiceName(voice), settings = trim(yours);
+  saveWith(() => write('PUT', voice, settings), () => {
+    undo = null;
+    if (!sameVoice(voice)) return;
+    notice = IN_USE.includes(voice) ? 'Saved. Mortimer’s next sentence in the ' + name + ' voice uses it.'
+      : 'Saved for ' + name + '.';
+  });
+};
+$('reset').onclick = () => {
+  if (saving || !service) return;
+  const voice = info.voice, before = { voice, saved: { ...info.saved }, yours: { ...yours } };
+  if (!Object.keys(before.saved).length && !Object.keys(trim(yours)).length) {
+    notice = 'This is already the original sound.'; return render();
+  }
+  const work = Object.keys(before.saved).length ? () => write('DELETE', voice) : async () => {};
+  saveWith(work, () => {
+    undo = before;
+    if (!sameVoice(voice)) { drafts.set(voice, {}); return; }
+    yours = {}; rest(); notice = 'Back to the original sound.';
+  });
+};
+$('undo').onclick = () => {
+  if (saving || !undo) return;
+  const back = undo;
+  const work = Object.keys(back.saved).length ? () => write('PUT', back.voice, back.saved) : async () => {};
+  saveWith(work, () => {
+    undo = null;
+    if (!sameVoice(back.voice)) { drafts.set(back.voice, back.yours); return; }
+    yours = { ...back.yours }; rest(); notice = 'Reset undone.';
+    $('reset').focus();
+  });
+};
+
+$('text').addEventListener('input', () => {
+  dropJob(); if (trouble) calmDown();
+  later(TEXT_WAIT); render();
+});
+$('text').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); place = 0; hear(want || 'yours'); }
+});
+$('another').onclick = () => {
+  const at = SENTENCES.indexOf($('text').value);
+  picked = ((at < 0 ? picked : at) + 1) % SENTENCES.length;
+  $('text').value = SENTENCES[picked];
+  place = 0; rest(); calmDown(); sync();
+};
+$('take').onclick = () => {
+  const { min, max } = service.seed;
+  let next = seed;
+  while (next === seed) next = min + Math.floor(Math.random() * (max - min + 1));
+  seed = next;
+  hear(want || 'yours');
+};
+$('repeat').onchange = () => {
+  if (!heard) return;
+  const now = position();             // count from here, or old laps would add up
+  heard.source.loop = $('repeat').checked;
+  heard.from = now; heard.at = ctx.currentTime;
+};
+$('banner-go').onclick = async () => {
+  if (await loadState()) { calmDown(); sync(); }
+};
+$('voice').onchange = () => chooseVoice($('voice').value);
+$('more').onclick = () => { $('more-sliders').hidden = !$('more-sliders').hidden; render(); };
+for (const lane of ['now', 'yours']) {
+  $('play-' + lane).onclick = () => press(lane);
+  const wave = $('wave-' + lane);
+  wave.onclick = e => {
+    const box = wave.getBoundingClientRect();
+    seek(lane, (e.clientX - box.left) / box.width);
+  };
+  wave.onkeydown = e => {
+    const step = { ArrowLeft: -0.05, ArrowDown: -0.05, ArrowRight: 0.05, ArrowUp: 0.05 }[e.key];
+    if (step) seek(lane, fraction() + step);
+    else if (e.key === 'Home') seek(lane, 0);
+    else if (e.key === 'Enter' || e.key === ' ') press(lane);
+    else return;
+    e.preventDefault();
+  };
+}
+
+// -------------------------------------------------------------------- tries
+const triesKey = () => 'mortimer.voice-tuning.tries.' + info.voice;
+function readTries() {
+  tries = [];
+  try {
+    const kept = JSON.parse(localStorage.getItem(triesKey()) || '[]');
+    for (const item of Array.isArray(kept) ? kept.slice(0, MAX_TRIES) : []) {
+      const settings = {};
+      for (const c of info.controls) {
+        const value = item.settings[c.id];
+        if (typeof value === 'number' && value >= c.min && value <= c.max) settings[c.id] = value;
+      }
+      if (Number.isInteger(item.n)) tries.push({ n: item.n, settings: trim(settings) });
+    }
+  } catch (e) { /* no storage, or not ours: start with none */ }
+}
+function storeTries() {
+  try { localStorage.setItem(triesKey(), JSON.stringify(tries)); }
+  catch (e) { notice = 'This browser won’t store tries, so they last until you close the page.'; }
+}
+$('keep').onclick = () => {
+  const same = tries.find(t => !differing(t.settings, yours).length);
+  if (same) notice = 'Already kept as Try ' + same.n + '.';
+  else if (tries.length >= MAX_TRIES) notice = MAX_TRIES + ' tries is the most it keeps. Remove one first.';
+  else {
+    const n = tries.reduce((most, t) => Math.max(most, t.n), 0) + 1;
+    tries.push({ n, settings: trim(yours) });
+    notice = 'Kept as Try ' + n + '.';
+    storeTries();
+  }
+  drawTries(); render();
+};
+function drawTries() {
+  const box = $('tries');
+  const chip = (name, settings, remove) => {
+    const on = !differing(settings, yours).length;
+    const pick = make('button', { type: 'button', textContent: name, onclick: () => { load(settings); hear('yours'); drawTries(); } });
+    pick.setAttribute('aria-pressed', String(on));
+    const kids = [pick];
+    if (remove) {
+      const x = make('button', { type: 'button', textContent: '×', title: 'Remove ' + name, onclick: remove });
+      x.setAttribute('aria-label', 'Remove ' + name);
+      kids.push(x);
+    }
+    return make('div', { className: 'chip' + (on ? ' on' : '') }, kids);
+  };
+  const had = [...box.querySelectorAll('button')].indexOf(document.activeElement);
+  box.replaceChildren(chip('Current', info.saved), ...tries.map(t => chip('Try ' + t.n, t.settings, () => {
+    tries = tries.filter(other => other !== t);
+    storeTries(); drawTries(); $('keep').focus();
+  })));
+  if (had >= 0) (box.querySelectorAll('button')[had] || $('keep')).focus();
+}
+
+// ------------------------------------------------------------------- sliders
+let rows = [], drawn = '';
+function buildSliders() {
+  const shape = JSON.stringify([info.voice, info.controls, info.model_defaults, info.helper_can_tune]);
+  if (shape === drawn) return;
+  drawn = shape;
+  const rank = c => { const at = LEFT_FIRST.indexOf(c.id); return at < 0 ? LEFT_FIRST.length : at; };
+  const main = info.controls.filter(c => !c.advanced), tone = main.filter(c => c.group === 'tone');
+  const rest_ = main.filter(c => c.group !== 'tone').sort((a, b) => rank(a) - rank(b));
+  const zipped = [];
+  for (let i = 0; i < Math.max(tone.length, rest_.length); i++) zipped.push(rest_[i], tone[i]);
+  const paired = c => /_(hz|q)$/.test(c.id) ? 0 : 1;
+  const more = info.controls.filter(c => c.advanced).sort((a, b) => paired(a) - paired(b));
+  rows = [];
+  $('main-sliders').replaceChildren(...zipped.filter(Boolean).map(buildRow));
+  $('more-sliders').replaceChildren(...more.map(buildRow));
+  $('more').hidden = !more.length;
+}
+function buildRow(c) {
+  const id = 'set-' + c.id, off = stuckSlider(c);
+  const input = make('input', { type: 'range', id, disabled: off });
+  input.min = c.min; input.max = c.max; input.step = c.step;
+  input.setAttribute('aria-describedby', id + '-help');
+  input.oninput = () => change(c.id, tidy(Number(input.value)));
+  const value = make('span', { className: 'value', ondblclick: () => { if (!off) putBack(c); } });
+  const back = make('button', { type: 'button', className: 'back', title: 'Put back to the current value',
+    onclick: () => { putBack(c); input.focus(); } }, [icon(ICON.back, 16)]);
+  back.setAttribute('aria-label', 'Put ' + c.label + ' back to the current value');
+  const tickMark = make('div', { className: 'tick' });
+  const node = make('div', {}, [
+    make('div', { className: 'top' }, [make('label', { htmlFor: id, textContent: c.label }), back, value]),
+    make('div', { className: 'track' }, [tickMark, input]),
+    make('div', { className: 'soft small', id: id + '-help',
+      textContent: off ? 'Fixed until the pitch helper on this Mac is updated.' : HELP[c.id] || c.help })
+  ]);
+  rows.push({ c, off, node, input, value, back, tickMark });
+  return node;
+}
+function drawSliders() {
+  for (const r of rows) {
+    const { c } = r;
+    const now = r.off ? original(c) : valueOf(yours, c), was = r.off ? now : valueOf(info.saved, c);
+    const spot = now === null ? tidy((c.min + c.max) / 2) : now;
+    if (Number(r.input.value) !== spot) r.input.value = spot;
+    const text = show(c, now), moved = now !== was;
+    say(r.value, text);
+    r.value.title = moved && !r.off ? 'Double-click to put back to ' + show(c, was) : '';
+    r.input.setAttribute('aria-valuetext', text + (moved ? ', current voice ' + show(c, was) : ''));
+    r.node.classList.toggle('changed', moved);
+    r.back.hidden = !moved;
+    r.tickMark.hidden = was === null;
+    if (was !== null) r.tickMark.style.left = 'calc(9px + (100% - 20px) * ' + clamp((was - c.min) / (c.max - c.min), 0, 1) + ')';
+  }
+  drawTries();
+}
+
+// ------------------------------------------------------------------- drawing
+const shownClip = { now: null, yours: null };
+function drawWave(lane) {
+  const box = $('wave-' + lane), canvas = box.firstElementChild, wide = canvas.clientWidth;
+  if (!wide || !info) return;
+  const clip = clips.get(request(lane).key);
+  const kept = shownClip[lane];
+  // An outdated waveform stays, dimmed, until its replacement is here.
+  const use = clip || (kept && kept.voice === info.voice && kept.text === askedText.trim() ? kept : null);
+  shownClip[lane] = use;
+  const fresh = Boolean(clip), dots = window.devicePixelRatio || 1;
+  const mates = [shownClip.now, shownClip.yours].filter(Boolean);
+  const top = Math.max(0.05, ...mates.map(loudest));
+  const look = [use && use.id || (use ? (use.id = ++waveIds) : 0), fresh, wide, dots, top.toFixed(4)].join();
+  if (canvas.dataset.look === look) return;
+  canvas.dataset.look = look;
+  canvas.width = Math.round(wide * dots); canvas.height = Math.round(56 * dots);
+  const pen = canvas.getContext('2d'), bars = Math.floor(wide / 8);
+  pen.scale(dots, dots);
+  pen.strokeStyle = lane === 'now' ? '#a3b8c6' : '#e07020';
+  pen.globalAlpha = use ? (fresh ? 1 : 0.45) : 0.35;
+  pen.lineWidth = 4; pen.lineCap = 'round';
+  pen.beginPath();
+  for (let i = 0; i < bars; i++) {
+    let peak = 0;
+    if (use) {
+      const n = use.samples.length, end = Math.floor((i + 1) * n / bars);
+      for (let k = Math.floor(i * n / bars); k < end; k++) peak = Math.max(peak, Math.abs(use.samples[k]));
+    }
+    const half = 0.5 + 25 * Math.min(1, peak / top), x = (i + 0.5) * wide / bars;
+    pen.moveTo(x, 28 - half); pen.lineTo(x, 28 + half);
+  }
+  pen.stroke();
+}
+let waveIds = 0;
+function loudest(clip) {
+  if (clip.loudest === undefined) clip.loudest = clip.samples.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+  return clip.loudest;
+}
+function drawHeads() {
+  const at = jump !== null ? jump : fraction();
+  for (const lane of ['now', 'yours']) {
+    const box = $('wave-' + lane), clip = shownClip[lane], head = box.lastElementChild;
+    head.hidden = !clip;
+    head.style.transform = 'translateX(' + Math.round(at * Math.max(0, box.clientWidth - 2)) + 'px)';
+    const percent = String(Math.round(at * 100));
+    if (box.getAttribute('aria-valuenow') !== percent) {
+      box.setAttribute('aria-valuenow', percent);
+      box.setAttribute('aria-valuetext', clip ? (at * clip.seconds).toFixed(1) + ' of ' + clip.seconds.toFixed(1) + ' seconds' : 'Not recorded yet');
+    }
+  }
+}
+let ticking = false;
+function tick() {
+  if (ticking) return;
+  ticking = true;
+  const step = () => {
+    drawHeads();
+    if (!heard) { ticking = false; return; }
+    if (calm.matches) setTimeout(step, 250); else requestAnimationFrame(step);
+  };
+  step();
+}
+
+function renderHint() {
+  const name = info ? voiceName(info.voice) : '', waiting = want !== null && job && job.lane === want;
+  let text = DEFAULT_HINT, seconds = '';
+  if (!info) text = '';
+  else if (trouble) text = trouble;
+  else if (info.state !== 'ready') {
+    text = info.state === 'loading' || info.state === 'cold'
+      ? 'The ' + name + ' voice is still loading. ' + (want ? 'It will play as soon as it’s ready.' : 'You can press play now; it starts when it’s ready.')
+      : 'The ' + name + ' voice couldn’t start. Press play to try again, or pick another voice.';
+  } else if (waiting) {
+    text = !job.fresh ? 'Applying your change…'
+      : heard ? 'That change needs a new recording. Making it now…' : 'Making the recording…';
+    if (job.fresh && job.seconds) seconds = ' ' + job.seconds.toFixed(1) + ' seconds done';
+  } else if (heard && heard.lane === 'now' && differing(yours, info.saved).length) {
+    text = 'You’re hearing Current. Press Yours to hear your sliders from the same word.';
+  }
+  say($('playing'), text); say($('progress'), seconds);
+}
+function render() {
+  renderHint();
+  if (!info) return;
+  for (const lane of ['now', 'yours']) {
+    const on = want === lane, row = $('lane-' + lane), button = $('play-' + lane), name = lane === 'now' ? 'Current' : 'Yours';
+    const waiting = on && (!heard || heard.lane !== lane || Boolean(job && job.lane === lane));
+    row.classList.toggle('on', on); row.classList.toggle('waiting', waiting);
+    if (button.dataset.on !== String(on)) {
+      button.dataset.on = String(on);
+      button.replaceChildren(icon(on ? ICON.pause : ICON.play, 16));
+    }
+    button.setAttribute('aria-label', (on ? 'Pause ' : 'Hear ') + name);
+    button.setAttribute('aria-busy', String(waiting));
+  }
+  say($('sub-now'), Object.keys(info.saved).length ? 'Saved sound' : 'Original sound');
+  $('take').hidden = $('take-why').hidden = isKokoro();
+
+  const moved = differing(yours, info.saved).length;
+  say($('status'), notice || (moved ? moved + (moved === 1 ? ' setting differs' : ' settings differ') + ' from the current voice'
+    : 'Same as the current voice'));
+  $('undo').hidden = !(undo && undo.voice === info.voice);
+  $('save').setAttribute('aria-disabled', String(!moved || saving || !service.can_save));
+
+  const inside = info.controls.filter(c => c.advanced && valueOf(yours, c) !== valueOf(info.saved, c)).length;
+  const open = !$('more-sliders').hidden;
+  say($('more'), (open ? 'Hide' : 'Show') + ' advanced settings' + (inside && !open ? ' (' + inside + ' changed)' : ''));
+  $('more').setAttribute('aria-expanded', String(open));
+
+  drawWave('now'); drawWave('yours'); drawWave('now');  // twice: they share one scale
+  drawHeads();
+}
+function showWarning(text) {
+  say($('warning-text'), text || '');
+  $('warning').hidden = !text;
+}
+
+// ------------------------------------------------------------------- loading
+async function loadState() {
+  let next;
+  try {
+    const reply = await fetch('/tune/state', { cache: 'no-store' });
+    if (!reply.ok) throw new Error(String(reply.status));
+    next = await reply.json();
+  } catch (e) { unreachable(); return false; }
+  hideBanner();
+  const mine = next.voices.filter(v => /^(designed:|[ab])/.test(v.voice));
+  next.voices = mine;
+  const first = !service;
+  service = next;
+  $('text').maxLength = next.max_text_chars;
+  if (first) seed = next.seed.default;
+  const ids = JSON.stringify(mine.map(v => v.voice));
+  if ($('voice').dataset.ids !== ids) { $('voice').dataset.ids = ids; buildMenu(mine); }
+  const now = info && mine.find(v => v.voice === info.voice);
+  if (now) {                          // the same voice, looked at again
+    const untouched = !differing(yours, info.saved).length;
+    info = now;
+    if (untouched) yours = { ...now.saved };
+    showVoice();
+    return true;
+  }
+  const best = mine.find(v => v.voice.startsWith('designed:')) || mine.find(v => v.voice === 'bm_daniel') || mine[0];
+  if (!best) {
+    say($('banner-text'), 'The speech service has no voices to tune. Run its setup.sh, restart it, then try again.');
+    $('banner').hidden = false;
+    return false;
+  }
+  chooseVoice(best.voice);
+  return true;
+}
+function buildMenu(voices) {
+  const groups = [['Designed', v => v.startsWith('designed:')], ['British', v => /^b/.test(v)], ['American', v => /^a/.test(v)]];
+  $('voice').replaceChildren(...groups.map(([label, fits]) => make('optgroup', { label },
+    voices.filter(v => fits(v.voice)).map(v => make('option', { value: v.voice, textContent: voiceLabel(v.voice) })))
+  ).filter(g => g.children.length));
+}
+function chooseVoice(id) {
+  if (info) drafts.set(info.voice, yours);
+  calmDown(); dropJob(); silence();
+  clearTimeout(polling); polling = 0;
+  place = 0; jump = null; notice = ''; undo = null;
+  info = service.voices.find(v => v.voice === id);
+  yours = { ...(drafts.get(id) || info.saved) };
+  $('voice').value = id;
+  rest(); readTries(); showVoice();
+  if (info.state === 'cold') warm(); else if (info.state === 'loading') awaitVoice();
+  sync();
+}
+function showVoice() {
+  const notes = [];
+  if (isKokoro()) notes.push('Tone and pitch sliders belong to the Jarvis voice.');
+  else if (!info.controls.some(c => c.group === 'tone')) notes.push('This voice has no tone or pitch sliders.');
+  if (!IN_USE.includes(info.voice)) {
+    notes.push('Mortimer can’t use ' + voiceName(info.voice) + ' until it is added to his voice list. You can still save; settings are kept for each voice.');
+  }
+  say($('note'), notes.join(' ')); $('note').hidden = !notes.length;
+  showWarning([...new Set([service.warning, info.warning].filter(Boolean))].join(' '));
+  buildSliders(); drawSliders(); render();
+}
+
+$('text').value = SENTENCES[0];
+for (const lane of ['now', 'yours']) $('play-' + lane).append(icon(ICON.play, 16));
+new ResizeObserver(() => { if (info) render(); }).observe($('wave-now'));
+loadState();
+})();
+</script>
+</body>
+</html>

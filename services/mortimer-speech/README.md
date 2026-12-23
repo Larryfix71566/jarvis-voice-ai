@@ -43,6 +43,60 @@ Under launchd: `python scripts/launchd_gen.py --install --only speech`
 
 A client that hangs up mid-stream (barge-in) stops the synthesis.
 
+A request is refused with 403 unless its `Host` is this machine (`127.0.0.1`,
+`localhost` or `[::1]`), and if its `Origin` or `Sec-Fetch-Site` shows it came
+from another site. Without this, any page open in a browser could make Mortimer
+speak. The bot and `curl` send neither of the last two and are unaffected.
+
+## Tuning the voice
+
+Settings can be changed while the service runs. **Nothing saved means exactly
+the original sound.** `tuning.py` holds the one table of settings, with ranges,
+defaults and a plain sentence for each.
+
+| Voice | Settings |
+|---|---|
+| Kokoro | pace, volume |
+| designed voice | expressiveness, volume; advanced: `top_p`, `top_k`, `repetition_penalty` |
+| designed voice with Full Isolation | the above plus pitch, pace, warmth, body, clarity, crispness; advanced: pitch smoothing, and the centre and width of each tone band |
+
+| Route | Result |
+|---|---|
+| `GET /tune/state` | every voice with its settings table, what is saved, whether it is loaded, and any warning |
+| `POST /tune/preview` `{"voice", "text", "settings"?, "seed"?}` | speaks with those settings and saves nothing. PCM like `/synthesize`, plus `X-Tune-Cached: 1` when only the effects were run again. Text up to 600 characters; seed 0 to 4294967295, default 1 |
+| `PUT /tune/settings` `{"voice", "settings"}` | saves; the next sentence uses them. `settings` replaces everything saved for that voice |
+| `DELETE /tune/settings` `{"voice"}` | back to the original sound |
+
+Send `Content-Type: application/json` on all but the first (415 otherwise). 400
+means a bad value and says which; 409 means the pitch helper is too old (below);
+503 carries a `state`: `speaking`, `loading`, `replaced` or `busy`.
+
+- **File.** `models/tuning.json` (git-ignored, so deploys leave it alone),
+  written whole or not at all. If it is unreadable, or one voice's entry is not
+  valid, that voice uses the original sound, `/tune/state` says so, and the file
+  is left as it is until the next save or reset.
+- **Same sentence, same take.** The designed voice says a sentence differently
+  every time. Previews fix the seed so that a slider is the only thing that
+  changed. Live speech is never seeded. The last 8 takes are kept in memory, so
+  tone, pitch and volume changes, and pace on the Full Isolation voice, do not
+  wait for the model. Pace on a Kokoro voice does.
+- **Mortimer comes first.** A live sentence stops a running preview and waits up
+  to 2 seconds for the model; previews are refused while a sentence is being
+  made. The service cannot see playback, so a preview may still overlap the end
+  of a sentence the app is playing.
+- **Pace and `speed`.** A saved Kokoro pace applies when the caller sends no
+  `speed`; an explicit `speed` wins.
+- **Loudness.** Changing the volume or any tone setting switches on a soft
+  limiter, which rounds off peaks above 0.8 of full scale.
+- **Pitch helper.** Pitch, pace and pitch smoothing on the Full Isolation voice
+  need a rebuilt helper: `bash setup.sh --pitch-helper`, then restart the
+  service. That installs and downloads nothing else. With the old helper those
+  three keep their original values and everything else still works.
+
+**Not tested:** the Swift helper has not been compiled or run since it gained
+arguments, and no tuned sound has been produced with the real MLX model, the
+real denoiser or on the Mac. Tests use stand-ins for all three.
+
 ## Designed voice (optional)
 
 A designed voice is Qwen3-TTS 0.6B Base (`mlx-audio==0.6.9`, Apple silicon, Python
@@ -111,6 +165,8 @@ nothing (it says so).
 `aiohttp`; it skips if that is absent. Kokoro itself is never needed by tests.
 `test_mortimer_speech_designed.py` and `test_design_voice.py` cover the designed
 voice with injected fake loaders; mlx is never needed.
+`test_mortimer_speech_tuning.py` covers tuning with a stand-in pitch helper that
+speaks the real pipe protocol.
 
 ### Full Isolation (opt-in designed voice)
 

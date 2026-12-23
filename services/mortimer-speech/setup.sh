@@ -6,13 +6,37 @@ cd "$DIR"
 PY="${MORTIMER_SPEECH_PYTHON:-python3}"
 DESIGNED=0
 ISOLATION=0
+HELPER_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --designed) DESIGNED=1 ;;
     --full-isolation) DESIGNED=1; ISOLATION=1 ;;
-    *) echo "unknown option: $arg (supported: --designed, --full-isolation)" >&2; exit 2 ;;
+    --pitch-helper) HELPER_ONLY=1 ;;
+    *) echo "unknown option: $arg (supported: --designed, --full-isolation, --pitch-helper)" >&2; exit 2 ;;
   esac
 done
+
+# Built beside its final place and moved in whole, so a failed build leaves the
+# working helper alone and a running service never sees half a file.
+build_pitch_helper() {
+  helper_tmp="$(mktemp -d .venv/bin/.mortimer-pitch.XXXXXX)"
+  trap 'rm -rf "$helper_tmp"' EXIT
+  xcrun swiftc -O full_isolation_pitch.swift -o "$helper_tmp/mortimer-full-isolation-pitch"
+  if [ "$("$helper_tmp/mortimer-full-isolation-pitch" --capabilities </dev/null)" != "tune-1" ]; then
+    echo "the new pitch helper does not answer as expected; the old one was kept" >&2; exit 1
+  fi
+  mv -f "$helper_tmp/mortimer-full-isolation-pitch" .venv/bin/
+}
+
+if [ "$HELPER_ONLY" = "1" ]; then
+  # Rebuild only the helper: no packages, no downloads, no change to the voice.
+  if [ ! -x .venv/bin/python ]; then
+    echo "no .venv here; run setup.sh --full-isolation first" >&2; exit 1
+  fi
+  build_pitch_helper
+  echo "Pitch helper rebuilt. Restart the speech service so it notices."
+  exit 0
+fi
 if [ "$ISOLATION" = "1" ]; then
   if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
     echo "Full Isolation requires an Apple silicon Mac" >&2; exit 1
@@ -37,9 +61,6 @@ if [ "$DESIGNED" = "1" ]; then
 fi
 if [ "$ISOLATION" = "1" ]; then
   .venv/bin/python -m pip install -r requirements-full-isolation.txt
-  helper_tmp="$(mktemp -d .venv/bin/.mortimer-pitch.XXXXXX)"
-  trap 'rm -rf "$helper_tmp"' EXIT
-  xcrun swiftc -O full_isolation_pitch.swift -o "$helper_tmp/mortimer-full-isolation-pitch"
-  mv -f "$helper_tmp/mortimer-full-isolation-pitch" .venv/bin/
+  build_pitch_helper
 fi
 echo "Done. Start with: bash $DIR/run.sh"
