@@ -173,9 +173,17 @@ struct SpeechTuningHTTPClient: VoiceTuningService {
     func info() async throws -> VoiceTuningInfo {
         var request = URLRequest(url: baseURL.appending(path: "tuning"))
         request.httpMethod = "GET"
-        let (data, _) = try await send(request)
+        let result: (Data, HTTPURLResponse)
         do {
-            return try JSONDecoder().decode(VoiceTuningInfo.self, from: data)
+            result = try await send(request)
+        } catch VoiceTuningError.refused(404, _) {
+            // A speech service started before this tab existed has no
+            // /tuning route: it needs one restart (com.mortimer.speech).
+            throw VoiceTuningError.refused(
+                status: 404, message: "The speech service is running older code; restart it to use this tab.")
+        }
+        do {
+            return try JSONDecoder().decode(VoiceTuningInfo.self, from: result.0)
         } catch {
             throw VoiceTuningError.decoding("\(error)")
         }
