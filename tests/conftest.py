@@ -141,9 +141,9 @@ def _daily_model_check_offline(monkeypatch, tmp_path):
     each suite run fetched public pages, asked the Claude CLI on the
     developer's own login, wrote data/status/ and could queue a notice in
     the real database (found 2026-12-24). The files it left then changed the
-    registry other tests read. Tests of run_daily import it directly from
-    their own module or pass their own status_dir and deps; the default run
-    is refused here, and the tested-models file is a temporary one."""
+    registry other tests read. Tests of run_daily pass their own status_dir
+    and deps; the default run is refused here, and the files go to a
+    temporary folder."""
     from jarvis.model_sync import available, run
 
     real = run.run_daily
@@ -155,6 +155,8 @@ def _daily_model_check_offline(monkeypatch, tmp_path):
 
     monkeypatch.setattr(run, "run_daily", offline)
     monkeypatch.setattr(available, "AVAILABLE_PATH", tmp_path / "status" / "available_models.json")
+    # daily.main() also writes the harness brief into its STATUS_DIR.
+    monkeypatch.setattr("jarvis.status.daily.STATUS_DIR", tmp_path / "status")
 
 
 @pytest.fixture

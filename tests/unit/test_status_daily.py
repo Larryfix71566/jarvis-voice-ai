@@ -196,7 +196,6 @@ def test_main_always_exits_zero(monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_DB_PATH", str(tmp_path / "daily.db"))  # main migrates
     monkeypatch.setattr(D, "run", lambda **k: (_ for _ in ()).throw(RuntimeError("x")))
     monkeypatch.setattr("jarvis.vault.inject_env", lambda: (_ for _ in ()).throw(RuntimeError("v")))
-    monkeypatch.setattr(D, "STATUS_DIR", tmp_path / "status")  # not the checkout's
     assert D.main() == 0
 
 
