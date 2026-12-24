@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urljoin, urlparse
 
+from jarvis.provider_access import ACCESS_MODE_ENV, ProviderAccessError, require_api_access
 from jarvis.status.logs import redact
 from jarvis.status.providers import ProviderRef, discover_providers
 
@@ -65,12 +66,18 @@ class _HTTPStatus(Exception):
         self.status = status
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A catalog redirect cannot authorize a second credential destination.
+        return None
+
+
 def _default_http(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
     """GET `url`. Returns (status, body); an HTTP error status is returned,
     not raised. Transport failures raise. Test seam."""
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - configured HTTPS endpoint
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:  # noqa: S310 - configured HTTPS endpoint
             return int(resp.status), resp.read()
     except urllib.error.HTTPError as exc:
         return int(exc.code), b""
@@ -153,7 +160,7 @@ def _openai(base: str, key: str, http, timeout: float,
             facts: dict | None = None) -> list[dict]:
     headers = {"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
     first = f"{base.rstrip('/')}/models"
-    host = urlparse(first).hostname
+    origin = urlparse(first)
     url: str | None = first
     models: list[dict] = []
     pages = 0
@@ -175,7 +182,8 @@ def _openai(base: str, key: str, http, timeout: float,
         if not nxt or not isinstance(nxt, str):
             break
         candidate = urljoin(url, nxt)
-        if urlparse(candidate).hostname != host:
+        target = urlparse(candidate)
+        if target.scheme != origin.scheme or target.netloc.casefold() != origin.netloc.casefold():
             break
         url = candidate
     return models
@@ -271,6 +279,18 @@ def fetch_catalog(ref: ProviderRef, *, force: bool = False, timeout: float = 10.
                   env: Mapping[str, str] = os.environ) -> CatalogResult:
     """One provider's model list. Never raises. `http` defaults to
     `_default_http`, resolved at call time (the test seam)."""
+    # Apply the same billing rules as inference before reading credentials
+    # or accepting a cached result under a reused id (especially "voice").
+    if ref.adapter in ("anthropic_models", "openai_models", "saygm_catalog"):
+        try:
+            provider = "anthropic" if ref.adapter == "anthropic_models" else ref.id
+            require_api_access(env.get(ACCESS_MODE_ENV), provider=provider, base_url=ref.base_url)
+            url = urlparse(ref.base_url)
+            if url.scheme != "https" or not url.hostname or url.username is not None:
+                raise ProviderAccessError("invalid catalog endpoint")
+        except (ValueError, TypeError):
+            return _result(ref, ok=False, source=_source(ref, ref.adapter),
+                           category="unsupported", error="catalog disabled by billing policy")
     http = http or _default_http
     now = time.monotonic()
     if not force:

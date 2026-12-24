@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import io
 import json
 import threading
 import urllib.error
+import urllib.request
 from dataclasses import asdict
 
 import pytest
@@ -112,31 +112,15 @@ def test_openai_pagination_is_capped_at_ten_pages():
     assert len(http.calls) == 10
 
 
-def _probe_verdict(code):
-    """What scripts/check_env.py:model_key_probe says for an HTTP status."""
-    from unittest import mock
-
-    from jarvis.keyhealth import _load_probe
-
-    probe = _load_probe()
-
-    def raise_http(req, timeout=None):
-        raise urllib.error.HTTPError(req.full_url, code, "x", {}, io.BytesIO(b""))
-
-    with mock.patch("urllib.request.urlopen", raise_http):
-        return probe("https://api.example.com/v1", KEY, "m")[0]
-
-
 @pytest.mark.parametrize("code,expected", [(401, "rejected"), (402, "unfunded"),
                                            (403, "rejected"), (500, "unreachable")])
-def test_status_mapping_matches_key_probe(code, expected):
+def test_catalog_status_mapping(code, expected):
     res = C.fetch_catalog(OPENROUTER, http=FakeHTTP(default=(code, b"")), env=ENV)
     assert not res.ok
     assert res.error_category == expected
     assert res.models == ()
-    if code != 500:
-        # Auth statuses: the one key probe gives the same verdict (R8).
-        assert _probe_verdict(code) == expected
+    from scripts.check_env import model_key_probe
+    assert model_key_probe(OPENROUTER.base_url, KEY, "m")[0] == "blocked"
 
 
 def test_timeout_and_non_json_are_unreachable():
@@ -393,3 +377,61 @@ def test_published_prices_ride_in_facts_not_in_the_model_entries():
     # Nothing published, nothing carried.
     http2 = FakeHTTP(default=(200, {"data": [{"id": "kimi-k3", "created": 1760000000}]}))
     assert C.fetch_catalog(OTHER, http=http2, env=ENV).facts == {}
+
+
+@pytest.mark.parametrize("ref", [
+    _ref("masked", "openai_models", "https://api.moonshot.ai/v1", "OTHER_KEY"),
+    _ref("voice", "openai_models", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    _ref("voice", "openai_models", "https://api.anthropic.com/v1", "OPENAI_API_KEY"),
+    _ref("masked", "openai_models", "https://api.deepseek.com/v1", "OTHER_KEY"),
+    _ref("masked", "anthropic_models", OTHER.base_url, "OTHER_KEY"),
+    _ref("kimi", "openai_models", OTHER.base_url, "OTHER_KEY"),
+])
+def test_retired_catalog_refused_before_credentials_or_transport(ref):
+    class Sentinel(dict):
+        def get(self, key, default=None):
+            assert key == "JARVIS_LLM_ACCESS_MODE"
+            return default
+
+    http = FakeHTTP()
+    res = C.fetch_catalog(ref, http=http, env=Sentinel())
+    assert not res.ok and res.error_category == "unsupported" and not res.models
+    assert "billing policy" in res.error
+    assert http.calls == []
+
+
+def test_subscription_only_blocks_even_cached_or_explicit_catalogs(monkeypatch):
+    http = FakeHTTP()
+    assert C.fetch_catalog(OPENROUTER, http=http, env=ENV).ok
+    env = {**ENV, "JARVIS_LLM_ACCESS_MODE": "subscription_only"}
+    assert C.fetch_catalog(OPENROUTER, http=http, env=env).error_category == "unsupported"
+    monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "subscription_only")
+    assert C.fetch_catalog(OPENROUTER, force=True, http=http, env=ENV).error_category == "unsupported"
+    from jarvis import saygm
+
+    monkeypatch.setattr(saygm, "fetch_catalog", lambda **kw: pytest.fail("SAYGM contacted"))
+    ref = _ref("saygm", "saygm_catalog", saygm.DEFAULT_BASE_URL, "SAYGM_API_KEY")
+    assert C.fetch_catalog(ref, env=ENV).error_category == "unsupported"
+    assert len(http.calls) == 1
+
+
+def test_default_transport_does_not_follow_redirects(monkeypatch):
+    from unittest.mock import Mock
+
+    opener = Mock()
+    opener.open.side_effect = urllib.error.HTTPError("u", 307, "Redirect", {}, None)
+    factory = Mock(return_value=opener)
+    monkeypatch.setattr(urllib.request, "build_opener", factory)
+    assert C.fetch_catalog(OPENROUTER, env=ENV).error_category == "unreachable"
+    handler, = factory.call_args.args
+    assert isinstance(handler, urllib.request.HTTPRedirectHandler)
+    assert handler.redirect_request(None, None, 307, "", {}, "https://api.openai.com/") is None
+    assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("next_link", ["http://openrouter.ai/models", "https://openrouter.ai:8443/x",
+                                       "https://api.openai.com/v1/models"])
+def test_pagination_rejects_origin_change(next_link):
+    http = FakeHTTP(default=(200, {**OPENROUTER_PAGE, "links": {"next": next_link}}))
+    assert C.fetch_catalog(OPENROUTER, http=http, env=ENV).ok
+    assert len(http.calls) == 1

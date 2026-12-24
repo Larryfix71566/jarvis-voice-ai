@@ -1,9 +1,7 @@
-"""Operator-owned LLM billing policy, independent of provider wire formats.
+"""Billing checks shared by route selection, client construction and dispatch.
 
-The opt-in retirement mode is deliberately enforced at API construction as
-well as route selection. It never turns a missing subscription into permission
-to buy inference elsewhere. Speech, search and other non-LLM services are not
-covered by this policy.
+Mode flags can tighten the policy. No flag, credential or gateway can opt
+a subscription provider back into per-token inference.
 """
 from __future__ import annotations
 
@@ -21,18 +19,15 @@ ACCESS_MODE_ENV = "JARVIS_LLM_ACCESS_MODE"
 SUBSCRIPTION_ROUTES = frozenset({"subscription", "codex_subscription", "kimi_subscription", "local"})
 _api_request = ContextVar("authorized_api_request", default=None)
 
-# Larry 2026-11-23: Claude, ChatGPT (Codex) and Kimi are paid for by
-# subscription, so Mortimer never buys their inference per token, and
-# DeepSeek is retired with them. This holds in EVERY access mode, including
-# legacy: no key, base_url, profile or OpenRouter slug can reach these
-# vendors' pay-per-token APIs. Their models run only through the
-# subscription routes (claude CLI, codex CLI, kimi CLI).
+# WS-40 covers the three subscriptions and the separately retired DeepSeek API.
 RETIRED_API_PROVIDERS = frozenset({"anthropic", "openai", "moonshot", "deepseek"})
 RETIRED_API_DOMAINS = ("anthropic.com", "openai.com", "moonshot.ai", "moonshot.cn",
-                       "kimi.com", "kimi.ai", "deepseek.com")
+                       "kimi.com", "kimi.ai", "deepseek.com", "openai.azure.com",
+                       "claude.ai", "claude.com", "chatgpt.com")
 # OpenRouter (and any gateway) slugs are vendor/model. A retired vendor's
 # model is refused even through a gateway that is otherwise allowed.
-RETIRED_MODEL_VENDORS = RETIRED_API_PROVIDERS | {"moonshotai", "kimi", "claude", "codex"}
+RETIRED_MODEL_VENDORS = RETIRED_API_PROVIDERS | {"moonshotai", "kimi", "claude", "codex", "chatgpt",
+                                                 "azure_openai", "azure-openai"}
 
 
 class ProviderAccessError(ValueError):
@@ -43,7 +38,7 @@ def _retired_host(base_url) -> bool:
     if not isinstance(base_url, str) or not base_url:
         return False
     try:
-        host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
+        host = (urlsplit(base_url.strip()).hostname or "").encode("idna").decode().lower().rstrip(".")
     except ValueError:
         return True  # An unparseable destination is never proven safe.
     return any(host == domain or host.endswith("." + domain) for domain in RETIRED_API_DOMAINS)
@@ -54,12 +49,16 @@ def retired_model(model) -> bool:
     if not isinstance(model, str):
         return False
     name = model.strip().casefold().lstrip("~")
-    vendor, sep, _ = name.partition("/")
-    if sep:
-        return vendor.strip() in RETIRED_MODEL_VENDORS or name == "openrouter/auto"
-    # Gateways and compatible endpoints also accept bare model IDs.
-    return name.startswith(("claude-", "gpt-", "chatgpt-", "codex-", "kimi-",
-                            "moonshot-", "deepseek-")) or name.split("-")[0] in {"o1", "o3", "o4"}
+    # A gateway preset, auto router or fallback pool is not a fixed vendor.
+    if "@" in name or name.startswith(("openrouter/", "auto/")) or name.split(":", 1)[0] == "auto":
+        return True
+    parts = [part.strip() for part in name.split("/")]
+    if any(part in RETIRED_MODEL_VENDORS for part in parts):
+        return True
+    bare = parts[-1].split(":", 1)[0]
+    return (bare.startswith(("claude-", "gpt-", "chatgpt-", "codex-", "kimi-",
+                             "moonshot-", "deepseek-", "o1-", "o3-", "o4-"))
+            or bare in {"o1", "o3", "o4"})
 
 
 def require_not_retired(*, provider=None, base_url=None, model=None) -> None:
@@ -147,6 +146,9 @@ def require_api_access(mode: str | None = None, *, provider=None, base_url=None)
         raise ProviderAccessError(
             "subscription-only mode prohibits LLM API inference; no paid fallback was used"
         )
+    # A missing destination lets the SDK choose a default paid endpoint.
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ProviderAccessError("API access needs an explicit non-retired endpoint")
     if selective_api_policy(mode) and not _eligible_api_endpoint(provider, base_url):
         raise ProviderAccessError(
             "direct OpenAI/Anthropic APIs are disabled; other APIs require a recognized endpoint identity"
@@ -170,7 +172,9 @@ def validated_api_request(resolved, policy, arguments):
     # Recheck immediately before dispatch, including injected clients and
     # access-mode changes while awaiting admission.
     require_api_access(provider=resolved.provider, base_url=resolved.base_url)
-    require_not_retired(model=arguments.get("model"))
+    require_not_retired(provider=resolved.route.upstream_provider, model=resolved.identity)
+    require_not_retired(model=resolved.model)
+    _check_request_selectors(arguments)
     if not selective_api_policy():
         yield
         return
@@ -196,16 +200,23 @@ def validated_api_request(resolved, policy, arguments):
         _api_request.reset(token)
 
 
-def require_api_request(arguments, *, provider=None, base_url=None):
-    require_api_access(provider=provider, base_url=base_url)
-    require_not_retired(model=arguments.get("model"))
+def _check_request_selectors(arguments):
+    model = arguments.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ProviderAccessError("An explicit API model is required")
+    require_not_retired(model=model)
     # OpenAI-compatible SDKs merge extra_body after our model was selected.
     # Never let a second selector or a gateway fallback escape that check.
     extra = arguments.get("extra_body")
-    selectors = {"models", "route", "provider", "fallbacks"}
+    selectors = {"models", "route", "provider", "fallbacks", "preset", "transforms", "plugins"}
     if selectors.intersection(arguments) or (extra is not None and (
             not isinstance(extra, Mapping) or (selectors | {"model"}).intersection(extra))):
         raise ProviderAccessError("API request cannot override routing or add a fallback")
+
+
+def require_api_request(arguments, *, provider=None, base_url=None):
+    require_api_access(provider=provider, base_url=base_url)
+    _check_request_selectors(arguments)
     if selective_api_policy():
         admission = _api_request.get()
         if (admission is None or not admission["active"] or admission["used"]
@@ -223,6 +234,8 @@ def require_route_access(route: str, *, fallback_routes=(), provider=None,
         raise ProviderAccessError(
             "subscription-only mode requires a subscription/local route with no fallback"
         )
+    if any(name not in SUBSCRIPTION_ROUTES for name in fallback_routes):
+        raise ProviderAccessError("Paid API fallback is prohibited")
     if selective_api_policy():
         if fallback_routes or route not in SUBSCRIPTION_ROUTES | {"direct_api", "saygm"}:
             raise ProviderAccessError("direct OpenAI/Anthropic APIs are disabled; implicit fallback is prohibited")
@@ -232,7 +245,7 @@ def require_route_access(route: str, *, fallback_routes=(), provider=None,
         require_not_retired(provider=upstream, model=identity)
 
 
-def require_voice_readiness(mode: str | None = None) -> None:
+def require_voice_readiness(mode: str | None = None, *, base_url=None, model=None) -> None:
     """Never instantiate an API voice client while native voice is unverified."""
     if subscription_only() or (mode is not None and subscription_only({ACCESS_MODE_ENV: mode})):
         raise ProviderAccessError(
@@ -243,6 +256,8 @@ def require_voice_readiness(mode: str | None = None) -> None:
         raise ProviderAccessError(
             "voice requires an eligible full-context route; direct OpenAI/Anthropic APIs are disabled and no fallback was used"
         )
+    require_api_access(mode, base_url=base_url)
+    _check_request_selectors({"model": model})
 
 
 SUBSCRIPTION_RUNTIME_FLAGS = ("JARVIS_MODEL_ROUTING_ENABLED", "JARVIS_SUBSCRIPTION_TEXT_ENABLED")

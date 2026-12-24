@@ -14,7 +14,7 @@ FROZEN_FIXTURES = {
     'tests/unit/test_admin_status.py': '8871fe3f0f4f091a762df392be510b0a9bcb3280d0c5ad57d50a0e79cdf4703d',
     'tests/unit/test_mcp_apps_github.py': 'e284f44537e596f49f7c6a7e3b711c8d810cb7874ff07562aa3f84a6eaed0f62',
     'tests/unit/test_memory.py': '43647f889b835169f3bd8defb618d81b8fcf24001a55e8ad6c925a6611efba10',
-    'tests/unit/test_status_catalog.py': 'b47dc4eb56748d7e64ee53c8d31b3cc1b5b5fb434d5c80c015dc238dd306ca4b',
+    'tests/unit/test_status_catalog.py': '7b80f114baa2442b82f0f9a76e98a5cfafd0fe52cb5d863233109389342645b4',
     'tests/unit/test_status_daily.py': '59bf0ed277c4dd0453a4f7aea3175a7852e86c487461e42a48f281c9f4e03315',
     'tests/unit/test_status_logs.py': '7155b12e72ca71e2f1f22bee12608868db52ef51df6ef46a086314600cdcb43c',
     'tests/unit/test_status_models.py': '3f784168198e6a974fb7a5100c95f09d14e4e33d78b911997752a59b3e76d94b',

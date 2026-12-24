@@ -203,65 +203,8 @@ _GITHUB_TOKENS = [
 
 
 def model_key_probe(base_url: str, api_key: str, model: str) -> tuple[str, str]:
-    """Return (outcome, detail) where outcome is "ok" | "rejected" |
-    "unreachable". MORTIMER_KEY_VALIDITY_PLAN.md K1.
-
-    Same contract as github_probe above, and for the same reason: every
-    other LLM key check in this repo is `os.environ.get(name)`, a presence
-    test, and presence is not validity. github_probe exists because
-    check_env said PASS for two days against a dead GITHUB_TOKEN; nothing
-    carried that lesson to a single model key until this function.
-
-    WHY chat/completions AND NOT GET /models: a probe must exercise the
-    SAME call the consumers make, or its verdict answers a different
-    question than the one asked.
-
-    Auth is evaluated before request validity on every provider here, so a
-    status that is NOT 401/403 means the key was accepted — even a 400 for
-    a malformed request. That is reported as ok with the reason attached,
-    never as a failure.
-
-    Never logs, prints, or returns the key, not even a prefix: the value
-    appears only in the Authorization header of the request it makes.
-    """
-    try:
-        require_model_api_access()
-        from jarvis.provider_access import require_not_retired
-        require_not_retired(base_url=base_url, model=model)
-    except ValueError as exc:
-        return "blocked", str(exc)
-    body = json.dumps({
-        "model": model,
-        "max_tokens": 16,
-        "messages": [{"role": "user", "content": "ping"}],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/chat/completions",
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}",
-                 "Content-Type": "application/json",
-                 "User-Agent": "mortimer-check-env"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return "ok", f"chat/completions accepted the key (HTTP {resp.status})"
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return "rejected", f"HTTP {exc.code} {exc.reason} — key was refused"
-        if exc.code == 402:
-            # Observed on Larry's OpenRouter key 2026-08-19. Auth succeeded,
-            # so the key is genuinely valid — but every model call through it
-            # will fail until the account is funded. "Valid" and "usable" are
-            # not the same claim, and this is the one status where they
-            # diverge, so it gets its own verdict rather than being rounded
-            # to the nearer neighbour.
-            return "unfunded", (
-                "HTTP 402 Payment Required — the key is VALID but the "
-                "account has no credit, so every call through it will fail")
-        return "ok", (f"auth passed; the request itself failed "
-                      f"(HTTP {exc.code} {exc.reason}) — key is valid")
-    except Exception as exc:  # noqa: BLE001
-        return "unreachable", f"{type(exc).__name__}: {str(exc)[:100]}"
+    """Preserve the key-health callback contract without making a model call."""
+    return "blocked", "Live model-key probes are disabled by the billing policy."
 
 
 def secret_source(name: str, pre_vault_env: dict[str, str],

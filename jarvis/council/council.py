@@ -543,6 +543,12 @@ async def _call_profile(
         resolved_route = None
         api_key_env = (resolved_route.api_key_env if resolved_route is not None
                        else profile.get("api_key_env", ""))
+        if resolved_route is None:
+            from jarvis.provider_access import require_not_retired
+            require_not_retired(provider=profile.get("provider"),
+                                base_url=profile.get("base_url"),
+                                model=profile.get("model"))
+            require_not_retired(model=profile.get("identity"))
         api_key = os.environ.get(api_key_env) if api_key_env else None
         if resolved_route is None and not api_key_env:
             raise RuntimeError(
@@ -550,11 +556,6 @@ async def _call_profile(
                 "set JARVIS_MODEL_ROUTING_ENABLED=1 to use the subscription route")
         if resolved_route is None and not api_key:
             raise RuntimeError(f"{api_key_env} is not set")
-        if resolved_route is None:
-            from jarvis.provider_access import require_not_retired
-            require_not_retired(provider=profile.get("provider"),
-                                base_url=profile.get("base_url"),
-                                model=profile.get("model"))
         if data_policy is not None:
             route_for_policy = (
                 resolved_route.route if resolved_route is not None else

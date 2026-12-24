@@ -31,6 +31,7 @@ from jarvis.model_routing import (
     ModelRouteError,
     ResolvedModelRoute,
     WorkloadLimits,
+    _validate_client_endpoint,
     make_route_client,
 )
 from jarvis.model_budget import (
@@ -891,6 +892,8 @@ async def execute_chat(request: ModelExecutionRequest,
     require_route_access(resolved.route.name, provider=resolved.provider,
                          base_url=resolved.base_url, model=resolved.model,
                          identity=resolved.identity, upstream=resolved.route.upstream_provider, resolved=True)
+    if client_factory is not None and resolved.route.name not in {"direct_api", "saygm"}:
+        _validate_client_endpoint(resolved)
     started_at = time.monotonic()
     budget_started_at = time.time()
     if task_budget is not None and child_budget is not None:
@@ -1147,6 +1150,10 @@ async def execute_chat(request: ModelExecutionRequest,
                 await emit("progress", progress_stage="provider_request")
                 native_execute = getattr(client, "execute_request", None)
                 with validated_api_request(resolved, effective_policy, completion_args):
+                    if client_factory is not None and resolved.route.billing == "subscription":
+                        endpoint = getattr(client, "base_url", None)
+                        if endpoint and str(endpoint).strip().lower().startswith(("https:", "http:")):
+                            raise ModelRouteError("a subscription cannot use an API client")
                     if native_execute is not None:
                         response = await native_execute(request, resolved, completion_args)
                     else:

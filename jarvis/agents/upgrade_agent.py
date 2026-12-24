@@ -1201,6 +1201,7 @@ class UpgradeAgent:
         if not api_key_env or not base_url:
             raise ModelRouteError(self._no_credential_reason_for(api_key_env))
         require_not_retired(provider=provider, base_url=base_url, model=self.cfg.get("model"))
+        require_not_retired(model=self.cfg.get("identity"))
         return llm_client.make_sync_client(
             api_key=os.environ[api_key_env],
             base_url=base_url,

@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from jarvis.agents.upgrade_agent import load_model_registry
+from jarvis.provider_access import ProviderAccessError, require_api_request, require_route_access
 from jarvis.bot.shared_content import (
     analyze_shared_content_via_boundary,
     normalize_shared_content,
@@ -295,7 +296,16 @@ _NO_VISION_MESSAGE = (
 )
 
 
-def _resolve_vision_profile(registry: dict[str, Any] | None = None) -> dict[str, Any]:
+def _require_vision_api(profile: dict[str, Any]) -> None:
+    """A key or an injected factory cannot authorize a retired model."""
+    require_route_access(
+        "direct_api", resolved=True, provider=profile.get("provider"),
+        base_url=profile.get("base_url"), model=profile.get("model"),
+        identity=profile.get("identity"),
+    )
+
+
+def _select_vision_profile(registry: dict[str, Any] | None = None) -> dict[str, Any]:
     """V2: JARVIS_VISION_PROFILE env wins if set and valid; otherwise the
     first key-present `vision: true` profile in registry order. Raises
     NoVisionProfileError (caught by screen_view, turned into an {"error":
@@ -320,6 +330,7 @@ def _resolve_vision_profile(registry: dict[str, Any] | None = None) -> dict[str,
                 f"Vision profile {requested!r} is missing its API key "
                 f"({key_env})."
             )
+        _require_vision_api(prof)
         return prof
 
     for prof in profiles.values():
@@ -327,9 +338,17 @@ def _resolve_vision_profile(registry: dict[str, Any] | None = None) -> dict[str,
             continue
         key_env = prof.get("api_key_env") or ""
         if key_env and prof.get("base_url") and os.environ.get(key_env):
+            _require_vision_api(prof)
             return prof
 
     raise NoVisionProfileError(_NO_VISION_MESSAGE)
+
+
+def _resolve_vision_profile(registry: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        return _select_vision_profile(registry)
+    except ProviderAccessError:
+        raise NoVisionProfileError("Vision profile refused by billing policy") from None
 
 
 def _default_vision_client(profile: dict[str, Any]) -> tuple[Any, str]:
@@ -338,17 +357,12 @@ def _default_vision_client(profile: dict[str, Any]) -> tuple[Any, str]:
     profiles (jarvis/agents/base.py) — one client-construction pattern,
     not a second one. Sync client (screen_view is a sync MCP tool,
     matching mcp_web's convention)."""
-    from jarvis.provider_access import require_api_access, require_not_retired
-    key_env = profile.get("api_key_env") or ""
-    if not key_env or not profile.get("base_url"):
-        raise NoVisionProfileError(_NO_VISION_MESSAGE)
-    require_not_retired(provider=profile.get("provider"),
-                        base_url=profile.get("base_url"), model=profile.get("model"))
-    require_api_access()
-    from openai import OpenAI
+    from jarvis.llm_client import make_sync_client
 
+    _require_vision_api(profile)
     return (
-        OpenAI(api_key=os.environ[key_env], base_url=profile["base_url"]),
+        make_sync_client(api_key=os.environ[profile["api_key_env"]], base_url=profile["base_url"],
+                         model=profile["model"], provider=profile.get("provider")),
         profile["model"],
     )
 
@@ -376,6 +390,11 @@ def screen_view(
 
             resolved_route = resolve_vision_execution_route(
                 routing_enabled=os.environ.get("JARVIS_MODEL_ROUTING_ENABLED") == "1",
+            )
+            require_route_access(
+                resolved_route.route.name, resolved=True, provider=resolved_route.provider,
+                base_url=resolved_route.base_url, model=resolved_route.model,
+                identity=resolved_route.identity, upstream=resolved_route.route.upstream_provider,
             )
             profile = {
                 "name": resolved_route.profile_name,
@@ -442,8 +461,13 @@ def screen_view(
                     policy_source="user-requested-screen-view",
                 ))
             else:
-                b64 = base64.b64encode(image_bytes).decode("ascii")
                 client, model = client_factory(profile)
+                # Recheck the actual destination before giving the client any image data.
+                require_api_request(
+                    {"model": model}, provider=profile.get("provider"),
+                    base_url=str(getattr(client, "base_url", profile["base_url"]) or ""),
+                )
+                b64 = base64.b64encode(image_bytes).decode("ascii")
                 response = client.chat.completions.create(
                     model=model,
                     messages=[{
@@ -465,10 +489,7 @@ def screen_view(
             #
             # MIN_SCREENSHOT_BYTES above exists because macOS Screen
             # Recording denial fails SILENTLY into a wallpaper-only image.
-            # There was no equivalent for a dead credential, and since every
-            # `vision: true` profile shares one key, one bad key
-            # kills screen vision entirely while _resolve_vision_profile
-            # reports success — because the key is PRESENT. The user then
+            # A present credential may still be invalid. The user then
             # sees a capture-shaped error for a credential-shaped problem,
             # which is the same mistake that once reported a GitHub 401 as
             # "the sidecar may be offline" (AGENT_TRUST_PLAN D8).

@@ -185,6 +185,7 @@ def inspect_route_choice(workload: str, profile_name: str, route_name: str,
     route = _route_for_profile(
         profile, route_name, (access.get("routes") or {})
     )
+    _check_api_profile(profile, route)
     return policy, profile, route
 
 
@@ -611,21 +612,30 @@ def _bind_saygm_model(profile: dict[str, Any], route: AccessRoute,
         capabilities=tuple(capability for capability in route.capabilities
                            if capability in catalog_model.capabilities),
     )
+    _check_api_profile(profile, bound, catalog_model.model, owner=catalog_model.owned_by)
     return bound, catalog_model.model
 
 
 def _check_api_profile(profile: dict[str, Any], route: AccessRoute,
-                       model: str | None = None) -> None:
-    """Check provider and both model names before catalog or credential access."""
-    if route.name in {"direct_api", "saygm"}:
-        from jarvis.provider_access import ProviderAccessError, require_route_access
-        try:
-            require_route_access(route.name, resolved=True, base_url=route.base_url,
-                                 provider="saygm" if route.name == "saygm" else profile.get("provider"),
-                                 model=model or profile.get("model"), identity=profile.get("identity"),
-                                 upstream=route.upstream_provider)
-        except ProviderAccessError as exc:
-            raise ModelRouteError(str(exc)) from None
+                       model: str | None = None, *, owner: str | None = None) -> None:
+    """Check both the selected model and any catalog binding before credentials."""
+    if route.name not in {"direct_api", "saygm"}:
+        return
+    from jarvis.provider_access import ProviderAccessError, require_not_retired, require_route_access
+
+    try:
+        if route.name == "saygm":
+            # The gateway is the transport, not necessarily the model vendor.
+            require_not_retired(provider=profile.get("provider"), model=profile.get("model"))
+            require_not_retired(provider=owner)
+        require_route_access(
+            route.name, resolved=True, base_url=route.base_url,
+            provider="saygm" if route.name == "saygm" else profile.get("provider"),
+            model=model or profile.get("model"), identity=profile.get("identity"),
+            upstream=route.upstream_provider,
+        )
+    except ProviderAccessError as exc:
+        raise ModelRouteError(str(exc)) from None
 
 
 def verify_saygm_route_choice(profile: dict[str, Any], route: AccessRoute, *,
@@ -866,7 +876,8 @@ def available_routes(profile: dict[str, Any],
         applicable = []
         for name in sorted(names):
             try:
-                _route_for_profile(profile, name, route_catalog)
+                candidate = _route_for_profile(profile, name, route_catalog)
+                _check_api_profile(profile, candidate)
             except ModelRouteError:
                 continue
             applicable.append(name)
@@ -929,7 +940,8 @@ def preferred_member_route(profile: dict[str, Any],
         if name == "direct_api" and subscription_offered:
             return None
         try:
-            _route_for_profile(profile, name, route_catalog)
+            candidate = _route_for_profile(profile, name, route_catalog)
+            _check_api_profile(profile, candidate)
         except ModelRouteError:
             continue
         if name != "direct_api":
