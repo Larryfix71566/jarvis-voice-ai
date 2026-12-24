@@ -28,7 +28,7 @@ REQUIRED_VARS = ["DEEPGRAM_API_KEY"]
 def required_vars(env: dict[str, str]) -> list[str]:
     """The keys the bot cannot start without. Text-to-speech is the local
     speech service (WS-44) and needs no key; see check_local_speech."""
-    return [] if env.get("JARVIS_STT_PROVIDER") == "local" else list(REQUIRED_VARS)
+    return [] if env.get("JARVIS_STT_PROVIDER") in ("local", "apple") else list(REQUIRED_VARS)
 
 # Larry 2026-11-23: these pay-per-token API keys are retired. Claude and
 # ChatGPT/Codex models run only on the subscriptions.
@@ -656,13 +656,18 @@ def main() -> int:
     check_retired_keys(env)
 
     # 4. Only the configured speech recognizer may be probed.
-    if env.get("JARVIS_STT_PROVIDER", "deepgram") not in {"local", "deepgram"}:
+    if env.get("JARVIS_STT_PROVIDER", "deepgram") not in {"local", "apple", "deepgram"}:
         report(False, "Hearing provider", "invalid JARVIS_STT_PROVIDER")
     elif env.get("JARVIS_STT_PROVIDER") == "local":
         root = Path(env.get("JARVIS_LOCAL_ASR_DIR") or "")
         report(root.is_absolute() and (root / "nano-env/bin/python").is_file()
                and (root / "nano/model.safetensors").is_file(),
                "Local hearing assets", "worker verifies pinned files at session start")
+    elif env.get("JARVIS_STT_PROVIDER") == "apple":
+        helper = REPO_ROOT / "services/mortimer-hearing/bin/mortimer-apple-hearing"
+        report(helper.is_file(), "Hearing on this Mac (Apple)",
+               "helper built" if helper.is_file()
+               else "run services/mortimer-hearing/setup_apple.sh")
     elif env.get("DEEPGRAM_API_KEY"):
         code, _ = http_status("https://api.deepgram.com/v1/projects",
                               {"Authorization": f"Token {env['DEEPGRAM_API_KEY']}"})

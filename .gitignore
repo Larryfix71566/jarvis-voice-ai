@@ -37,6 +37,7 @@ dist/
 .acceptance-scratch/
 data/wakeword/
 models/
+services/mortimer-hearing/bin/
 logs/
 # Speaker gate (MORTIMER_VOICE_ISOLATION_TIER12_PLAN.md Tier 2): the
 # downloaded ECAPA model, Larry's voice profile, and live-path enrollment
