@@ -2,7 +2,7 @@
 date: 2026-12-24
 system: claude
 rows: [WS-21, WS-41, WS-17, WS-40, WS-44]
-prs: []
+prs: [585]
 ---
 
 # Fixes from Larry's session on installed `3b160faf`
