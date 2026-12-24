@@ -281,7 +281,8 @@ class VoiceNotReady(Exception):
 
 def _default_load_model(repo: str) -> Any:
     from mlx_audio.tts.utils import load_model
-    return load_model(repo)
+    from qwen_efficiency import prepare
+    return prepare(load_model(repo))
 
 
 def _default_load_reference(path: str) -> Any:
@@ -1085,14 +1086,11 @@ def main(argv: list[str] | None = None) -> int:
     log.info("serving on %s:%d (%d voices)", HOST, port, len(engine.voices()))
     app = make_app(engine)
     if designed:
-        async def _warm_all(_app: web.Application) -> None:
-            for v in sorted(designed):
-                engine.warm(v)
-
         async def _shutdown(_app: web.Application) -> None:
             engine.shutdown()
 
-        app.on_startup.append(_warm_all)
+        # The bot warms its selected voice on session start / voice switch.
+        # Discovery must not load every installed model into a Daniel session.
         app.on_cleanup.append(_shutdown)
     web.run_app(app, host=HOST, port=port, print=None, handler_cancellation=True)
     return 0
