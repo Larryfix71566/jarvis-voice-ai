@@ -41,7 +41,12 @@ def strictest(*policies: DataPolicy) -> DataPolicy:
     if not policies:
         return DataPolicy()
     selected = max(policies, key=lambda item: _NAMES[item.level])
-    return DataPolicy(selected.level, "+".join(item.source for item in policies))
+    # Each source once, in first-seen order. An agent folds the same policies
+    # together every round, and repeating them more than doubled the label each
+    # time: by the seventh round it passed the 4,096 character limit and the
+    # run died with ValueError (three runs in Larry's session, 2026-12-24).
+    sources = dict.fromkeys(part for item in policies for part in item.source.split("+"))
+    return DataPolicy(selected.level, "+".join(sources))
 
 
 def assert_route_allowed(route: AccessRoute, policy: DataPolicy) -> None:

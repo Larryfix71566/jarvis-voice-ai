@@ -60,12 +60,17 @@ LATE_RESULT_RELAYED_NOTE = (
 
 
 class LateResultNeutralizer(BaseObserver):
-    def __init__(self, *, enabled: bool = True, sources=None) -> None:
+    def __init__(self, *, enabled: bool = True, sources=None, awaiting_tools=None) -> None:
         super().__init__()
         self._enabled = enabled
         self._pending: list[dict] = []
         self._relaying = False
         self._sources = sources
+        # True while the reply that just ended is waiting for its own tool
+        # results. Its continuation must find the earlier context unchanged,
+        # so a rewrite then failed the turn with "voice continuation changed
+        # earlier context" (Larry's session, 2026-12-24 12:25:49).
+        self._awaiting_tools = awaiting_tools or (lambda: False)
 
     @property
     def enabled(self) -> bool:
@@ -93,6 +98,8 @@ class LateResultNeutralizer(BaseObserver):
         if isinstance(frame, LLMFullResponseStartFrame):
             self._relaying = True
             return
+        if isinstance(frame, LLMFullResponseEndFrame) and self._awaiting_tools():
+            return  # the relay turn goes on; the note is rewritten when it ends
         if isinstance(frame, (LLMFullResponseEndFrame, InterruptionFrame)) and self._relaying:
             for message in self._pending:
                 if self._sources is None:

@@ -11,10 +11,13 @@ uses an API key. Switches, all default on:
 - `MORTIMER_MODEL_SYNC=0`: skip the whole check.
 - `MORTIMER_MODEL_SYNC_CERTIFY=0`: detect and report only.
 - `MORTIMER_MODEL_SYNC_PROPOSE=0`: certify but open no PR / write no patch.
+- `MORTIMER_MODEL_SYNC_AVAILABLE=0`: don't offer tested models by voice.
 
 Files under `data/status/` (ignored by git):
 
 - `model-sync.json`: the latest report (served at `GET /api/status/model-sync`).
+- `available_models.json`: tested Claude models Mortimer may use by voice
+  (jarvis/model_sync/available.py).
 - `model-sync-state.json`: what was already certified, proposed or announced,
   so a candidate is tested once per CLI version and a notice isn't repeated.
 """
@@ -26,11 +29,13 @@ import logging
 import os
 import stat
 import subprocess
+import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from jarvis.model_sync import available as available_mod
 from jarvis.model_sync import detect as detect_mod
 
 logger = logging.getLogger(__name__)
@@ -40,6 +45,7 @@ STATUS_DIR = REPO_ROOT / "data" / "status"
 REPORT_NAME = "model-sync.json"
 STATE_NAME = "model-sync-state.json"
 LOCK_NAME = "model-sync.lock"
+VOICE_RECEIPTS_TIMEOUT_S = 1200
 MAX_CERTIFY_PER_RUN = 3        # bounds subscription quota spent in one morning
 RETRY_FAILED_AFTER = timedelta(days=7)
 MAX_NOTICE_CHARS = 600
@@ -134,7 +140,41 @@ def _default_deps(probe_aliases: bool) -> dict[str, Callable[..., Any]]:
         return run_propose(old, new, files, evidence, status_dir=status_dir)
 
     return {"public": public, "subs": subs, "pins": pins, "codex_version": codex_cli_version,
-            "certify": certify, "propose": propose}
+            "certify": certify, "propose": propose, "voice_receipts": voice_receipts}
+
+
+def voice_receipts() -> dict[str, str]:
+    """Run the voice safety check for each selectable model without a receipt
+    for the current tool menu: one subscription turn per missing receipt,
+    nothing when all are present. Returns model -> status."""
+    store = os.environ.get("JARVIS_SUBSCRIPTION_TOOL_CAPABILITY_RECEIPT", "").strip()
+    if not store or not Path(store).is_dir():
+        raise ValueError("no receipt folder is configured")
+    done = subprocess.run(
+        [sys.executable, "scripts/verify_claude_tool_receipts.py", "--voice-models", "--live",
+         "--output", store], cwd=REPO_ROOT, capture_output=True, text=True,
+        timeout=VOICE_RECEIPTS_TIMEOUT_S)
+    return {row["model"]: row["status"] for row in json.loads(done.stdout)["menus"] if "model" in row}
+
+
+def _update_available(state: dict[str, Any], deps: dict[str, Callable[..., Any]], status_dir: Path,
+                      errors: list[dict[str, str]]) -> dict[str, Any]:
+    """Offer what passed its test, then check it for voice. `new` holds the
+    models that became usable by voice and have not been announced."""
+    models = available_mod.tested_models(state)
+    _write_json(status_dir / available_mod.AVAILABLE_PATH.name, {"schema": 1, "models": models})
+    out: dict[str, Any] = {"models": [row["model"] for row in models], "voice": {}, "new": []}
+    if not models or "voice_receipts" not in deps:
+        return out
+    try:
+        out["voice"] = deps["voice_receipts"]() or {}
+    except Exception as exc:  # noqa: BLE001
+        errors.append(_err("voice_receipts", exc))
+        return out
+    told = state.setdefault("available_announced", [])
+    out["new"] = [model for model in out["models"] if model not in told
+                  and out["voice"].get(model) in ("has_receipt", "receipt_written")]
+    return out
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -145,7 +185,8 @@ def _parse_ts(value: Any) -> datetime | None:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
-def _needs_certify(entry: dict[str, Any], cli_versions: dict[str, Any], now: datetime) -> bool:
+def _needs_certify(entry: dict[str, Any], cli_versions: dict[str, Any], now: datetime,
+                   cli: str = "claude") -> bool:
     """Once per candidate per CLI version; a failure is retried after a week
     or as soon as either CLI changes (a new CLI is what makes new Claude
     models visible)."""
@@ -153,7 +194,10 @@ def _needs_certify(entry: dict[str, Any], cli_versions: dict[str, Any], now: dat
         return True
     if (entry.get("proposal") or {}).get("status") in DONE_PROPOSALS:
         return False
-    if entry.get("cli_versions") != cli_versions:
+    # Only the CLI that runs this model matters. Comparing both retested every
+    # Claude model whenever Codex updated, which used up the daily limit and
+    # left claude-sonnet-5-6 untested (2026-12-22 to 12-24).
+    if (entry.get("cli_versions") or {}).get(cli) != cli_versions.get(cli):
         return True
     if (entry.get("certification") or {}).get("passed"):
         # Passed but the proposal failed (e.g. GitHub error): retry propose only.
@@ -178,11 +222,20 @@ def _handle_candidates(cands: list[dict[str, Any]], state: dict[str, Any],
     store = state.setdefault("candidates", {})
     outcomes = []
     budget = MAX_CERTIFY_PER_RUN
+    today: dict[tuple[str, bool], dict[str, Any]] = {}
     for cand in cands:
         key = cand["key"]
         entry = store.setdefault(key, {"first_seen": now.isoformat(timespec="seconds")})
         changed = "notified_at" not in entry
-        if do_certify and budget > 0 and _needs_certify(entry, cli_versions, now):
+        cli = "codex" if cand.get("vendor") == "openai" else "claude"
+        needs = do_certify and _needs_certify(entry, cli_versions, now, cli)
+        same = (cand["model"], bool(cand.get("voice")))
+        if needs and same in today:
+            # One model can replace several pins; one test covers them all.
+            entry["certification"] = {**today[same], "replaces": cand["replaces"]}
+            entry["cli_versions"] = dict(cli_versions)
+            changed = True
+        elif needs and budget > 0:
             budget -= 1
             try:
                 entry["certification"] = deps["certify"](cand, status_dir)
@@ -192,6 +245,7 @@ def _handle_candidates(cands: list[dict[str, Any]], state: dict[str, Any],
                     {"name": "certify", "ok": False, "detail": type(exc).__name__}],
                     "certified_at": now.isoformat(timespec="seconds")}
             entry["cli_versions"] = dict(cli_versions)
+            today[same] = entry["certification"]
             changed = True
         cert = entry.get("certification") or {}
         done = (entry.get("proposal") or {}).get("status") in DONE_PROPOSALS
@@ -267,9 +321,14 @@ def _proposal_phrase(outcome: dict[str, Any]) -> str:
 
 
 def notice_text(new_outcomes: list[dict[str, Any]], deps: list[dict[str, Any]],
-                clis: list[dict[str, Any]]) -> str:
+                clis: list[dict[str, Any]], ready: list[str] | None = None) -> str:
     """One short spoken paragraph; "" when there is nothing to say."""
     parts = []
+    if ready:
+        from jarvis.bot.voice_model import model_label
+
+        labels = [model_label(model) for model in ready[:MAX_SPOKEN_CANDIDATES]]
+        parts.append(f"You can now use {' and '.join(labels)}. Say \"switch to {labels[0]}\" to try it.")
     for d in deps:
         if d["level"] == "retired":
             parts.append(f"{d['model']} has been retired and Mortimer still uses it.")
@@ -340,11 +399,13 @@ def run_daily(status_dir: Path = STATUS_DIR, *, deps: dict[str, Callable[..., An
             cands = detect_mod.candidates(findings)
             outcomes = _handle_candidates(cands, state, d, status_dir, installed, now,
                                           do_certify, do_propose, errors)
+            usable = _update_available(state, d, status_dir, errors) if do_certify else {}
             deps_today = _deprecation_changes(findings, state)
             clis_today = _cli_changes(findings, state)
             fresh = [o for o in outcomes if o["changed"]]
-            text = notice_text(fresh, deps_today, clis_today)
+            text = notice_text(fresh, deps_today, clis_today, usable.get("new"))
             report.update(findings=findings, candidates=outcomes, notice=text or None,
+                          available=usable or None,
                           sources=(collected["public"].get("sources") or {}),
                           subscriptions=_subscriptions_summary(collected["subs"]),
                           pins={"models": len(collected["pins"].get("models") or []),
@@ -363,6 +424,9 @@ def run_daily(status_dir: Path = STATUS_DIR, *, deps: dict[str, Callable[..., An
                 stamp = now.isoformat(timespec="seconds")
                 for o in fresh:
                     state["candidates"][o["key"]]["notified_at"] = stamp
+                if usable.get("new"):
+                    state["available_announced"] = sorted(
+                        {*state.get("available_announced", []), *usable["new"]})
             else:
                 # Undelivered: forget today's deprecation/CLI marks so tomorrow retries.
                 for f in deps_today:

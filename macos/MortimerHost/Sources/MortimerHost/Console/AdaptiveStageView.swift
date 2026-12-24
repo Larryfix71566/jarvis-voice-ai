@@ -48,6 +48,7 @@ struct AdaptiveStageView: View {
     @Environment(ConsoleNoticeState.self) private var notices: ConsoleNoticeState?
     @Environment(ApprovalStore.self) private var approvals: ApprovalStore?
     @Environment(AgentRunStore.self) private var agentRuns: AgentRunStore?
+    @Environment(DisplayWindowStore.self) private var display: DisplayWindowStore?
     @Namespace private var orbSpace
     private static let orbGeometryID = "stage-orb"
     /// True once the pointer has rested on the orb (VoiceRouteTuning.hoverDelaySeconds).
@@ -169,6 +170,7 @@ struct AdaptiveStageView: View {
                 if let routes = liveRoutes { VoiceRouteRing(routes: routes) }
             }
             .onHover { orbHoverChanged($0) }
+            .help(liveRoutes == nil ? "" : VoiceRouteLegend.help)
             .matchedGeometryEffect(id: Self.orbGeometryID, in: orbSpace)
     }
 
@@ -179,6 +181,7 @@ struct AdaptiveStageView: View {
     private var orbControls: some View {
         VStack(spacing: 4) {
             orbModelLine
+            if let routes = liveRoutes { VoiceRouteLegend(routes: routes) }
             orbStatusLine
             OrbMuteButton()
         }
@@ -254,6 +257,7 @@ struct AdaptiveStageView: View {
                     case .conversation:
                         VStack(spacing: 0) {
                             conversationAndResults
+                            if !away.isEmpty { SupportingDisplayStrip(content: away) }
                             Divider()
                             orb
                                 .frame(minHeight: 150, maxHeight: 220)
@@ -297,17 +301,34 @@ struct AdaptiveStageView: View {
     /// C5 owns this content slot only. Voice/orb slots above stay unchanged.
     private var compactStageContent: some View {
         VStack(spacing: 0) {
-            if workspace.showsSkills || workspace.showsMemoryGraph || workspace.showsAtlas
-                || workspace.showsWorkflows || workspace.comparisonResult != nil {
-                ArrivalNoticeView(coordinator: coordinator)
-            }
+            if showsOtherSurface { ArrivalNoticeView(coordinator: coordinator) }
             stageBody
+            if !away.isEmpty { SupportingDisplayStrip(content: away) }
         }
+    }
+
+    /// What the other display is showing instead of this window.
+    static func contentAway(workspace: WorkspaceStore, display: DisplayWindowStore?) -> [SupportingDisplayContent] {
+        guard let display else { return [] }
+        let candidates = workspace.carouselResults.map { SupportingDisplayContent.result($0.id) }
+            + [.memoryGraph, .skills, .workflows]
+        return candidates.filter { display.isPresented($0, selection: workspace.supportingContent) }
+    }
+    private var away: [SupportingDisplayContent] { Self.contentAway(workspace: workspace, display: display) }
+
+    /// A full view (Skills, graph, Atlas, workflows, comparison) that belongs
+    /// in this window. One that is on the other display does not hold an
+    /// empty panel here; the conversation takes the space.
+    private var showsOtherSurface: Bool {
+        (workspace.showsSkills && !away.contains(.skills))
+            || (workspace.showsMemoryGraph && !away.contains(.memoryGraph))
+            || (workspace.showsWorkflows && !away.contains(.workflows))
+            || workspace.showsAtlas || workspace.comparisonResult != nil
     }
 
     @ViewBuilder
     private var conversationAndResults: some View {
-        if workspace.carouselResults.isEmpty {
+        if ResultCarouselView.cards(in: workspace, display: display).isEmpty && !workspace.showsAllResults {
             ConversationThreadView(coordinator: coordinator, thinking: client.botIsThinking, offline: notConnected)
         } else {
             GeometryReader { geometry in
@@ -335,12 +356,59 @@ struct AdaptiveStageView: View {
 
     @ViewBuilder
     private var stageBody: some View {
-        if workspace.showsSkills {
-            SkillsWorkspaceView(coordinator: coordinator)
-        } else if !workspace.showsMemoryGraph && !workspace.showsAtlas
-                    && !workspace.showsWorkflows && workspace.comparisonResult == nil {
+        if !showsOtherSurface {
             conversationAndResults
+        } else if workspace.showsSkills {
+            SkillsWorkspaceView(coordinator: coordinator)
         } else { WorkspaceView(coordinator: coordinator, showsControls: false) }
     }
 
+}
+
+/// One quiet line for what is on the other display, in place of an empty
+/// panel, with the way to bring it back.
+struct SupportingDisplayStrip: View {
+    let content: [SupportingDisplayContent]
+    @Environment(WorkspaceStore.self) private var workspace
+    @Environment(DrawerState.self) private var drawer: DrawerState?
+
+    static func message(titles: [String]) -> String {
+        guard let first = titles.first else { return "" }
+        let name = SupportingDisplayCoordinator.Outcome.sentence(first)
+        switch titles.count {
+        case 1: return "\(name) is on the other display"
+        case 2: return "\(name) and \(titles[1]) are on the other display"
+        default: return "\(name) and \(titles.count - 1) more are on the other display"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "display").foregroundStyle(AppTheme.accent)
+            Text(Self.message(titles: content.map { SupportingDisplayCoordinator.title(for: $0, in: workspace) }))
+                .font(.caption).foregroundStyle(AppTheme.textDim).lineLimit(1)
+            Spacer(minLength: 8)
+            Button("Bring back") { bringBack() }
+                .buttonStyle(ResultControlButtonStyle())
+                .accessibilityIdentifier("bring-back-from-display")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("supporting-display-strip")
+    }
+
+    private func bringBack() {
+        let ids = content.compactMap { item -> UUID? in
+            if case .result(let id) = item { return id }
+            return nil
+        }
+        // Skills, the graph and workflows have no return of their own: closing
+        // the window is what their "Return here" button does.
+        guard ids.count == content.count, let route = drawer?.supportingDisplayRef else {
+            drawer?.placementRef?.closeDisplay()
+            return
+        }
+        route.bringBack(ids)
+    }
 }

@@ -30,3 +30,28 @@ def test_confidential_route_is_allowed_for_confidential_data():
 
 def test_local_only_is_stricter_than_confidential():
     assert PrivacyLevel.LOCAL_ONLY > PrivacyLevel.CONFIDENTIAL
+
+
+def test_a_long_agent_run_keeps_a_valid_policy_label():
+    """Three specialist runs died with ValueError at their sixth or seventh
+    tool call (Larry's session, 2026-12-24): the label repeated itself every
+    round until it passed the 4,096 character limit."""
+    from jarvis.privacy_policy import issue_tool_result, make_tool_execution_scope, validate_tool_result
+
+    floor = DataPolicy("approved_external", "configured-workload:developer")
+    acquired = None
+    for number in range(60):
+        policy = strictest(DataPolicy("approved_external", "delegated-agent:developer"), floor)
+        if acquired is not None:
+            policy = strictest(policy, acquired)
+        scope = make_tool_execution_scope("run", f"task:{number}", f"call-{number}", "repo_search", {}, policy)
+        source, _ = validate_tool_result(scope, issue_tool_result(
+            scope, '{"ok":true}', DataPolicy("approved_external", "verified-host-tool-source"), "repository:x"))
+        acquired = strictest(source, acquired or policy)
+    assert acquired.source.split("+") == [
+        "delegated-agent:developer", "configured-workload:developer", "verified-host-tool-source"]
+
+
+def test_repeated_sources_never_lower_the_level():
+    low, high = DataPolicy("approved_external", "a"), DataPolicy("confidential", "a")
+    assert strictest(low, high, low) == DataPolicy("confidential", "a")

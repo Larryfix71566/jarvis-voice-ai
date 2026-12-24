@@ -33,9 +33,24 @@ struct ResultCarouselView: View {
         Self.usesFlatPresentation(reduceMotion: reduceMotion, reduceTransparency: reduceTransparencyOverride ?? reduceTransparency,
                                  increasedContrast: contrast == .increased)
     }
+    @Environment(DisplayWindowStore.self) private var display: DisplayWindowStore?
+
+    /// The results this window shows: every carousel result except those on
+    /// the other display. A result over there used to keep an empty card here
+    /// that only said so (Larry, 2026-12-24: "when the results move to the
+    /// external display we still see an empty window in the main screen").
+    static func cards(in workspace: WorkspaceStore, display: DisplayWindowStore?) -> [WorkspaceResult] {
+        guard let display else { return workspace.carouselResults }
+        return workspace.carouselResults.filter {
+            !display.isPresented(.result($0.id), selection: workspace.supportingContent)
+        }
+    }
+
+    private var cards: [WorkspaceResult] { Self.cards(in: workspace, display: display) }
+    private var front: WorkspaceResult? { cards.first { $0.id == workspace.activeID } ?? cards.first }
     private var index: Int {
-        guard let front = workspace.carouselFrontResult else { return 0 }
-        return workspace.carouselResults.firstIndex(where: { $0.id == front.id }) ?? 0
+        guard let front else { return 0 }
+        return cards.firstIndex(where: { $0.id == front.id }) ?? 0
     }
 
     var body: some View {
@@ -44,20 +59,20 @@ struct ResultCarouselView: View {
             HStack {
                 Spacer()
                 Button("Show all results") { setMode(all: true) }
-                    .disabled(workspace.carouselResults.isEmpty)
+                    .disabled(cards.isEmpty)
                     .accessibilityIdentifier("result-show-all")
             }
-            if let front = workspace.carouselFrontResult {
+            if let front {
                 HStack {
                     Button { step(-1) } label: { Label("Previous", systemImage: "chevron.left") }
                         .disabled(index == 0)
                         .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
                         .accessibilityLabel("Previous result")
                     Spacer()
-                    Text("\(index + 1) of \(workspace.carouselResults.count)").font(.caption.monospacedDigit())
+                    Text("\(index + 1) of \(cards.count)").font(.caption.monospacedDigit())
                     Spacer()
                     Button { step(1) } label: { Label("Next", systemImage: "chevron.right") }
-                        .disabled(index + 1 == workspace.carouselResults.count)
+                        .disabled(index + 1 == cards.count)
                         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
                         .accessibilityLabel("Next result")
                 }
@@ -72,13 +87,13 @@ struct ResultCarouselView: View {
                         let width = geometry.size.width
                         ZStack {
                             if depth && index > 0 {
-                                neighbour(workspace.carouselResults[index - 1], leading: true)
+                                neighbour(cards[index - 1], leading: true)
                                     .frame(width: neighbourWidth, height: max(160, geometry.size.height * 0.72))
                                     .position(x: geometry.size.width / 2 - frontWidth / 2 - neighbourWidth / 2 - 8, y: geometry.size.height / 2)
                                     .offset(x: dragOffset)
                             }
-                            if depth && index + 1 < workspace.carouselResults.count {
-                                neighbour(workspace.carouselResults[index + 1], leading: false)
+                            if depth && index + 1 < cards.count {
+                                neighbour(cards[index + 1], leading: false)
                                     .frame(width: neighbourWidth, height: max(160, geometry.size.height * 0.72))
                                     .position(x: geometry.size.width / 2 + frontWidth / 2 + neighbourWidth / 2 + 8, y: geometry.size.height / 2)
                                     .offset(x: dragOffset)
@@ -90,7 +105,7 @@ struct ResultCarouselView: View {
                                 .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
                                 .offset(x: dragOffset)
                                 .accessibilityElement(children: .contain)
-                                .accessibilityLabel("Results, \(index + 1) of \(workspace.carouselResults.count), \(Self.title(front))")
+                                .accessibilityLabel("Results, \(index + 1) of \(cards.count), \(Self.title(front))")
                                 .accessibilityIdentifier("carousel-front")
                                 .accessibilityAdjustableAction { direction in
                                     switch direction {
@@ -100,7 +115,7 @@ struct ResultCarouselView: View {
                                     }
                                 }
                         }.frame(width: geometry.size.width, height: geometry.size.height)
-                            .background(ScrollSwipeCatcher(index: index, count: workspace.carouselResults.count,
+                            .background(ScrollSwipeCatcher(index: index, count: cards.count,
                                 onChange: { translation in followDrag(translation, width: width) },
                                 onEnd: { amount in finishSwipe(amount) }))
                             .contentShape(Rectangle())
@@ -114,7 +129,7 @@ struct ResultCarouselView: View {
                                         translation: value.translation.width,
                                         predictedEnd: value.predictedEndTranslation.width,
                                         velocity: value.velocity.width,
-                                        index: index, count: workspace.carouselResults.count, width: width)
+                                        index: index, count: cards.count, width: width)
                                     finishSwipe(amount)
                                 })
                             .clipped()
@@ -137,7 +152,7 @@ struct ResultCarouselView: View {
             if direction == .left { step(-1) }
             if direction == .right { step(1) }
         }
-        .animation(flat ? nil : .easeInOut(duration: 0.36), value: workspace.carouselFrontResult?.id)
+        .animation(flat ? nil : .easeInOut(duration: 0.36), value: front?.id)
         .sheet(isPresented: Binding(get: { workspace.showsAllResults }, set: { workspace.setShowsAllResults($0) })) {
             ResultAllResultsView(coordinator: coordinator)
         }
@@ -164,7 +179,7 @@ struct ResultCarouselView: View {
     private func followDrag(_ translation: CGFloat, width: CGFloat) {
         guard !flat else { return }
         dragOffset = CarouselSwipeModel.offset(translation: translation, index: index,
-                                               count: workspace.carouselResults.count, width: width)
+                                               count: cards.count, width: width)
     }
 
     private func finishSwipe(_ amount: Int) {
@@ -174,12 +189,15 @@ struct ResultCarouselView: View {
     }
 
     private func step(_ amount: Int) {
-        if let coordinator { _ = coordinator.executePointer(amount > 0 ? .resultNext : .resultPrevious) }
-        else { _ = workspace.selectAdjacentResult(step: amount) }
+        // Among the cards shown here; a result on the other display is skipped.
+        let next = index + amount
+        guard next != index, cards.indices.contains(next) else { return }
+        if let coordinator { _ = coordinator.executePointer(.resultSelect, target: cards[next].id.uuidString) }
+        else { workspace.select(cards[next].id) }
     }
 
     private func setMode(all: Bool) {
-        guard let front = workspace.carouselFrontResult else { return }
+        guard let front else { return }
         if let coordinator {
             _ = coordinator.executePointer(.resultMode, target: front.id.uuidString,
                                            args: ["mode": .string(all ? "all" : "carousel")])

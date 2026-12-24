@@ -103,6 +103,47 @@ final class VoiceRouteIndicatorTests: XCTestCase {
         XCTAssertNil(AdaptiveStageView.modelLine(routes: nil), "offline shows no stale model")
     }
 
+    // MARK: The key to the ring (Larry, 2026-12-24)
+
+    func testTheKeySaysWhatEachColourMeansForThisSession() {
+        let mac = VoiceRoutes.Part(place: .local, onThisMac: true, provider: "Kokoro", detail: nil)
+        let own = VoiceRoutes.Part(place: .local, onThisMac: false, provider: "Local model", detail: nil)
+        let cloud = VoiceRoutes.Part(place: .cloud, onThisMac: false, provider: "Deepgram", detail: nil)
+        func rows(_ hearing: VoiceRoutes.Part, _ thinking: VoiceRoutes.Part, _ voice: VoiceRoutes.Part) -> [String] {
+            VoiceRouteLegend.rows(VoiceRoutes(hearing: hearing, thinking: thinking, voice: voice)).map(\.text)
+        }
+        XCTAssertEqual(rows(cloud, cloud, mac), ["On this Mac: voice", "In the cloud: hearing, thinking"])
+        XCTAssertEqual(rows(mac, mac, mac), ["On this Mac: hearing, thinking, voice"])
+        XCTAssertEqual(rows(.unknown, own, mac),
+                       ["On your hardware: thinking", "On this Mac: voice", "Not reported: hearing"])
+    }
+
+    /// Capture for a person to look at; the layout has room for the key.
+    func testTheKeyFitsUnderTheOrb() throws {
+        let routes = VoiceRoutes(hearing: .init(place: .cloud, onThisMac: false, provider: "Deepgram", detail: nil),
+                                 thinking: .init(place: .cloud, onThisMac: false, provider: "Claude", detail: nil),
+                                 voice: .init(place: .local, onThisMac: true, provider: "Kokoro", detail: nil), model: "Opus 5.6")
+        let view = NSHostingView(rootView: VStack(spacing: 4) {
+            VoiceRouteRing(routes: routes).frame(width: 260, height: 220)
+            Text("Opus 5.6").font(.caption).foregroundStyle(AppTheme.textDim)
+            VoiceRouteLegend(routes: routes)
+        }.padding(12).background(AppTheme.bg))
+        XCTAssertLessThanOrEqual(NSHostingView(rootView: VoiceRouteLegend(routes: routes)).fittingSize.width,
+                                 AdaptiveLayoutMetrics.voiceRailWidth - 24)
+        view.frame = CGRect(origin: .zero, size: view.fittingSize)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderFrontRegardless()
+        defer { closeRenderingFixtureWindow(window) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        guard let directory = ProcessInfo.processInfo.environment["PROBE_DIR"] else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        process.arguments = ["-x", "-o", "-l\(window.windowNumber)", "\(directory)/orb-key.png"]
+        try process.run(); process.waitUntilExit()
+    }
+
     // MARK: The news timer
 
     func testRouteNoticeFadesAndANewOneRestartsTheClock() async throws {
