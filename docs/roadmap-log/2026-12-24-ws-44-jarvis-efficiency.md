@@ -2,12 +2,13 @@
 date: 2026-12-24
 system: codex
 rows: [WS-44]
-prs: []
+prs: [583]
 ---
 # WS-44: preserve Jarvis samples while reducing inference memory
 
 System: Codex. Session: `01a2a617-85a5-7ba1-889d-b2b3d00c1dd3`.
 Branch: `codex/ws44-jarvis-efficiency`, targeting `next`.
+Implementation PR: [#583](https://github.com/Larryfix71566/jarvis-voice-ai/pull/583).
 Assignment: merged claim [#582](https://github.com/Larryfix71566/jarvis-voice-ai/pull/582),
 WS-44 / CX-46 on main `eb8dd175`. Implementation starts from next
 `9fbf934a4aa7309a776c71e477bb19da4bf6f202`, using the CX-46 exception to
