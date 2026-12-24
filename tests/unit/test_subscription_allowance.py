@@ -417,3 +417,92 @@ def test_feature_work_still_requires_all_general_limits_and_fresh_evidence():
         )
         == "refresh"
     )
+
+
+TEAM = Pool("organization", "work", "team", "anthropic")
+WINDOWS = {"seat_a": Window(500, 110), "seat_b": Window(500, 150),
+           "org_day": Window(200, 200), "org_week": Window(500, 700)}
+
+
+def team_read(at=100, **changes):
+    return replace(Observation(TEAM, at, "official", WINDOWS.copy(), True, True, True, True),
+                   **changes)
+
+
+def team_hold(book, seat, task, now=100, **changes):
+    costs = {"seat_" + seat: 100, "org_day": 100, "org_week": 100}
+    args = {"privacy": "public", "billing": "subscription_standard", "amounts_bp": costs}
+    return book.reserve_team(TEAM, seat, task, now=now, **{**args, **changes})
+
+
+def test_two_seats_race_for_one_remaining_shared_reservation():
+    book = session(TEAM, seats=("a", "b"), shared_caps=True)
+    assert book.observe(team_read(), now=100)
+    barrier = Barrier(2)
+
+    def compete(seat):
+        barrier.wait()
+        return team_hold(book, seat, seat)
+
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(compete, ("a", "b")))
+    assert sorted(results) == ["insufficient", "shadow_reserved"]
+    winner = "ab"[results.index("shadow_reserved")]
+    assert team_hold(book, "b" if winner == "a" else "a", winner) == "duplicate"
+    windows = dict(WINDOWS, seat_a=Window(1000, 180), org_day=Window(100, 200))
+    assert book.observe(team_read(110, windows=windows), now=110, reconciled=(winner,))
+    assert team_hold(book, "a", "fresh", 110) == "insufficient"
+    assert team_hold(book, "b", "fresh", 110) == "insufficient"
+
+
+@pytest.mark.parametrize("limit", ["seat_a", "org_day", "org_week"])
+def test_each_window_can_block(limit):
+    book = session(TEAM, seats=("a", "b"), shared_caps=True)
+    windows = {**WINDOWS, limit: replace(WINDOWS[limit], remaining_bp=0)}
+    assert book.observe(team_read(windows=windows), now=100)
+    assert team_hold(book, "a", "x") == "insufficient"
+    expected = "shadow_reserved" if limit == "seat_a" else "insufficient"
+    assert team_hold(book, "b", "y") == expected
+
+
+@pytest.mark.parametrize("bad", [None, team_read(shared_caps=None), team_read(shared_caps=False),
+                                 team_read(paid_extras_blocked=False), team_read(40),
+                                 team_read(windows={"seat_a": WINDOWS["seat_a"]})])
+def test_team_requires_complete_fresh_unpaid_evidence(bad):
+    book = session(TEAM, seats=("a", "b"), shared_caps=True)
+    assert not book.observe(bad, now=100)
+    assert team_hold(book, "a", "x") == "refresh"
+
+
+def test_verified_seat_only_plan_and_no_cross_seat_spending():
+    with pytest.raises(ValueError):
+        session(TEAM, seats=("a",))
+    book = session(TEAM, seats=("a", "b"), shared_caps=False)
+    windows = {k: v for k, v in WINDOWS.items() if k.startswith("seat_")}
+    assert book.observe(team_read(shared_caps=False, windows=windows), now=100)
+    assert reserve(book, pool=TEAM) == "ineligible"
+    assert team_hold(book, "a", "x", amounts_bp={"seat_b": 100}) == "invalid_estimate"
+    assert team_hold(book, "a", "x", billing="credits") == "ineligible"
+    assert team_hold(book, "a", "x", amounts_bp={"seat_a": 100}) == "shadow_reserved"
+
+
+def test_review_is_separate_and_never_replenishes_coding_capacity():
+    book = session()
+    assert book.observe(reading(), now=100)
+    item = evidence(requested="safety_review", effective="safety_review", allowance="excluded")
+    assert book.reserve_activity("unit", item, {}, now=100) == "safety_review"
+    for delta in [{"eligible": False}, {"allowance": "unknown"}, {"effective": "codex"}]:
+        assert book.reserve_activity("unit", replace(item, **delta), {}, now=100) == "ineligible"
+    assert reserve(book, cost={"five_hour": 100, "weekly": 401}) == "insufficient"
+
+
+def test_team_reconciliation_releases_only_covered_hold_once():
+    book = session(TEAM, seats=("a", "b"), shared_caps=True)
+    assert book.observe(team_read(), now=100)
+    assert team_hold(book, "a", "one") == "shadow_reserved"
+    assert book.observe(team_read(101), now=101)
+    assert team_hold(book, "b", "two", 101) == "insufficient"
+    assert book.observe(team_read(102), now=102, reconciled=("one",))
+    assert team_hold(book, "b", "two", 102) == "shadow_reserved"
+    assert not book.observe(team_read(103), now=103, reconciled=("one",))
+    assert team_hold(book, "a", "three", 103) == "refresh"
