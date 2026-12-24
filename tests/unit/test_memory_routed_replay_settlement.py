@@ -27,11 +27,14 @@ def route():
 
 
 def external_route():
+    # Claude subscription has a separate carry rule on next. Exercise an
+    # ordinary external route with no such permission and no live transport.
+    endpoint = "https://fixture.invalid/v1"
     return ResolvedModelRoute(
-        "memory", "fixture", "fixture-model", "subscription", "subscription://claude",
-        AccessRoute("subscription", "subscription_runtime", "subscription", None,
-                    "approved_external", capabilities=("text",)),
-        None, "anthropic/fixture-model", "background",
+        "memory", "fixture", "fixture-model", "fixture_gateway", endpoint,
+        AccessRoute("direct_api", "openai_compatible", "provider_api", None,
+                    "approved_external", base_url=endpoint, capabilities=("text",)),
+        None, "fixture_gateway/fixture-model", "background",
     )
 
 
