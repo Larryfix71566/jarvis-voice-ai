@@ -163,11 +163,54 @@ appear in `GET /voices` after the Kokoro ones, and `GET /health` gains a
 `designed` map of states (`cold`, `loading`, `ready`, `failed: <reason>`) only
 when at least one exists.
 
-**Loading.** Each voice loads in the background at startup (all MLX work runs on
-one dedicated thread). Until it is `ready`, `POST /synthesize` for it answers
+**Loading.** Discovery at startup does not load designed models. The bot calls
+`POST /warm` for its selected designed voice on session start and voice change;
+all MLX work runs on one dedicated thread. Until it is `ready`, `POST /synthesize` for it answers
 `503` with `{"ok": false, "error": ..., "state": ...}` and starts the load if it
 was cold or failed; the caller should use Kokoro or retry. `POST /warm` does the
 same on demand. The designed voice ignores `speed`.
+
+**Memory and conditioning.** The pinned Qwen engine keeps one exact reference
+speaker embedding in memory, keyed by loaded array identity and sample rate.
+The reference arrays are read-only in the service; switching references
+replaces that cache entry. Generated speech is never cached. Model weights,
+sampling, pitch/tone defaults, and saved tuning are unchanged. MLX's reusable
+allocator cache is capped at 128 MiB (live tensors are not capped). Generator
+cleanup resets streaming decoder state and releases unused allocations even
+when a request is cancelled or fails. A warmed model stays resident for fast
+subsequent speech; switching back to Daniel does not unload it. A service that
+has only used Daniel never loads it.
+
+**Offline efficiency benchmark.** Use the speech interpreter with `psutil`
+installed, the compiled Full Isolation helper beside that interpreter, and
+local model/reference assets. The benchmark has no listener or playback, uses
+synthetic text, forces Hugging Face offline mode, and writes only hashes and
+metrics to the supplied JSON path. It does not use the running service.
+
+```bash
+python scripts/benchmark_jarvis_efficiency.py \
+  --service-dir services/mortimer-speech \
+  --designed-dir /absolute/local/designed \
+  --kokoro-model /absolute/local/kokoro-v1.0.onnx \
+  --kokoro-voices /absolute/local/voices-v1.0.bin \
+  --voice designed:jarvis --novel-text --runs 21 \
+  --output /private/tmp/jarvis-efficiency.json
+```
+
+Run baseline and candidate in separate processes, sequentially, with the same
+assets/environment. `--repeat-text` isolates repeated-text measurements;
+`--cancel` measures drain after first PCM, and `--alternate-cancel` also checks
+complete requests after cancellation. `--cpu-workers 2` adds bounded synthetic
+CPU competition, not a substitute for actual hearing/router acceptance.
+For Daniel use `--voice bm_daniel`; `--startup-all` simulates the old eager
+model loading. Keep the first request separate from warm p50/p95. RTF is wall
+time / audio duration (lower is better), omitted for cancelled requests.
+The engine-level preview seed fixes sampling for hash comparisons; HTTP
+preview buffering and physical playback latency are not included.
+On macOS, prefer the sampled process-tree **physical footprint** to RSS alone:
+it includes compressed memory and Metal allocations. Both are reported, along
+with CPU time and MLX active/cache/peak allocations. Ten-millisecond sampling
+can miss shorter spikes; tree totals may count shared pages more than once.
 
 **`design_voice.py`** (run with the service venv's Python):
 
