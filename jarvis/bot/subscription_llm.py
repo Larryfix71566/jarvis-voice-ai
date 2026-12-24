@@ -216,6 +216,11 @@ class SubscriptionVoiceLLMService(LLMService):
             self._prestart = self._streaming and voice_prestart_enabled()
         await self._schedule_prestart()
 
+    @property
+    def awaiting_tool_results(self) -> bool:
+        """The last reply called tools and its continuation has not run yet."""
+        return self._pending_assistant is not None
+
     def record_tool_menu(self, context):
         """Record this session's menu for the capability receipt (WS-40)."""
         from jarvis.subscription_tools import record_tool_menu

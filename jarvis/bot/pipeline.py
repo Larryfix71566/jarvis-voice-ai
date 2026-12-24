@@ -1452,6 +1452,24 @@ def vad_stop_secs(settings: Any) -> float:
 BRIEF_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
+def resolve_voice_route():
+    """The route for the saved voice model, else for the configured one.
+
+    A saved choice can name a model the daily check found
+    (jarvis/model_sync/available.py). If that model is no longer listed,
+    after a rollback for example, voice still starts, on the configured
+    model. Every other routing failure stays as loud as before.
+    """
+    from jarvis.model_routing import model_profile_exists, resolve_model_route, resolve_policy
+
+    if not model_profile_exists(resolve_policy("voice_supervisor").profile):
+        configured = resolve_policy("voice_supervisor", include_preferences=False)
+        _logger.warning("voice_model_unlisted fallback=%s", configured.profile)
+        return resolve_model_route("voice_supervisor", explicit_profile=configured.profile,
+                                   explicit_route=configured.route)
+    return resolve_model_route("voice_supervisor")
+
+
 def build_pipeline(
     transport: Any, runtime: Runtime, pusher: FramePusher | None = None,
     client_messages: Any = None,
@@ -2036,8 +2054,7 @@ def build_pipeline(
     # OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL. There is no API
     # fallback: if the subscription route cannot serve a turn, the turn fails.
     from jarvis.bot.subscription_llm import SubscriptionVoiceLLMService
-    from jarvis.model_routing import resolve_model_route
-    voice_route = resolve_model_route("voice_supervisor")
+    voice_route = resolve_voice_route()
     llm = request_bound_service(SubscriptionVoiceLLMService, runtime.foreground_requests)(
         resolved=voice_route,
         sources=runtime.voice_sources, session_id=runtime.session_id,
@@ -2710,6 +2727,7 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
         # settings flag is the kill switch.
         late_neutralizer = LateResultNeutralizer(
             enabled=settings.jarvis_late_result_neutralize_enabled, sources=runtime.voice_sources,
+            awaiting_tools=lambda: getattr(llm, "awaiting_tool_results", False) is True,
         )
         observers = [
             TranscriptObserver(runtime.session_id, only_from=runtime.transcript_source,

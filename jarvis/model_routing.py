@@ -123,6 +123,12 @@ def _load_model_registry(path: str | os.PathLike[str] | None = None) -> dict[str
     from jarvis.agents.upgrade_agent import load_model_registry
 
     registry = load_model_registry(path or None)
+    if not path:
+        # Models the daily check tested (jarvis/model_sync/available.py). Only
+        # here, so explicit choices see them and council membership does not.
+        from jarvis.model_sync.available import add_available
+
+        registry = add_available(registry)
     if os.environ.get("JARVIS_MODEL_ROUTING_ENABLED") == "1":
         _assert_unique_canonical_identities(registry)
     return registry

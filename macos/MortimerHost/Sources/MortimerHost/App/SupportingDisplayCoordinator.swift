@@ -148,6 +148,19 @@ final class SupportingDisplayCoordinator {
         }
     }
 
+    /// The pointer form of `returnToMain`: bring each of these back here.
+    @discardableResult
+    func bringBack(_ ids: [UUID]) -> Task<Void, Never> {
+        Task { @MainActor in
+            for id in ids {
+                let priorID = notices?.consoleResult?.requestID
+                let outcome = await returnToMain(id)
+                if case .returned = outcome { displayInventoryChanged() }
+                notices?.finishPointerDisplayRequest(outcome, replacing: priorID)
+            }
+        }
+    }
+
     /// Where a new result opens by default (Larry, 2026-12-22: "by default they
     /// should appear on the external monitor if it is available"): a connected
     /// screen that is neither the Mac's own panel nor the one the console is

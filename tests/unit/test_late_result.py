@@ -60,6 +60,32 @@ class TestRelayTurn:
         assert neutralizer.pending_count == 0
 
     @pytest.mark.asyncio
+    async def test_a_reply_waiting_for_its_tools_keeps_the_note_until_it_ends(self):
+        """Larry's session, 2026-12-24 12:25:49: the relay reply called
+        system_status, the note was rewritten before the continuation, and the
+        turn failed with "voice continuation changed earlier context"."""
+        waiting = [True]
+        neutralizer = LateResultNeutralizer(enabled=True, awaiting_tools=lambda: waiting[0])
+        note = _note()
+        neutralizer.arm(note)
+        await neutralizer.on_push_frame(_pushed(LLMFullResponseStartFrame()))
+        await neutralizer.on_push_frame(_pushed(LLMFullResponseEndFrame()))
+        assert note["content"] == NOTE and neutralizer.pending_count == 1
+        waiting[0] = False
+        await neutralizer.on_push_frame(_pushed(LLMFullResponseStartFrame()))
+        await neutralizer.on_push_frame(_pushed(LLMFullResponseEndFrame()))
+        assert note["content"] == LATE_RESULT_RELAYED_NOTE
+
+    @pytest.mark.asyncio
+    async def test_an_interruption_ends_the_relay_even_while_tools_run(self):
+        neutralizer = LateResultNeutralizer(enabled=True, awaiting_tools=lambda: True)
+        note = _note()
+        neutralizer.arm(note)
+        await neutralizer.on_push_frame(_pushed(LLMFullResponseStartFrame()))
+        await neutralizer.on_push_frame(_pushed(InterruptionFrame()))
+        assert note["content"] == LATE_RESULT_RELAYED_NOTE
+
+    @pytest.mark.asyncio
     async def test_stale_end_frame_while_armed_is_ignored(self, neutralizer):
         """The response already in flight when the note landed ends AFTER
         arm() but BEFORE the relay starts. Neutralizing then would hide a
