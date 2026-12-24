@@ -387,6 +387,13 @@ def clock_note(timezone: str, now: datetime | None = None) -> str:
             "\"Today\" and \"tonight\" mean this date; results dated earlier are stale.")
 
 
+def _check_direct_profile(profile):
+    from jarvis.provider_access import require_not_retired
+    require_not_retired(provider=profile.get("provider"), base_url=profile.get("base_url"),
+                        model=profile.get("model"))
+    require_not_retired(model=profile.get("identity"))
+
+
 class SubAgent:
     def __init__(
         self,
@@ -495,6 +502,7 @@ class SubAgent:
                             f"model profile {model_profile!r} runs only on its subscription "
                             "route; set JARVIS_MODEL_ROUTING_ENABLED=1"
                         )
+                    _check_direct_profile(profile)
                     if configured_private:
                         # A protected workload cannot use this direct profile.
                         # Avoid constructing its external client at startup;
@@ -751,6 +759,7 @@ class SubAgent:
                     f"model profile {profile_name!r} runs only on its subscription "
                     "route; set JARVIS_MODEL_ROUTING_ENABLED=1"
                 )
+            _check_direct_profile(profile)
             if not os.environ.get(key_env):
                 raise UnknownModelProfileError(
                     f"model profile {profile_name!r} needs {key_env}, which is unset"

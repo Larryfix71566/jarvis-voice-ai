@@ -120,15 +120,16 @@ async def test_parallel_and_cancelled_source_scopes_do_not_cross_tasks():
         assert fresh.policy is None
 
 
-async def test_actual_base_loop_exports_acquired_local_only_floor():
+async def test_actual_base_loop_exports_acquired_local_only_floor(monkeypatch):
     from tests.unit.test_subagent_tool_policy import routed
-    from tests.unit.test_subagent import FakeRegistry
+    from tests.unit.test_subagent import FakeRegistry, use_confidential_gateway
     from jarvis.bot.sensitive_turn import SensitiveTurn, current_sensitive_turn
     class LocalRegistry(FakeRegistry):
         async def call_classified(self, *_args, execution_scope):
             return issue_tool_result(execution_scope, "synthetic private bytes",
                 source_policy=LOCAL, source_scope="synthetic_local")
-    subject, provider = routed(LocalRegistry(), private=True)
+    subject, provider = routed(LocalRegistry())
+    use_confidential_gateway(subject, monkeypatch)
     token = current_sensitive_turn.set(SensitiveTurn())
     try:
         with source_scope(PUBLIC) as scope:

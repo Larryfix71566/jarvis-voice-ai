@@ -133,6 +133,31 @@ def make_agent(script, registry=None, name="scheduler", settings=None, **kwargs)
     return agent, fake.chat.completions
 
 
+def use_confidential_gateway(agent, monkeypatch):
+    """Keep catalog revalidation and client creation on the scripted fixture."""
+    agent._resolved_route = ResolvedModelRoute(
+        workload=agent.name, profile_name="or-grok-4.6", model="x-ai/grok-4.6-TEE",
+        provider="saygm", base_url="https://api.saygm.com/v1",
+        route=AccessRoute("saygm", "saygm_gateway", "saygm_credit", "SAYGM_API_KEY",
+                          "confidential", capabilities=("text", "tools")),
+        api_key_env="SAYGM_API_KEY", identity="x-ai/grok-4.6", priority="interactive",
+    )
+    fake_client = agent._client
+    monkeypatch.setattr("jarvis.agents.base.resolve_model_route_checked",
+                        lambda *_a, **_k: agent._resolved_route)
+    monkeypatch.setattr("jarvis.agents.base.make_route_client", lambda _route: fake_client)
+
+
+def local_route(workload):
+    return ResolvedModelRoute(
+        workload=workload, profile_name="local", model="local-model",
+        provider="local", base_url="",
+        route=AccessRoute("local", "local_runtime", "local", None, "local_only",
+                          capabilities=("text", "tools")),
+        api_key_env=None, identity="local/local-model", priority="interactive",
+    )
+
+
 class TestSubAgentLoop:
     def test_v2_package_snapshot_is_prewarmed_only_when_both_gates_are_on(
         self, monkeypatch,
@@ -899,19 +924,7 @@ class TestSubAgentLoop:
             [("tool", "get_time", {}), ("text", "It is 3 PM.")],
             registry=registry,
         )
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="test", model="model",
-            provider="saygm", base_url="https://gateway.example/v1/",
-            route=AccessRoute(
-                "saygm", "saygm_gateway", "saygm_credit", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="saygm/model", priority="interactive",
-        )
-        fake_client = agent._client
-        monkeypatch.setattr("jarvis.agents.base.resolve_model_route_checked",
-                            lambda *_a, **_k: agent._resolved_route)
-        monkeypatch.setattr("jarvis.agents.base.make_route_client", lambda _route: fake_client)
+        use_confidential_gateway(agent, monkeypatch)
         recorded = []
         monkeypatch.setattr(
             "jarvis.agents.base.record_execution_result",
@@ -956,13 +969,13 @@ class TestSubAgentLoop:
         agent, completions = make_agent([("text", "private answer")])
         agent._settings.jarvis_model_routing_enabled = True
         agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="external", model="model",
-            provider="openai", base_url="https://api.example/v1/",
+            workload="scheduler", profile_name="or-grok-4.6", model="x-ai/grok-4.6",
+            provider="openrouter", base_url="https://openrouter.ai/api/v1",
             route=AccessRoute(
-                "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
-                "approved_external", capabilities=("text", "tools"),
+                "direct_api", "openai_compatible", "provider_api", "OPENROUTER_API_KEY",
+                "approved_external", base_url="https://openrouter.ai/api/v1", capabilities=("text", "tools"),
             ),
-            api_key_env="OPENAI_API_KEY", identity="openai/model", priority="interactive",
+            api_key_env="OPENROUTER_API_KEY", identity="x-ai/grok-4.6", priority="interactive",
         )
         holder = SensitiveTurn()
         holder.arm("financial", "turn-1")
@@ -993,17 +1006,9 @@ class TestSubAgentLoop:
         assert result.startswith("FAILED: no verified local route")
         assert completions.requests == []
 
-    async def test_confidential_result_is_delivered_locally_and_redacted_to_supervisor(self):
+    async def test_confidential_result_is_delivered_locally_and_redacted_to_supervisor(self, monkeypatch):
         agent, _ = make_agent([("text", "TOP SECRET RESULT")])
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        use_confidential_gateway(agent, monkeypatch)
         delivered = []
 
         async def sink(run_id, opaque_ref, body, data_policy):
@@ -1023,15 +1028,7 @@ class TestSubAgentLoop:
 
     async def test_private_route_without_local_sink_does_not_call_provider(self):
         agent, completions = make_agent([("text", "TOP SECRET RESULT")])
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "local_only",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        agent._resolved_route = local_route(agent.name)
 
         result = await agent.run("inspect protected data")
 
@@ -1083,13 +1080,13 @@ class TestSubAgentLoop:
         )
         agent._settings.jarvis_model_routing_enabled = True
         agent._resolved_route = ResolvedModelRoute(
-            workload="librarian", profile_name="external", model="external-model",
-            provider="openai", base_url="https://provider.invalid/v1/",
+            workload="librarian", profile_name="or-grok-4.6", model="x-ai/grok-4.6",
+            provider="openrouter", base_url="https://openrouter.ai/api/v1",
             route=AccessRoute(
-                "direct_api", "openai_compatible", "provider_api", "OPENAI_API_KEY",
-                "approved_external", capabilities=("text", "tools"),
+                "direct_api", "openai_compatible", "provider_api", "OPENROUTER_API_KEY",
+                "approved_external", base_url="https://openrouter.ai/api/v1", capabilities=("text", "tools"),
             ),
-            api_key_env="OPENAI_API_KEY", identity="openai/external-model",
+            api_key_env="OPENROUTER_API_KEY", identity="x-ai/grok-4.6",
             priority="interactive",
         )
         # Simulate an in-process preference/config refresh that would report
@@ -1106,15 +1103,7 @@ class TestSubAgentLoop:
 
     async def test_confidential_result_sink_failure_never_returns_content(self):
         agent, _ = make_agent([("text", "TOP SECRET RESULT")])
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "local_only",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        agent._resolved_route = local_route(agent.name)
 
         async def failed_sink(*_args):
             raise RuntimeError("transport detail with secret TOP SECRET RESULT")
@@ -1133,15 +1122,7 @@ class TestSubAgentLoop:
              ("text", "FINAL SECRET")],
             registry=ProtectedRegistry(),
         )
-        agent._resolved_route = ResolvedModelRoute(
-            workload="scheduler", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        use_confidential_gateway(agent, monkeypatch)
         monkeypatch.setattr("jarvis.agents.base.record_execution_result",
                             lambda *args, **kwargs: None)
         monkeypatch.setattr("jarvis.model_execution._PROCESS_ADMISSION",
@@ -1358,15 +1339,7 @@ class TestSubAgentLoop:
 
     async def test_system_prompt_from_appendix_a(self):
         agent, completions = make_agent([("text", "ok")], name="librarian")
-        agent._resolved_route = ResolvedModelRoute(
-            workload="librarian", profile_name="local", model="local-model",
-            provider="local", base_url="http://local.invalid/v1/",
-            route=AccessRoute(
-                "local", "openai_compatible", "none", None, "confidential",
-                capabilities=("text", "tools"),
-            ),
-            api_key_env=None, identity="local/local-model", priority="interactive",
-        )
+        agent._resolved_route = local_route(agent.name)
         await agent.run("hi", private_result_sink=lambda *_args: True)
         system = completions.requests[0]["messages"][0]["content"]
         assert system.startswith("You are the Librarian")

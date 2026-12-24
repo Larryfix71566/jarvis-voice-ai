@@ -286,10 +286,11 @@ async def test_expired_run_association_never_calls_factory_or_creates_client(iso
 async def test_confirmed_saved_selection_is_used_after_agent_creation_with_actual_sdk_transport(isolation, monkeypatch):
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-unused-key")
     monkeypatch.setattr("jarvis.agents.base.record_execution_result", lambda *_args, **_kwargs: None)
 
     def save(profile):
-        draft = stage_preference("developer", profile, "subscription")
+        draft = stage_preference("developer", profile, "direct_api")
         confirm_preference(draft["draft_id"])
 
     sent, clients = [], []
@@ -300,15 +301,15 @@ async def test_confirmed_saved_selection_is_used_after_agent_creation_with_actua
         return client
 
     monkeypatch.setattr("jarvis.agents.base.make_route_client", factory)
-    save("claude-sonnet-5")
+    save("or-grok-4.3")
     subject = SubAgent("developer", "Developer", "review fixture", [], settings(), SimpleNamespace(),
-                       model_profile="claude-sonnet-5", on_profile_fallback="refuse")
+                       model_profile="or-grok-4.3", on_profile_fallback="refuse")
     try:
-        save("claude-opus")
+        save("or-grok-4.6")
         result = await subject.run("public synthetic review task", tool_specs_override=[])
     finally:
         for client in clients:
             await client.close()
-    assert result == "claude-opus-5"
+    assert result == "x-ai/grok-4.6"
     assert len(sent) == 1
-    assert sent[0]["model"] == "claude-opus-5"
+    assert sent[0]["model"] == "x-ai/grok-4.6"

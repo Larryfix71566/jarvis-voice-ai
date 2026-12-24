@@ -435,8 +435,12 @@ class Orchestrator:
         return reply, tool_calls_total
 
     async def _injected_round(self):
-        from jarvis.provider_access import require_api_access
-        require_api_access(getattr(self._settings, "jarvis_llm_access_mode", None))
+        from jarvis.provider_access import require_api_access, require_not_retired
+        endpoint = getattr(self._client, "base_url", None)
+        configured = getattr(self._settings, "openai_base_url", None)
+        require_api_access(getattr(self._settings, "jarvis_llm_access_mode", None),
+                           base_url=str(endpoint) if endpoint else configured)
+        require_not_retired(model=self._settings.openai_model, base_url=configured)
         extra: dict[str, Any] = {}
         if self._temperature is not None:
             extra["temperature"] = self._temperature

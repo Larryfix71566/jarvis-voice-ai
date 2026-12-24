@@ -119,7 +119,10 @@ def test_model_routes_is_local_catalog_and_does_not_claim_bot_activation(client,
     assert body["ok"] is True
     assert body["routing_enabled"] is False
     assert body["routing_process"] == "admin"
-    assert body["choices"]["memory"]["claude-sonnet-5"]["saygm"]["compatible"] is False
+    assert "saygm" not in body["choices"]["memory"]["claude-sonnet-5"]
+    candidate = body["choices"]["memory"]["or-grok-4.3"]["saygm"]
+    assert candidate["compatible"] is False
+    assert candidate["verification_required"] is True
     monkeypatch.setenv("JARVIS_MODEL_ROUTING_ENABLED", "1")
     assert c.get("/api/model-routes").json()["routing_enabled"] is True
 

@@ -18,11 +18,23 @@ from tests.unit.test_memory_settle import _pair, _status
 CANARY = "PRIVATE_REPLAY_REVIEW_CANARY"
 
 
-def route(privacy="confidential"):
+def route():
     return ResolvedModelRoute(
-        "memory", "fixture", "fixture-model", "local", "local://fixture",
-        AccessRoute("local", "openai_compatible", "local", None, privacy, capabilities=("text",)),
+        "memory", "fixture", "fixture-model", "local", "",
+        AccessRoute("local", "local_runtime", "local", None, "local_only", capabilities=("text",)),
         None, "local/fixture", "background",
+    )
+
+
+def external_route():
+    # Claude subscription has a separate carry rule on next. Exercise an
+    # ordinary external route with no such permission and no live transport.
+    endpoint = "https://fixture.invalid/v1"
+    return ResolvedModelRoute(
+        "memory", "fixture", "fixture-model", "fixture_gateway", endpoint,
+        AccessRoute("direct_api", "openai_compatible", "provider_api", None,
+                    "approved_external", base_url=endpoint, capabilities=("text",)),
+        None, "fixture_gateway/fixture-model", "background",
     )
 
 
@@ -121,7 +133,7 @@ async def test_confidential_sources_refuse_external_route_before_provider(kind, 
     conn, _controller = setup_calls
     review = _pair(conn)
     client = Client("{}")
-    install(monkeypatch, client, route("approved_external"))
+    install(monkeypatch, client, external_route())
     if kind == "replay":
         with pytest.raises(ModelRouteError, match="requires 'confidential'"):
             await call(kind, conn, CANARY)

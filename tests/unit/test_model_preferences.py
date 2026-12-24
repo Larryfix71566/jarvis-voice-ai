@@ -65,9 +65,8 @@ def test_a_preference_can_never_lower_a_workloads_privacy(tmp_path, monkeypatch,
     monkeypatch.setenv("JARVIS_DB_PATH", str(tmp_path / "privacy-prefs.db"))
     assert resolve_policy(workload, include_preferences=False).privacy == configured
     for route in ("direct_api", "saygm", "local"):
-        profile = "or-grok-4.3" if route == "direct_api" else "claude-sonnet-5"
         with pytest.raises(ModelPreferenceError, match="never lower it"):
-            stage_preference(workload, profile, route, "approved_external")
+            stage_preference(workload, "or-grok-4.3", route, "approved_external")
     assert list_preferences() == []
     assert resolve_policy(workload).privacy == configured
 

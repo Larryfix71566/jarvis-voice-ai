@@ -495,8 +495,8 @@ def test_actual_fresh_child_merged_policy_receipt_matches_parent_without_inferen
     from jarvis.model_routing import WorkloadLimits
     registry = tmp_path / 'registry.json'
     registry.write_text(json.dumps({'default': 'frontier-one', 'profiles': [{
-        'name': 'frontier-one', 'model': 'frontier-one', 'identity': 'openai/frontier-one',
-        'provider': 'openai', 'api_key_env': 'OPENAI_API_KEY', 'base_url': 'https://fixture.invalid/v1',
+        'name': 'frontier-one', 'model': 'frontier-one', 'identity': 'fixture_gateway/frontier-one',
+        'provider': 'fixture_gateway', 'api_key_env': 'FIXTURE_API_KEY', 'base_url': 'https://fixture.invalid/v1',
         'tier': 'frontier', 'temperature': None}]}))
     policy = yaml.safe_load((pilot.ROOT / 'config/model_access.yaml').read_bytes())
     fields = ('max_output_tokens_per_call', 'deadline_seconds', 'max_estimated_spend_usd_per_task')
@@ -1041,7 +1041,7 @@ def test_actual_runtime_session_upgrade_sdk_and_all_profile_gates_are_wired(
             'created': 1, 'model': body['model'], 'choices': [{'index': 0, 'finish_reason': 'stop', 'message': message}],
             'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}})
     def factory(*args, **kwargs):
-        client = openai.AsyncOpenAI(api_key='synthetic-unused', max_retries=0,
+        client = openai.AsyncOpenAI(api_key='synthetic-unused', base_url='https://fixture.invalid/v1', max_retries=0,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(response)))
         clients.append(client)
         return client

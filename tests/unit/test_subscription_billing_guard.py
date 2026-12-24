@@ -13,7 +13,7 @@ URL = "https://openrouter.ai/api/v1"
 
 
 @pytest.fixture(autouse=True)
-def legacy(monkeypatch):
+def offline(monkeypatch):
     monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", "legacy")
     monkeypatch.setenv("JARVIS_MODEL_PREFERENCES_ENABLED", "0")
 
@@ -39,7 +39,7 @@ def test_vendor_aliases_rejected_before_construction(monkeypatch, vendor, field)
 
 @pytest.mark.parametrize("extra", [
     {"model": "anthropic/other"}, {"models": ["openai/o3"]},
-    {"route": "fallback"}, {"provider": {"allow_fallbacks": True}},
+    {"preset": "dynamic"}, {"route": "fallback"}, {"provider": {"allow_fallbacks": True}},
 ])
 def test_extra_body_cannot_override_checked_destination(monkeypatch, extra):
     create = Mock(side_effect=AssertionError("unexpected transport"))
@@ -91,16 +91,6 @@ def test_resolved_profile_is_refused_before_api_key_lookup(monkeypatch):
         routing._resolved_route(policy, profile, route, {})
 
 
-def test_unavailable_subscription_cannot_become_paid_member(monkeypatch):
-    config = routing.load_access_config()
-    profile = dict(routing._load_model_registry()["profiles"]["claude-sonnet-5-5"])
-    profile.update(api_key_env="FAKE_KEY", base_url=URL)
-    monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "0")
-    assert routing.preferred_member_route(profile, config["routes"]) is None
-    monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "1")
-    assert routing.preferred_member_route(profile, config["routes"]) == "subscription"
-
-
 @pytest.mark.parametrize("profile", ["claude-sonnet-5", "claude-opus", "codex-subscription"])
 def test_retired_gateway_model_refused_before_catalog_and_key(monkeypatch, profile):
     fetch = Mock(side_effect=AssertionError("unexpected catalog request"))
@@ -112,7 +102,7 @@ def test_retired_gateway_model_refused_before_catalog_and_key(monkeypatch, profi
 
 
 @pytest.mark.parametrize("mode", ["legacy", "direct_apis_disabled", "subscription_only"])
-@pytest.mark.parametrize("model", ["claude-sonnet-5-TEE", "gpt-5", "deepseek-v3", "kimi-k2"])
+@pytest.mark.parametrize("model", ["claude-sonnet-5-TEE", "gpt-5", "o3-mini", "deepseek-v3", "kimi-k2"])
 def test_no_bare_vendor_models_on_gateways(monkeypatch, mode, model):
     monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
     ctor = Mock(side_effect=AssertionError("unexpected constructor"))
@@ -130,6 +120,77 @@ async def test_catalog_cannot_route_unrelated_slug_to_retired_upstream():
         await execute_chat(None, rewritten, client_factory=Mock(side_effect=AssertionError))
 
 
-def test_automatic_gateway_selection_refused():
+@pytest.mark.parametrize("model", [
+    "openrouter/auto", "openrouter/free", "@saved", "openrouter/auto:online",
+    "auto:online", "x-ai/grok-4.6@preset/saved",
+])
+def test_automatic_gateway_selection_refused(model):
     with pytest.raises(ProviderAccessError):
-        llm_client.make_sync_client(api_key="fixture", base_url=URL, model="openrouter/auto")
+        llm_client.make_sync_client(api_key="fixture", base_url=URL, model=model)
+
+
+@pytest.mark.parametrize("mode", [None, "legacy", "direct_apis_disabled", "subscription_only"])
+def test_voice_and_anonymous_api_are_not_an_escape_hatch(monkeypatch, mode):
+    from jarvis.provider_access import require_api_access, require_voice_readiness
+    if mode is None:
+        monkeypatch.delenv("JARVIS_LLM_ACCESS_MODE")
+    else:
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+    with pytest.raises(ProviderAccessError):
+        require_api_access()
+    for url, model in [
+        ("https://API.ANTHROPIC.COM./v1", "alias"),
+        ("https://api.openai.com/v1", "alias"),
+        ("https://api.moonshot.cn/v1", "alias"),
+        ("https://api.deepseek.com", "alias"),
+        (URL, "moonshotai/kimi-k3"), (URL, "OpenAI/gpt-5-mini"),
+        (URL, "anthropic/claude-opus-5"), (URL, "deepseek/deepseek-v4-pro"),
+    ]:
+        with pytest.raises(ProviderAccessError):
+            require_voice_readiness(base_url=url, model=model)
+
+
+@pytest.mark.parametrize("mode", [None, "legacy", "direct_apis_disabled", "subscription_only"])
+def test_defaults_never_authorize_paid_fallback(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("JARVIS_LLM_ACCESS_MODE", raising=False)
+    else:
+        monkeypatch.setenv("JARVIS_LLM_ACCESS_MODE", mode)
+    config = routing.load_access_config()
+    assert config["defaults"]["route"] == "subscription"
+    for workload in config["workloads"]:
+        policy = routing.resolve_policy(workload, include_preferences=False)
+        assert policy.route == "subscription" and not policy.fallback_routes
+
+
+def test_cached_gateway_selector_is_checked_before_dispatch():
+    from jarvis.privacy_policy import DataPolicy
+    from jarvis.provider_access import validated_api_request
+    route = paid()
+    for override in ({"models": ["openai/o3"]}, {"extra_body": {"model": "anthropic/example"}}):
+        with pytest.raises(ProviderAccessError, match="override"):
+            with validated_api_request(route, DataPolicy("approved_external"),
+                                       {"model": route.model, "messages": [], **override}):
+                pytest.fail("Unverified routing reached dispatch")
+
+
+def test_example_configuration_keeps_subscription_defaults():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[2] / ".env.example").read_text()
+    env = dict(line.split("=", 1) for line in text.splitlines()
+               if "=" in line and not line.lstrip().startswith("#"))
+    for workload in ("VOICE_SUPERVISOR", "MEMORY", "BACKGROUND"):
+        assert env["JARVIS_MODEL_ROUTE_" + workload] == "subscription"
+    for field in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        assert not env.get(field)
+
+
+def test_unavailable_subscription_cannot_become_paid_member(monkeypatch):
+    config = routing.load_access_config()
+    profile = dict(routing._load_model_registry()["profiles"]["claude-sonnet-5-5"])
+    profile.update(api_key_env="FAKE_KEY", base_url=URL)
+    monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "0")
+    assert routing.preferred_member_route(profile, config["routes"]) is None
+    monkeypatch.setenv("JARVIS_SUBSCRIPTION_TEXT_ENABLED", "1")
+    assert routing.preferred_member_route(profile, config["routes"]) == "subscription"

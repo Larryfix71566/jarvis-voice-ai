@@ -22,6 +22,7 @@ from jarvis.model_routing import (
     resolve_model_route_checked,
     resolve_policy,
 )
+from jarvis.provider_access import ProviderAccessError, require_route_access
 from jarvis.privacy_policy import DataPolicy, assert_route_allowed, strictest
 
 MEMORY_PROFILE_ENV = "JARVIS_MEMORY_PROFILE"
@@ -80,6 +81,13 @@ def _resolve_route(settings: Any, *, profile_attr: str, env_name: str,
         raise MemoryModelUnavailable(
             f"{purpose} model profile {profile_name!r} is incomplete"
         )
+    try:
+        require_route_access(
+            "direct_api", resolved=True, provider=profile["provider"],
+            base_url=profile["base_url"], model=profile["model"], identity=profile.get("identity"),
+        )
+    except ProviderAccessError as exc:
+        raise MemoryModelUnavailable(f"{purpose} model unavailable: {exc}") from None
     key_env = str(profile["api_key_env"])
     if not os.environ.get(key_env):
         raise MemoryModelUnavailable(

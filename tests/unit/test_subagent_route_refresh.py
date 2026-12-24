@@ -213,7 +213,7 @@ async def test_native_owner_is_reused_and_quarantine_cannot_be_bypassed(
 ):
     settings, created, _ = setup_routes
     native_route = ResolvedModelRoute(
-        "developer", "native", "native-fixture", "subscription", "",
+        "developer", "native", "native-fixture", "subscription", "subscription://claude",
         AccessRoute("subscription", "subscription_runtime", "subscription", None,
                     "approved_external"), None, "anthropic/native-fixture", "interactive",
     )
@@ -235,7 +235,7 @@ async def test_actual_stateless_native_cleanup_failure_retains_owner(setup_route
 
     settings, _, _ = setup_routes
     native_route = ResolvedModelRoute(
-        'developer', 'native', 'native-fixture', 'subscription', '',
+        'developer', 'native', 'native-fixture', 'subscription', 'subscription://claude',
         AccessRoute('subscription', 'subscription_runtime', 'subscription', None,
                     'approved_external'), None, 'anthropic/native-fixture', 'interactive')
     created = []

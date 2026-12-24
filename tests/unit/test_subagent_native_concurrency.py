@@ -50,9 +50,11 @@ def native_owner(tmp_path, monkeypatch):
     token = current_sensitive_turn.set(SensitiveTurn())
 
     def build(client_type, adapter, identity):
+        codex = adapter == 'codex_subscription_runtime'
         selected['route'] = ResolvedModelRoute(
-            'developer', 'native', 'native-fixture', 'subscription', '',
-            AccessRoute('subscription', adapter, 'subscription', None,
+            'developer', 'native', 'native-fixture', 'subscription',
+            'subscription://codex' if codex else 'subscription://claude',
+            AccessRoute('codex_subscription' if codex else 'subscription', adapter, 'subscription', None,
                         'approved_external', capabilities=('text',)),
             None, identity, 'interactive',
         )
