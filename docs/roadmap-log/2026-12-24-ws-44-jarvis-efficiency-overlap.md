@@ -2,12 +2,13 @@
 date: 2026-12-24
 system: codex
 rows: [WS-44]
-prs: []
+prs: [584]
 ---
 # WS-44: exact embedding rows and overlapped Jarvis effects
 
 System: Codex. Session: `01a2a617-85a5-7ba1-889d-b2b3d00c1dd3`.
 Branch: `codex/ws44-jarvis-efficiency`, targeting `next`.
+Implementation PR: [#584](https://github.com/Larryfix71566/jarvis-voice-ai/pull/584).
 Assignment: merged claim #582, WS-44 / CX-46 on main `eb8dd175`.
 This follows merged #583 and starts from next
 `3c9f35d7e981efe58474924e92276b2b06d4933f`. CX-46 authorizes refreshing
