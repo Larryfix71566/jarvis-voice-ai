@@ -53,6 +53,7 @@ class Observation:
     rollout_confirmed: bool = False
     subscription_confirmed: bool = False
     paid_extras_blocked: bool = False
+    shared_caps: bool | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -91,6 +92,7 @@ _ACTIVITY = {
     ("dot", "chatgpt"): "delegated_chatgpt",
     ("dot", "codex"): "delegated_codex",
     ("codex", "codex"): "codex",
+    ("safety_review", "safety_review"): "safety_review",
     ("chatgpt_reasoning", "chatgpt_reasoning"): "chatgpt_reasoning",
     ("voice", "voice"): "voice",
     ("image", "image"): "image",
@@ -117,7 +119,7 @@ def _classify(item: ActivityEvidence) -> str:
     kind = _ACTIVITY.get((item.requested, item.effective))
     if kind is None:
         return "ineligible"
-    expected = "excluded" if kind == "outside_shared" else "shared"
+    expected = "excluded" if kind in {"outside_shared", "safety_review"} else "shared"
     return kind if item.allowance == expected else "ineligible"
 
 
@@ -143,14 +145,24 @@ class ShadowAllowance:
         hold_ttl_s: int,
         floor_bp: int,
         extra_limits: tuple[str, ...] = (),
+        seats: tuple[str, ...] = (),
+        shared_caps: bool | None = None,
     ):
+        team = type(pool) is Pool and (pool.provider, pool.plan) == ("anthropic", "team")
+        if team:
+            if (type(seats) is not tuple or not seats or not all(map(_id, seats))
+                    or len(set(seats)) != len(seats) or type(shared_caps) is not bool
+                    or extra_limits != ()):
+                raise ValueError("require verified roster and shared cap applicability")
+        elif seats != () or shared_caps is not None:
+            raise ValueError("unexpected team policy")
         if (
             type(pool) is not Pool
-            or pool.provider != "openai"
+            or (not team and pool.provider != "openai")
             or not _id(pool.account)
             or not _id(pool.workspace)
             or not _id(pool.plan)
-            or pool.plan not in _PLANS
+            or (not team and pool.plan not in _PLANS)
             or not _positive(freshness_s)
             or not _positive(hold_ttl_s)
             or type(floor_bp) is not int
@@ -159,7 +171,13 @@ class ShadowAllowance:
             or not all(map(_id, extra_limits))
         ):
             raise ValueError("invalid shadow policy")
-        limits = _PLANS[pool.plan] + extra_limits
+        self._seats = frozenset(seats)
+        self._shared_caps = shared_caps
+        self._org_limits = frozenset({"org_day", "org_week"} if shared_caps else ())
+        if team:
+            limits = tuple(self._org_limits) + tuple("seat_" + seat for seat in seats)
+        else:
+            limits = _PLANS[pool.plan] + extra_limits
         if len(set(limits)) != len(limits):
             raise ValueError("duplicate limit")
         self._pool = pool
@@ -213,6 +231,7 @@ class ShadowAllowance:
             self._watermark = at
             if (
                 reading.source not in ("official", "manual")
+                or reading.shared_caps is not self._shared_caps
                 or reading.rollout_confirmed is not True
                 or reading.subscription_confirmed is not True
                 or reading.paid_extras_blocked is not True
@@ -250,6 +269,20 @@ class ShadowAllowance:
             self._as_of, self._windows, self._blocked = at, windows, False
             return True
 
+    def reserve_team(
+        self, pool: Pool, seat: str, task: str, amounts_bp: dict[str, int], *,
+        privacy: str, billing: str, now: int,
+    ) -> str:
+        """One host-verified organization snapshot, with seat_<id> and applicable
+        org_day/org_week windows. The host binds the opaque seat to the signed-in
+        principal. Reconcile global task IDs only with a complete new snapshot.
+        Any outcome other than shadow_reserved means pause, never use credits.
+        """
+        if (pool != self._pool or not _id(seat) or seat not in self._seats
+                or not _id(task) or privacy != "public" or billing != "subscription_standard"):
+            return "ineligible"
+        return self._reserve(task, amounts_bp, now, self._org_limits | {"seat_" + seat})
+
     def reserve_activity(
         self, task: str, evidence: ActivityEvidence, amounts_bp: dict[str, int], *, now: int
     ) -> str:
@@ -262,7 +295,8 @@ class ShadowAllowance:
         limits apply to every metered operation.
         """
         if (
-            type(evidence) is not ActivityEvidence
+            self._seats
+            or type(evidence) is not ActivityEvidence
             or evidence.pool != self._pool
             or not _id(task)
             or evidence.task != task
@@ -281,7 +315,7 @@ class ShadowAllowance:
             now,
             limits,
             observed_at=evidence.observed_at,
-            excluded=kind == "outside_shared",
+            exclusion=kind if kind in {"outside_shared", "safety_review"} else None,
         )
 
     def reserve(
@@ -297,7 +331,8 @@ class ShadowAllowance:
     ) -> str:
         """Simulate a preclassified estimate against all declared windows."""
         if (
-            pool != self._pool
+            self._seats
+            or pool != self._pool
             or not _id(task)
             or activity not in _METERED
             or privacy != "public"
@@ -314,7 +349,7 @@ class ShadowAllowance:
         limits: frozenset[str],
         *,
         observed_at: int | None = None,
-        excluded: bool = False,
+        exclusion: str | None = None,
     ) -> str:
         with self._lock:
             if not self._tick(now) or self._blocked or now - self._as_of >= self._freshness:
@@ -330,8 +365,8 @@ class ShadowAllowance:
                 return "reconcile"
             if type(amounts_bp) is not dict:
                 return "invalid_estimate"
-            if excluded:
-                return "invalid_estimate" if amounts_bp else "outside_shared"
+            if exclusion is not None:
+                return "invalid_estimate" if amounts_bp else exclusion
             amounts = amounts_bp.copy()
             if amounts.keys() != limits or not all(
                 _positive(cost) and cost <= 10_000 for cost in amounts.values()

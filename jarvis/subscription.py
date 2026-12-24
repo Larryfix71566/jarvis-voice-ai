@@ -191,6 +191,12 @@ def codex_runtime_identity() -> dict[str, str]:
     return {"path": str(executable), "sha256": digest, "version": version}
 
 
+def retired_codex_pin(model: str) -> bool:
+    slug = model.casefold().rsplit("/", 1)[-1]
+    return any(slug == pin or slug.startswith(pin + "-")
+               for pin in ("gpt-5.6-sol", "gpt-5.6-terra"))
+
+
 def validate_codex_capability_receipt(model: str) -> tuple[list[str], dict[str, Any]]:
     """Require exact installed binary/model/config evidence, never a bare flag.
 
@@ -199,6 +205,10 @@ def validate_codex_capability_receipt(model: str) -> tuple[list[str], dict[str, 
     path cannot alter the tool surface between validation and execution.
     Local mock evidence proves tool construction, not account access or billing.
     """
+    # Legacy receipts have no workspace exception proof. Do not launch a
+    # retired pin or let the provider silently substitute a different model.
+    if retired_codex_pin(model):
+        raise SubscriptionCapabilityError("Codex pin requires new workspace qualification")
     receipt_path = os.environ.get(CODEX_CAPABILITY_RECEIPT_ENV)
     if not receipt_path:
         raise SubscriptionCapabilityError("Codex no-tools capability receipt is required")
@@ -321,7 +331,8 @@ _CODEX_NONTERMINAL_EVENTS = frozenset({
 })
 
 
-def _codex_text(stdout: str) -> str:
+def _codex_text(stdout: str, *, expected_model: str | None = None,
+                require_identity: bool = False) -> str:
     """Parse Codex JSONL and require exactly one successful terminal event."""
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
@@ -356,6 +367,25 @@ def _codex_text(stdout: str) -> str:
         raise SubscriptionRuntimeError("Codex text runtime returned a non-text item",
                                        category="capability")
 
+    terminal = terminal_events[0]
+    if (any(event.get("cancelled") or event.get("provisional") for event in events)
+            or terminal.get("status", "completed") != "completed"):
+        raise SubscriptionRuntimeError("Codex completion was not final")
+    if any(event["type"].startswith("item.") and not isinstance(event.get("item"), dict)
+           for event in events):
+        raise SubscriptionRuntimeError("Codex returned incomplete item evidence")
+    if expected_model is not None:
+        # Never infer an observed model from the requested pin or catalog.
+        for event in events:
+            for source in (event, event.get("item") or {}):
+                if not isinstance(source, dict):
+                    raise SubscriptionCapabilityError("Invalid Codex evidence")
+                for field in ("model", "model_id"):
+                    if field in source and source[field] != expected_model:
+                        raise SubscriptionCapabilityError("Codex model identity changed")
+        if require_identity and not ("model" in terminal or "model_id" in terminal):
+            raise SubscriptionCapabilityError("Missing final Codex model identity")
+
     messages = [event.get("item") for event in events
                 if event["type"] == "item.completed"
                 and isinstance(event.get("item"), dict)
@@ -363,6 +393,23 @@ def _codex_text(stdout: str) -> str:
     if not messages:
         raise SubscriptionRuntimeError("Codex completion contained no assistant text",
                                        category="malformed_output")
+    if any(item.get("phase") not in (None, "commentary", "final_answer")
+           or item.get("status", "completed") != "completed"
+           or item.get("provisional") or item.get("cancelled") for item in messages):
+        raise SubscriptionRuntimeError("Codex returned unresolved text")
+    if require_identity:
+        for field in ("turn_id", "thread_id"):
+            ids = [event[field] for event in events if field in event]
+            if any(not isinstance(value, str) or not value or value != ids[0] for value in ids):
+                raise SubscriptionRuntimeError("Codex returned conflicting turn evidence")
+        if any(sum(event["type"] == name for event in events) > 1
+               for name in ("thread.started", "turn.started")):
+            raise SubscriptionRuntimeError("Codex returned multiple turns")
+    if require_identity and sum(item.get("phase") != "commentary" for item in messages) != 1:
+        raise SubscriptionRuntimeError("Codex returned multiple possible answers")
+    if messages[-1].get("phase") == "commentary" or any(
+            item.get("phase") == "final_answer" for item in messages[:-1]):
+        raise SubscriptionRuntimeError("Codex returned ambiguous final text")
     text = messages[-1].get("text")
     if not isinstance(text, str) or not text.strip():
         raise SubscriptionRuntimeError("Codex completion contained no assistant text",
@@ -546,8 +593,8 @@ def _claude_response(stdout: str) -> Any:
     return _response(text, normalize_claude_usage(json.loads(stdout).get("usage")))
 
 
-def _codex_response(stdout: str) -> Any:
-    text = _codex_text(stdout)
+def _codex_response(stdout: str, *, model: str | None = None) -> Any:
+    text = _codex_text(stdout, expected_model=model)
     terminal = next(json.loads(line) for line in stdout.splitlines()
                     if line.strip() and json.loads(line).get("type") == "turn.completed")
     usage = terminal.get("usage")
@@ -579,7 +626,7 @@ def _run_codex_response(model: str, messages: list[dict[str, Any]], timeout: flo
         )
     argv, catalog = validate_codex_capability_receipt(model)
     stdout = _run_sync(argv, _prompt(messages), timeout, provider="Codex", catalog=catalog)
-    return _codex_response(stdout)
+    return _codex_response(stdout, model=model)
 
 
 async def _terminate_async(process: asyncio.subprocess.Process) -> None:
@@ -709,7 +756,7 @@ async def _run_codex_response_async(model: str, messages: list[dict[str, Any]], 
     argv, catalog = await asyncio.to_thread(validate_codex_capability_receipt, model)
     stdout = await _run_async(argv, _prompt(messages), timeout,
                               provider="Codex", catalog=catalog)
-    return _codex_response(stdout)
+    return _codex_response(stdout, model=model)
 
 
 # --- Kimi (Moonshot) subscription runtime -----------------------------------
