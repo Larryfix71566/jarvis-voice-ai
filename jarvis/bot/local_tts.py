@@ -17,7 +17,7 @@ sentence is never spoken in two voices. The fallback voice does not change.
 """
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 
 import aiohttp
 from loguru import logger
@@ -46,6 +46,24 @@ class LocalSpeechTTSService(TTSService):
         self._fallback_voice = fallback_voice
         self._engine_label = engine_label
         self._resampler = create_stream_resampler()
+        # The fallback voice while it stands in for the chosen one, else None.
+        self._stand_in: str | None = None
+        # Told when the chosen or the heard voice changes, so the app's line
+        # under the orb names the voice being heard (Larry, 2026-12-24).
+        self.on_voice_heard: Callable[[], Awaitable[None]] | None = None
+
+    async def _heard(self, stand_in: str | None, *, force: bool = False) -> None:
+        """Record which voice is speaking and tell the app if that is new.
+        Never raises: a line of text must not stop a sentence."""
+        if stand_in == self._stand_in and not force:
+            return
+        self._stand_in = stand_in
+        if self.on_voice_heard is None:
+            return
+        try:
+            await self.on_voice_heard()
+        except Exception as exc:  # noqa: BLE001 - display only
+            logger.warning(f"{self}: voice line not updated: {type(exc).__name__}")
 
     def can_generate_metrics(self) -> bool:
         return True
@@ -60,6 +78,7 @@ class LocalSpeechTTSService(TTSService):
         voice = self._settings.voice
         if "voice" in changed and isinstance(voice, str) and voice:
             self._voice = voice
+            await self._heard(None, force=True)
             await self._warm()
         return changed
 
@@ -115,6 +134,8 @@ class LocalSpeechTTSService(TTSService):
                 failure: list = []
                 async for frame in self._stream(
                         session, text, voice, context_id, failure):
+                    if voice == self._voice:  # not changed mid-sentence
+                        await self._heard(None)
                     yield frame
                 if not failure:
                     return
@@ -128,6 +149,8 @@ class LocalSpeechTTSService(TTSService):
                     f"retrying with fallback voice {fb!r}")
                 second: list = []
                 async for frame in self._stream(session, text, fb, context_id, second):
+                    if voice == self._voice:
+                        await self._heard(fb)
                     yield frame
                 if second:
                     yield ErrorFrame(

@@ -131,6 +131,27 @@ struct AdaptiveStageView: View {
         return model
     }
 
+    /// The voice being heard, under the model (Larry, 2026-12-24: "I also want
+    /// to see what voice we are using under the orb"). Same rules as the model.
+    static func voiceLine(routes: VoiceRoutes?) -> String? {
+        guard let voice = routes?.voiceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !voice.isEmpty else { return nil }
+        return "Voice: \(voice)"
+    }
+
+    @ViewBuilder
+    private var orbVoiceLine: some View {
+        if let voice = Self.voiceLine(routes: liveRoutes) {
+            Text(voice)
+                .font(.caption)
+                .foregroundStyle(AppTheme.textDim)
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .accessibilityIdentifier("orb.voice")
+                .help("Say \u{201C}open the voice page\u{201D} to change how it sounds")
+        }
+    }
+
     @ViewBuilder
     private var orbModelLine: some View {
         if let model = Self.modelLine(routes: liveRoutes) {
@@ -181,6 +202,7 @@ struct AdaptiveStageView: View {
     private var orbControls: some View {
         VStack(spacing: 4) {
             orbModelLine
+            orbVoiceLine
             if let routes = liveRoutes { VoiceRouteLegend(routes: routes) }
             orbStatusLine
             OrbMuteButton()

@@ -230,6 +230,36 @@ class TestMessage:
         assert len(part["detail"]) == 80
 
 
+class TestVoiceName:
+    """The voice named under the orb (Larry, 2026-12-24)."""
+
+    def _message(self, tts):
+        return voice_routes_message(
+            stt=DeepgramFluxSTTService(), voice_route=SUBSCRIPTION, tts=tts)
+
+    @pytest.mark.parametrize("voice,name", [
+        ("bm_daniel", "Daniel"), ("designed:jarvis", "Jarvis"), ("jf_nezumi", "Nezumi"),
+        ("", None), (None, None)])
+    def test_the_chosen_voice(self, voice, name):
+        assert self._message(LocalSpeechTTSService(voice=voice))["voice_name"] == name
+
+    def test_a_stand_in_is_named_as_one_everywhere(self):
+        svc = LocalSpeechTTSService(voice="designed:jarvis")
+        svc._stand_in = "bm_daniel"
+        message = self._message(svc)
+        assert message["voice_name"] == "Daniel (Jarvis not ready)"
+        assert message["voice"]["provider"] == "Kokoro"
+        assert message["voice"]["detail"] == "bm_daniel"
+
+    def test_no_speech_service_has_no_name(self):
+        assert self._message(None)["voice_name"] is None
+
+    def test_the_engine_follows_a_voice_changed_mid_session(self):
+        svc = LocalSpeechTTSService(voice="bm_daniel")
+        svc._engine_label = "Designed voice (Qwen3-TTS)"  # what it was built with
+        assert speech_part(svc)["provider"] == "Kokoro"
+
+
 def test_the_app_fixture_is_exactly_what_the_bot_sends():
     """macos/JarvisKit decodes this fixture in its own tests. Keeping it equal
     to the real message means the two sides cannot drift apart unnoticed."""

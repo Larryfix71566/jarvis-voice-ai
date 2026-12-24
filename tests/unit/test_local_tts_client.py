@@ -336,3 +336,48 @@ async def test_kokoro_shaped_client_does_not_warm_at_start(fake, bare_start):
 
     await _service(fake.url, fallback_voice="bm_test").start(StartFrame())
     assert fake.warms == []
+
+
+# --- the voice line under the orb (Larry, 2026-12-24) ---------------------
+
+
+async def test_the_app_is_told_when_the_heard_voice_changes(fake):
+    svc = _designed(fake.url)
+    told = []
+
+    async def heard():
+        told.append(svc._stand_in)
+
+    svc.on_voice_heard = heard
+    await _collect(svc.run_tts("one", "c"))
+    assert told == []  # the chosen voice, as already shown
+    fake.statuses = {"bm_test": 503}
+    await _collect(svc.run_tts("two", "c"))
+    await _collect(svc.run_tts("three", "c"))
+    assert told == ["bm_fb"]  # once, not per sentence
+    fake.statuses = {}
+    await _collect(svc.run_tts("four", "c"))
+    assert told == ["bm_fb", None]
+    await _apply(svc, "bm_other")
+    assert told == ["bm_fb", None, None]
+
+
+async def test_a_voice_that_gave_no_audio_is_never_named(fake):
+    svc = _designed(fake.url)
+    svc.on_voice_heard = lambda: pytest.fail("nothing was heard")
+    fake.status = 500
+    await _collect(svc.run_tts("x", "c"))
+    assert svc._stand_in is None
+
+
+async def test_a_failing_voice_line_does_not_stop_speech(fake):
+    svc = _designed(fake.url)
+
+    async def broken():
+        raise RuntimeError("transport gone")
+
+    svc.on_voice_heard = broken
+    fake.statuses = {"bm_test": 503}
+    frames = await _collect(svc.run_tts("Hi.", "c"))
+    assert any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    assert not [f for f in frames if isinstance(f, ErrorFrame)]

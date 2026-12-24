@@ -2248,6 +2248,9 @@ def build_pipeline(
         runtime.voice_routes = current_routes()
         await send_app_message(transport, runtime.voice_routes)
 
+    # The same message, so the voice named under the orb is the one heard.
+    tts.on_voice_heard = model_changed
+
     model_switcher = VoiceModelSwitcher(
         llm, context=lambda: runtime.voice_sources.context, changed=model_changed)
 
