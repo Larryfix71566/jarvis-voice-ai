@@ -2,7 +2,7 @@
 date: 2026-12-24
 system: claude
 rows: [WS-44, WS-41]
-prs: []
+prs: [586]
 ---
 
 # WS-44: the voice in use, named under the orb
