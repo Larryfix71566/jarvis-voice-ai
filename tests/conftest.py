@@ -155,8 +155,17 @@ def _daily_model_check_offline(monkeypatch, tmp_path):
 
     monkeypatch.setattr(run, "run_daily", offline)
     monkeypatch.setattr(available, "AVAILABLE_PATH", tmp_path / "status" / "available_models.json")
-    # daily.main() also writes the harness brief into its STATUS_DIR.
-    monkeypatch.setattr("jarvis.status.daily.STATUS_DIR", tmp_path / "status")
+    # daily.main() also writes the harness brief into the same folder.
+    from jarvis.status import harness
+
+    real_passive = harness.run_passive
+
+    def passive(*, status_dir, **kwargs):
+        if status_dir == run.STATUS_DIR:
+            raise RuntimeError("the real harness brief is off in tests")
+        return real_passive(status_dir=status_dir, **kwargs)
+
+    monkeypatch.setattr(harness, "run_passive", passive)
 
 
 @pytest.fixture
