@@ -181,6 +181,29 @@ when a request is cancelled or fails. A warmed model stays resident for fast
 subsequent speech; switching back to Daniel does not unload it. A service that
 has only used Daniel never loads it.
 
+For a matching local, unquantized `model.safetensors` checkpoint, text
+embeddings are now read by row from a read-only file mapping. The full
+vocabulary table need not be allocated in Metal memory. Every token still
+gets the original row, with BF16 bits reinterpreted exactly; no vocabulary is
+removed or weights quantized. Other layouts (including quantized/sharded
+tables or a hub identifier) keep the native embedding. Checkpoint bytes must
+remain unchanged for the loaded model's lifetime: an in-place file change is
+refused on the next lookup, allowing the normal synthesis-failure fallback.
+The mapping remains open with the model; clean file-backed pages are
+reclaimable by macOS, unlike a permanently allocated full Metal table.
+
+Full Isolation effects run on one additional worker. First PCM is prioritized;
+after it is sent, effects overlap the model preparing the next chunk.
+There is at most one effects task and one prefetched model
+chunk; its PCM queue has one slot instead of two, preserving the previous
+source-pull backpressure bound. The effects keep their original order and
+settings. Pending effects are joined before flush, reset, retry, or another
+turn; cancellation discards pending output and never flushes a tail. All MLX
+work and preview seeding remain on the original model worker. Qwen checks
+cancellation between acoustic prediction steps as well as at streamed PCM
+boundaries, so a disconnect can stop prefetched generation sooner. A running
+GPU operation or denoiser call still must finish.
+
 **Offline efficiency benchmark.** Use the speech interpreter with `psutil`
 installed, the compiled Full Isolation helper beside that interpreter, and
 local model/reference assets. The benchmark has no listener or playback, uses
@@ -199,6 +222,8 @@ python scripts/benchmark_jarvis_efficiency.py \
 
 Run baseline and candidate in separate processes, sequentially, with the same
 assets/environment. `--repeat-text` isolates repeated-text measurements;
+`--vary-seed` checks different reproducible takes, and `--tune` takes a JSON
+object of designed-voice settings for paired tuning comparisons.
 `--cancel` measures drain after first PCM, and `--alternate-cancel` also checks
 complete requests after cancellation. `--cpu-workers 2` adds bounded synthetic
 CPU competition, not a substitute for actual hearing/router acceptance.

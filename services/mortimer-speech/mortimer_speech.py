@@ -282,7 +282,7 @@ class VoiceNotReady(Exception):
 def _default_load_model(repo: str) -> Any:
     from mlx_audio.tts.utils import load_model
     from qwen_efficiency import prepare
-    return prepare(load_model(repo))
+    return prepare(load_model(repo, lazy=True), model_dir=repo)
 
 
 def _default_load_reference(path: str) -> Any:
@@ -337,6 +337,7 @@ class DesignedVoiceEngine:
         self._load_model = load_model or _default_load_model
         self._load_reference = load_reference or _default_load_reference
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="designed-tts")
+        self._effects_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="designed-effects")
         self._states: dict[str, str] = {v: "cold" for v in self._voices}
         self._models: dict[str, Any] = {}
         self._refs: dict[str, Any] = {}
@@ -470,7 +471,9 @@ class DesignedVoiceEngine:
         ref = self._refs[voice]
         effects = self._effects.get(voice)
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+        # One model chunk can be prefetched while the effects run. Trade one
+        # output queue slot for it so the overall lookahead stays bounded.
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1 if effects is not None else 2)
         stop = self._stop = threading.Event()
         self._queue = queue
         self._turn_is_preview = preview
@@ -515,36 +518,61 @@ class DesignedVoiceEngine:
 
                 has_source_audio = False
                 with open_effects(chosen) as effect:
-                    gen = model.generate(
+                    pending_effect = None
+
+                    def feed_effect(audio):
+                        for pcm in effect.feed(audio):
+                            send(pcm)
+
+                    def drain_effect():
+                        nonlocal pending_effect
+                        if pending_effect is not None:
+                            work, pending_effect = pending_effect, None
+                            work.result()
+
+                    cancellable = getattr(model, "generate_cancellable", None)
+                    generate = cancellable or model.generate
+                    gen = generate(
                         text=text, ref_audio=ref, ref_text=spec.ref_text,
                         lang_code=spec.lang_code, stream=True,
                         streaming_interval=STREAMING_INTERVAL_S,
+                        **({"stop": stop} if cancellable is not None else {}),
                         **tuning.generate_args(chosen),
                     )
                     results = iter(gen)
-                    while not stop.is_set():
-                        try:
-                            result = next(results)
-                        except StopIteration:
-                            break
-                        if stop.is_set():
-                            break
-                        rate = int(result.sample_rate)
-                        if rate != SAMPLE_RATE:
-                            raise RuntimeError(f"qwen3-tts returned {rate} Hz, expected {SAMPLE_RATE}")
-                        audio = np.array(result.audio, dtype=np.float32).reshape(-1)
-                        if effect is None:
-                            # A zero-length result must not become a chunk: the
-                            # HTTP layer sends 200 on the first chunk whatever
-                            # its length, and a 200 with no audio is silence the
-                            # bot cannot tell from success. With no chunk at
-                            # all it answers 500 and the bot falls back.
-                            if len(audio):
-                                send(tuning.designed_pcm(audio, chosen))
-                        elif len(audio):
-                            has_source_audio = True
-                            for pcm in effect.feed(audio):
-                                send(pcm)
+                    try:
+                        while not stop.is_set():
+                            try:
+                                result = next(results)
+                            except StopIteration:
+                                break
+                            # Previous effects may run during next(), but no
+                            # second effects task can overlap their state.
+                            drain_effect()
+                            if stop.is_set():
+                                break
+                            rate = int(result.sample_rate)
+                            if rate != SAMPLE_RATE:
+                                raise RuntimeError(f"qwen3-tts returned {rate} Hz, expected {SAMPLE_RATE}")
+                            audio = np.array(result.audio, dtype=np.float32).reshape(-1)
+                            if effect is None:
+                                # Empty results cannot count as successful PCM
+                                # and suppress the client's Daniel fallback.
+                                if len(audio):
+                                    send(tuning.designed_pcm(audio, chosen))
+                            elif len(audio):
+                                has_source_audio = True
+                                wait_for_first_audio = not spoke
+                                pending_effect = self._effects_executor.submit(feed_effect, audio)
+                                # First audio has priority over prefetch. Once
+                                # it is sent, overlap the rest of the sentence.
+                                if wait_for_first_audio:
+                                    drain_effect()
+                    finally:
+                        # Drain valid preceding audio on model failure, as the
+                        # serial path did; cancellation discards it via stop.
+                        # Join before reset/close, retry, or the next voice turn.
+                        drain_effect()
                     if effect is not None and not stop.is_set():
                         # An effects tail alone must not turn an empty model
                         # result into successful audio and suppress fallback.
@@ -612,6 +640,7 @@ class DesignedVoiceEngine:
         if self._stop is not None:
             self._stop.set()
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._effects_executor.shutdown(wait=False)
 
 
 class CombinedEngine:

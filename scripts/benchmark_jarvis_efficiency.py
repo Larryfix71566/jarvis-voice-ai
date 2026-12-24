@@ -149,6 +149,7 @@ async def run(args):
               "corpus": "repeated" if args.repeat_text else "novel" if args.novel_text else "five-line-cycle",
               "cancel_after_first_pcm": args.cancel, "cpu_workers": args.cpu_workers,
               "alternate_cancel": args.alternate_cancel,
+              "vary_seed": args.vary_seed, "tune": args.tune,
               "startup_all": args.startup_all, "platform": platform.platform(),
               "python": platform.python_version(),
               "packages": {name: importlib.metadata.version(name)
@@ -182,6 +183,7 @@ async def run(args):
             report["model_files"] = {str(p.relative_to(v.model)): digest(p)
                                      for p in sorted(Path(v.model).rglob("*.safetensors"))}
         for index in range(args.runs):
+            svc.PREVIEW_SEED = index + 1 if args.vary_seed else 1
             cancelled = args.cancel and (not args.alternate_cancel or index % 2 == 0)
             text = TEXTS[0] if args.repeat_text else TEXTS[index % len(TEXTS)]
             if args.novel_text:
@@ -197,7 +199,7 @@ async def run(args):
             pcm_hash = hashlib.sha256()
             # Preview seeding is at the engine layer, with the same generator /
             # effects as live synthesis. No HTTP preview buffering is measured.
-            kw = {"tune": svc.DesignedTune({}, preview=True)} if engine is designed else {}
+            kw = {"tune": svc.DesignedTune(args.tune, preview=True)} if engine is designed else {}
             stream = engine.stream(text, args.voice, 1.0, **kw)
             try:
                 async for chunk in stream:
@@ -215,6 +217,7 @@ async def run(args):
             drain_seconds = time.perf_counter() - cancel_start
             elapsed = time.perf_counter() - start
             result = {"index": index, "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                      "seed": svc.PREVIEW_SEED if engine is designed else None,
                       "first_pcm_seconds": first, "elapsed_seconds": elapsed,
                       "audio_seconds": n / 48000,
                       "rtf": elapsed / (n / 48000) if n and not cancelled else None,
@@ -256,6 +259,8 @@ def main():
     p.add_argument("--cancel", action="store_true", help="close each stream after first PCM")
     p.add_argument("--alternate-cancel", action="store_true",
                    help="with --cancel, complete every other request to check recovery")
+    p.add_argument("--vary-seed", action="store_true", help="use a different reproducible seed per request")
+    p.add_argument("--tune", type=json.loads, default={}, help="designed-voice settings as a JSON object")
     p.add_argument("--cpu-workers", type=int, default=0,
                    help="0..2 synthetic CPU competitors (not a real hearing/router workload)")
     p.add_argument("--output", type=Path, required=True)
@@ -264,6 +269,8 @@ def main():
         p.error("--runs must be positive")
     if args.alternate_cancel and not args.cancel:
         p.error("--alternate-cancel requires --cancel")
+    if not isinstance(args.tune, dict):
+        p.error("--tune must be a JSON object")
     if not 0 <= args.cpu_workers <= 2:
         p.error("--cpu-workers must be 0, 1, or 2")
     workers = []
