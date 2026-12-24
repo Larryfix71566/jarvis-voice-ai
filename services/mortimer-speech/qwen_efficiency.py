@@ -11,6 +11,25 @@ from __future__ import annotations
 CACHE_BYTES = 128 * 1024 * 1024
 
 
+class _GenerationCancelled(Exception):
+    pass
+
+
+class _CancellableTalker:
+    """Check between acoustic frames, without changing any model operation."""
+
+    def __init__(self, talker, stop):
+        self._talker, self._stop = talker, stop
+
+    def __getattr__(self, name):
+        return getattr(self._talker, name)
+
+    def __call__(self, *args, **kwargs):
+        if self._stop.is_set():
+            raise _GenerationCancelled()
+        return self._talker(*args, **kwargs)
+
+
 class SpeakerEmbeddingCache:
     """One entry keyed by the immutable loaded reference object and rate.
 
@@ -52,6 +71,21 @@ class EfficientQwen:
     def __getattr__(self, name):
         return getattr(self._model, name)
 
+    def generate_cancellable(self, stop, **kwargs):
+        # Effects overlap the next model chunk. Let a disconnect release that
+        # prefetched work at the next talker step, not only the next PCM yield.
+        if stop.is_set():
+            return
+        original = self._model.talker
+        self._model.talker = _CancellableTalker(original, stop)
+        try:
+            try:
+                yield from self.generate(**kwargs)
+            except _GenerationCancelled:
+                return
+        finally:
+            self._model.talker = original
+
     def generate(self, **kwargs):
         original = self._model.extract_speaker_embedding
         self._model.extract_speaker_embedding = self._speaker
@@ -72,10 +106,21 @@ class EfficientQwen:
                     self._mx.clear_cache()
 
 
-def prepare(model):
+def prepare(model, model_dir=None):
     # These hooks belong to the pinned Qwen implementation. Do not apply a
     # guessed adaptation if a different model is installed in a designed folder.
     from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model
     import mlx.core as mx
 
-    return EfficientQwen(model, mx) if isinstance(model, Model) else model
+    if isinstance(model, Model):
+        from qwen_embedding import install
+
+        install(model, model_dir, mx)
+        result = EfficientQwen(model, mx)
+    else:
+        result = model
+    # The loader is lazy so an installed mapped table never needs to be
+    # materialized in Metal. Preserve ready-means-loaded for every other weight.
+    mx.eval(model.parameters())
+    mx.clear_cache()
+    return result
