@@ -79,6 +79,16 @@ def test_checked_selection_ignores_open_entry_order(monkeypatch, reverse):
     assert route.model == "x-ai/grok-4.6-TEE"
 
 
+@pytest.mark.parametrize("field", ["owned_by", "gateway_provider"])
+def test_approved_model_cannot_bind_retired_catalog_owner(monkeypatch, field):
+    models = catalog({"id": "x-ai/grok-4.6-TEE", "tier": "confidential",
+                      "api_shapes": ["chat.completions"], field: "anthropic"})
+    monkeypatch.setattr("jarvis.saygm.fetch_catalog", lambda **_: models)
+    with pytest.raises(ModelRouteError, match="retired"):
+        resolve_model_route_checked("memory", explicit_profile="or-grok-4.6",
+                                    explicit_route="saygm", environ={"SAYGM_API_KEY": "fixture"})
+
+
 def test_checked_catalog_and_execution_use_canonical_approved_endpoint(monkeypatch):
     registry = model_routing._load_model_registry()
     registry["profiles"]["or-grok-4.6"]["routes"] = {"saygm": {
@@ -222,12 +232,12 @@ def test_choice_metadata_is_workload_specific_and_has_no_provider_or_db_calls(mo
     voice = describe_route_choice("voice_supervisor", "or-gemini-flash", "direct_api", environ={})
     assert voice["compatible"] is True and voice["model"] == "google/gemini-3.7-flash"
     assert describe_route_choice("developer", "or-gemini-flash", "direct_api")["compatible"] is False
-    private = describe_route_choice("memory", "claude-sonnet-5", "saygm", environ={})
+    private = describe_route_choice("memory", "or-grok-4.6", "saygm", environ={})
     assert private["compatible"] is False
     assert private["status"] == "catalog_verification_required"
     assert private["privacy"] == "approved_external"
     assert private["verification_required"] is True
-    public = describe_route_choice("planning", "claude-opus", "saygm", environ={})
+    public = describe_route_choice("planning", "or-grok-4.6", "saygm", environ={})
     assert public["compatible"] is False and public["verification_required"] is True
     assert public["capabilities"] == []
 

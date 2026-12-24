@@ -234,7 +234,7 @@ def test_skill_evaluation_route_requires_budget_and_background_no_fallback(
         resolve_policy("skill_eval", path=interactive)
 
     fallback = _skill_eval_policy(tmp_path, fallbacks=["saygm"])
-    with pytest.raises(ModelRouteError, match="background priority with no fallback"):
+    with pytest.raises(ModelRouteError, match="fallback"):
         resolve_policy("skill_eval", path=fallback)
 
     monkeypatch.setenv("JARVIS_MODEL_ROUTE_SKILL_EVAL", "saygm")

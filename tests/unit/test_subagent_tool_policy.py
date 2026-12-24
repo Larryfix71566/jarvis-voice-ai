@@ -10,7 +10,7 @@ from jarvis.agents.base import TIMEOUT_MESSAGE
 from jarvis.bot.sensitive_turn import SensitiveTurn, current_sensitive_turn
 from jarvis.model_routing import AccessRoute, ResolvedModelRoute, WorkloadLimits
 from jarvis.privacy_policy import DataPolicy, issue_tool_result
-from tests.unit.test_subagent import FakeRegistry, make_agent
+from tests.unit.test_subagent import FakeRegistry, make_agent, use_confidential_gateway
 
 CANARY = "SYNTHETIC_PRIVATE_TOOL_PAYLOAD_2398"
 
@@ -24,16 +24,15 @@ def initialized_turn():
         current_sensitive_turn.reset(token)
 
 
-def routed(registry, *, private=False, limits=WorkloadLimits()):
+def routed(registry, *, limits=WorkloadLimits()):
     subject, completions = make_agent(
         [("tool", "fake_tool", {}), ("text", "completed")], registry=registry,
     )
     subject._resolved_route = ResolvedModelRoute(
-        "scheduler", "fixture", "fixture", "local" if private else "fixture_gateway", "",
-        AccessRoute("local" if private else "direct_api", "openai_compatible",
-                    "local" if private else "provider_api", None,
-                    "confidential" if private else "approved_external"),
-        None, "fixture/fixture", "interactive", limits=limits,
+        "scheduler", "or-grok-4.6", "x-ai/grok-4.6", "openrouter", "https://openrouter.ai/api/v1",
+        AccessRoute("direct_api", "openai_compatible", "provider_api", None,
+                    "approved_external", base_url="https://openrouter.ai/api/v1"),
+        None, "x-ai/grok-4.6", "interactive", limits=limits,
     )
     return subject, completions
 
@@ -87,12 +86,15 @@ async def test_invalid_envelope_cannot_publish_or_continue():
     assert CANARY not in result
 
 
-async def test_local_only_source_cannot_continue_on_confidential_external_route():
+async def test_local_only_source_cannot_continue_on_confidential_external_route(monkeypatch):
     class LocalSource(FakeRegistry):
         async def call_classified(self, *_args, execution_scope):
             return issue_tool_result(execution_scope, CANARY,
                 source_policy=DataPolicy("local_only", "local-fixture"), source_scope="local_fixture")
-    subject, provider = routed(LocalSource(), private=True)
+    subject, provider = make_agent(
+        [("tool", "fake_tool", {}), ("text", "completed")], registry=LocalSource(),
+    )
+    use_confidential_gateway(subject, monkeypatch)
     delivered = []
     result = await subject.run("public fixture", private_result_sink=lambda *args: delivered.append(args))
     assert len(provider.requests) == 1

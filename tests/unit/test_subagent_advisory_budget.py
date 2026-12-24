@@ -38,9 +38,11 @@ async def test_real_loop_forwards_original_host_budget_without_provider_metadata
 
     subject, provider = make_agent([('tool', tool, {}), ('text', 'completed')], name=agent, registry=Registry())
     subject.mcp_servers = [server]
-    subject._resolved_route = ResolvedModelRoute(agent, 'fixture', 'fixture-model', 'fixture_gateway', '',
-        AccessRoute('direct_api', 'openai_compatible', 'provider_api', None, 'approved_external'),
-        None, 'fixture/model', 'interactive', limits=WorkloadLimits(deadline_seconds=30))
+    subject._resolved_route = ResolvedModelRoute(agent,
+        'or-grok-4.6', 'x-ai/grok-4.6', 'openrouter', 'https://openrouter.ai/api/v1',
+        AccessRoute('direct_api', 'openai_compatible', 'provider_api', None, 'approved_external',
+                    base_url='https://openrouter.ai/api/v1'),
+        None, 'x-ai/grok-4.6', 'interactive', limits=WorkloadLimits(deadline_seconds=30))
     before = time.time()
     token = current_sensitive_turn.set(SensitiveTurn())
     try:
@@ -60,9 +62,11 @@ async def test_ordinary_classified_tools_keep_their_existing_call_contract():
             return issue_tool_result(execution_scope, '{"ok":true}',
                 DataPolicy('approved_external', 'host-generated-fixture-status'), 'fixture')
     subject, provider = make_agent([('tool', 'fake_tool', {}), ('text', 'completed')], registry=Registry())
-    subject._resolved_route = ResolvedModelRoute('scheduler', 'fixture', 'fixture-model', 'fixture_gateway', '',
-        AccessRoute('direct_api', 'openai_compatible', 'provider_api', None, 'approved_external'),
-        None, 'fixture/model', 'interactive')
+    subject._resolved_route = ResolvedModelRoute('scheduler',
+        'or-grok-4.6', 'x-ai/grok-4.6', 'openrouter', 'https://openrouter.ai/api/v1',
+        AccessRoute('direct_api', 'openai_compatible', 'provider_api', None, 'approved_external',
+                    base_url='https://openrouter.ai/api/v1'),
+        None, 'x-ai/grok-4.6', 'interactive')
     token = current_sensitive_turn.set(SensitiveTurn())
     try:
         assert await subject.run('public fixture') == 'completed'

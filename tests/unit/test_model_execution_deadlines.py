@@ -19,9 +19,10 @@ from jarvis.privacy_policy import DataPolicy
 
 def route(limits=WorkloadLimits()):
     return ResolvedModelRoute(
-        "developer", "fixture", "fixture", "fixture_gateway", "",
+        "developer", "fixture", "fixture", "fixture_gateway", "https://fixture.invalid/v1",
         AccessRoute("direct_api", "openai_compatible", "provider_api", None,
-                    "approved_external", capabilities=("text", "streaming")),
+                    "approved_external", base_url="https://fixture.invalid/v1",
+                    capabilities=("text", "streaming")),
         None, "fixture_gateway/fixture", "interactive", limits=limits,
     )
 

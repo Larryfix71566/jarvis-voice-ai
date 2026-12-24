@@ -25,11 +25,13 @@ from jarvis.bot.shared_content import normalize_shared_content
 
 def route(limits=WorkloadLimits(), *, native=False):
     return ResolvedModelRoute(
-        "developer", "fixture", "fixture", "subscription" if native else "fixture_gateway", "",
+        "developer", "fixture", "fixture", "subscription" if native else "fixture_gateway",
+        "subscription://claude" if native else "https://fixture.invalid/v1",
         AccessRoute("subscription" if native else "direct_api",
                     "subscription_runtime" if native else "openai_compatible",
                     "subscription" if native else "provider_api", None,
-                    "approved_external", capabilities=("text",)),
+                    "approved_external", base_url=None if native else "https://fixture.invalid/v1",
+                    capabilities=("text",)),
         None, "fixture_gateway/fixture", "interactive", limits=limits,
     )
 
