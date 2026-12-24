@@ -9,6 +9,7 @@ Constructs the pipeline with mocked transport/STT/LLM and asserts:
 """
 
 import asyncio
+import json
 import logging
 import re
 from types import SimpleNamespace
@@ -674,6 +675,21 @@ async def test_markdown_filter_strips_the_emphasis_that_reached_the_tts():
     assert spoken == "Scheduler handles time, dates, reminders, and calendar planning."
     untouched = "It's 93 degrees — high 96, tonight 73. BMW's 1994 plant near Greer."
     assert await f.filter(untouched) == untouched
+
+
+def test_apple_hearing_takes_the_cloud_recognisers_place(runtime, fakes, monkeypatch):
+    """WS-44: same pipeline, nothing cloud built and no speech usage billed."""
+    from jarvis.bot.apple_hearing import AppleSpeechSTTService
+
+    monkeypatch.setattr(bp, "DeepgramFluxSTTService",
+                        lambda **kw: pytest.fail("built the cloud recogniser"))
+    runtime.settings.jarvis_stt_provider = "apple"
+    pipeline, _, _, _ = build_pipeline(FakeTransport(), runtime)
+    stt = pipeline.processors[2]   # input, VAD, hearing
+    assert isinstance(stt, AppleSpeechSTTService)
+    assert stt._command[-1] == json.dumps(bp.STT_KEYTERMS)
+    assert stt.on_change is not None and stt.on_lost is not None
+    assert runtime.cloud_hearing is False
 
 
 def test_stt_model_is_flux(runtime, fakes):

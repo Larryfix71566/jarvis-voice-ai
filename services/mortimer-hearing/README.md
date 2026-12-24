@@ -1,4 +1,31 @@
-# Local Mac hearing candidate
+# Hearing on this Mac
+
+Two on-device choices, both off by default. Deepgram stays the default.
+
+## Apple (`JARVIS_STT_PROVIDER=apple`)
+
+The recogniser built into macOS 26 and later: free, no key, and the sound stays
+on this Mac. The recognised **text** still goes to the reasoning service.
+
+```sh
+services/mortimer-hearing/setup_apple.sh   # once: builds the helper, fetches Apple's English model
+# then JARVIS_STT_PROVIDER=apple in .env, and restart the bot. The app needs no change.
+python -m tests.evals.apple_hearing_replay # computer-spoken check of the whole path
+python scripts/compare_hearing.py          # read ten sentences, score each recogniser
+```
+
+`jarvis/bot/apple_hearing.py` takes the cloud recogniser's place, so the wake
+word, speaker gate, privacy checks and talking over a reply work as before.
+Silero decides when someone is talking; only that sound and 0.8 s before it are
+recognised, by a helper run with network access denied. Each utterance gets its
+own session: a fast pass whose early words notice an interruption, and an exact
+pass for the finished words, sent when the VAD stop window ends the turn.
+
+If the helper stops it is restarted up to three times a minute. After that
+Mortimer says it cannot hear; typing still works. Nothing switches back to a
+cloud service by itself. To go back, set `JARVIS_STT_PROVIDER=deepgram`.
+
+# Cohere Nano candidate (`JARVIS_STT_PROVIDER=local`)
 
 This is an opt-in WS-44 development package for Apple Silicon. The installed
 default remains Deepgram. Local mode sends 16 kHz signed mono microphone

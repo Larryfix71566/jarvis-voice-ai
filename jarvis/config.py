@@ -76,7 +76,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_hearing(self):
-        if self.jarvis_stt_provider not in ("deepgram", "local"):
+        if self.jarvis_stt_provider not in ("deepgram", "local", "apple"):
             raise ValueError("invalid JARVIS_STT_PROVIDER")
         if self.jarvis_stt_provider == "deepgram" and not self.deepgram_api_key:
             raise ValueError("DEEPGRAM_API_KEY required for cloud hearing")

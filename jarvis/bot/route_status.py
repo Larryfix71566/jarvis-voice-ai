@@ -106,6 +106,8 @@ def speech_part(service: Any) -> dict:
     name = type(service).__name__
     if name == "LocalHearing" and service.ready:
         return _part(LOCAL, "Cohere Nano", "On-device transcription", on_this_mac=True)
+    if name == "AppleSpeechSTTService" and service.ready:
+        return _part(LOCAL, "Apple", "macOS speech recognition", on_this_mac=True)
     if name in _CLOUD_SERVICES:
         return _part(CLOUD, _CLOUD_SERVICES[name])
     if name in _URL_SERVICES:
@@ -248,4 +250,7 @@ def voice_routes_message(*, stt: Any, voice_route: Any, tts: Any) -> dict:
         else:
             for key in ("summary", "providers", "detail"):
                 message[key] = f"{stt.reason}. Type or reconnect. · " + message[key]
+    if type(stt).__name__ == "AppleSpeechSTTService" and not stt.ready:
+        for key in ("summary", "providers", "detail"):
+            message[key] = f"{stt.reason}. Type or reconnect. · " + message[key]
     return message

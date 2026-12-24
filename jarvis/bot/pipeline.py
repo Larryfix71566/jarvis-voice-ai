@@ -891,6 +891,8 @@ class Runtime:
     # run_session sends it on connect.
     voice_routes: dict | None = None
     local_hearing: Any = None
+    # False when no cloud recogniser was built, so no speech usage is billed.
+    cloud_hearing: bool = True
     # The one voice-switch path (jarvis/bot/voice_switch.py): build_pipeline
     # creates it for the set_voice tool; run_session's voice/set handler and
     # the voice/catalog message use the same object.
@@ -2017,6 +2019,7 @@ def build_pipeline(
     )
 
     from jarvis.bot.local_hearing import LocalFinalStop, LocalHearing
+    apple_hearing = None
     hearing = getattr(client_messages, "local_hearing", None)
     runtime.local_hearing = hearing if isinstance(hearing, LocalHearing) else None
     if getattr(settings, "jarvis_stt_provider", None) == "local" and runtime.local_hearing is None:
@@ -2026,6 +2029,11 @@ def build_pipeline(
                 or hearing.directory != settings.jarvis_local_asr_dir):
             hearing.paired = False
         stt = hearing
+    elif getattr(settings, "jarvis_stt_provider", None) == "apple":
+        # WS-44: the recogniser built into macOS, in the cloud one's place.
+        from jarvis.bot.apple_hearing import AppleSpeechSTTService
+        stt = apple_hearing = AppleSpeechSTTService(terms=STT_KEYTERMS)
+        runtime.cloud_hearing = False
     else:
         stt = DeepgramFluxSTTService(
             api_key=settings.deepgram_api_key,
@@ -2250,6 +2258,12 @@ def build_pipeline(
 
     # The same message, so the voice named under the orb is the one heard.
     tts.on_voice_heard = model_changed
+    if apple_hearing is not None:
+        async def hearing_lost(sentence: str):
+            await pusher.push(TTSSpeakFrame(sentence, append_to_context=False))
+
+        apple_hearing.on_change = model_changed
+        apple_hearing.on_lost = hearing_lost
 
     model_switcher = VoiceModelSwitcher(
         llm, context=lambda: runtime.voice_sources.context, changed=model_changed)
@@ -2280,7 +2294,10 @@ def build_pipeline(
         user_params=LLMUserAggregatorParams(
             user_turn_strategies=UserTurnStrategies(
                 start=[turn_start_strategy],
-                stop=[LocalFinalStop()] if runtime.local_hearing is not None else None,
+                # Both on-device recognisers send finished words only after
+                # the VAD stop window, so those words end the turn.
+                stop=([LocalFinalStop()] if runtime.local_hearing is not None
+                      or apple_hearing is not None else None),
             ),
         ),
     )
@@ -3542,7 +3559,7 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
             # session's wall-clock as streamed audio. Never raises
             # (record_call catches internally); never delays shutdown.
             try:
-                if runtime.local_hearing is None:
+                if runtime.local_hearing is None and runtime.cloud_hearing:
                     record_call(
                         rung="stt",
                         provider="deepgram",
