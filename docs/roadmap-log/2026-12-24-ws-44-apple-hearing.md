@@ -2,7 +2,7 @@
 date: 2026-12-24
 system: claude
 rows: [WS-44]
-prs: []
+prs: [587]
 ---
 
 # WS-44: hearing with the recogniser built into macOS
@@ -46,5 +46,5 @@ All with computer speech unless stated, on Larry's M5, 16 GB.
 ## What was run
 
 - `tests/unit` and `tests/ci`, isolated: 10,717 passed, 132 skipped (they need release-only setup). `tests/integration`: 278 passed, 4 skipped.
-- New: 15 cases in `tests/unit/test_apple_hearing.py` against a stand-in helper (restart, silence, refusal, lead-in, late early words) and one wiring case.
+- New: 13 cases in `tests/unit/test_apple_hearing.py` against a stand-in helper (restart, silence, refusal, lead-in, late early words) and one wiring case.
 - No Swift app code changed.
