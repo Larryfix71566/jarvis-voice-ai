@@ -134,6 +134,29 @@ def _stub_notice_outbox(monkeypatch):
     notices._reset_live_session_for_tests()
 
 
+@pytest.fixture(autouse=True)
+def _daily_model_check_offline(monkeypatch, tmp_path):
+    """WS-41: `jarvis.status.daily.main()` ends with the real daily model
+    check. Two tests drive main() and stubbed only what comes before it, so
+    each suite run fetched public pages, asked the Claude CLI on the
+    developer's own login, wrote data/status/ and could queue a notice in
+    the real database (found 2026-12-24). The files it left then changed the
+    registry other tests read. Tests of run_daily import it directly from
+    their own module or pass their own status_dir and deps; the default run
+    is refused here, and the tested-models file is a temporary one."""
+    from jarvis.model_sync import available, run
+
+    real = run.run_daily
+
+    def offline(status_dir=run.STATUS_DIR, **kwargs):
+        if kwargs.get("deps") is None:
+            raise RuntimeError("the real daily model check is off in tests")
+        return real(status_dir, **kwargs)
+
+    monkeypatch.setattr(run, "run_daily", offline)
+    monkeypatch.setattr(available, "AVAILABLE_PATH", tmp_path / "status" / "available_models.json")
+
+
 @pytest.fixture
 def subscription_without_carry(monkeypatch):
     """Run a test as if the Claude subscription carried only its own

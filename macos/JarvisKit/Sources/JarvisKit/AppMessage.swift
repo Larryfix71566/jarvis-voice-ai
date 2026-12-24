@@ -534,6 +534,9 @@ public struct VoiceRoutes: Sendable, Equatable, Decodable {
     /// The voice model's short name ("Sonnet 5.5"), shown under the orb. Nil
     /// from a bot that does not send it.
     public let model: String?
+    /// The voice being heard ("Jarvis"), shown under the orb. Nil from a bot
+    /// that does not send it.
+    public let voiceName: String?
     /// "Voice on this Mac · hearing and thinking in the cloud".
     public let summary: String?
     /// The same grouping naming providers, for the hover line.
@@ -542,17 +545,20 @@ public struct VoiceRoutes: Sendable, Equatable, Decodable {
     public let detail: String?
 
     public init(hearing: Part, thinking: Part, voice: Part, model: String? = nil,
-                summary: String? = nil, providers: String? = nil, detail: String? = nil) {
+                voiceName: String? = nil, summary: String? = nil, providers: String? = nil, detail: String? = nil) {
         self.hearing = hearing
         self.thinking = thinking
         self.voice = voice
         self.model = model
+        self.voiceName = voiceName
         self.summary = summary
         self.providers = providers
         self.detail = detail
     }
 
-    enum CodingKeys: String, CodingKey { case hearing, thinking, voice, model, summary, providers, detail }
+    enum CodingKeys: String, CodingKey {
+        case hearing, thinking, voice, model, voiceName = "voice_name", summary, providers, detail
+    }
 
     public init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -560,6 +566,7 @@ public struct VoiceRoutes: Sendable, Equatable, Decodable {
         thinking = try c.decodeIfPresent(Part.self, forKey: .thinking) ?? .unknown
         voice = try c.decodeIfPresent(Part.self, forKey: .voice) ?? .unknown
         model = try c.decodeIfPresent(String.self, forKey: .model)
+        voiceName = try c.decodeIfPresent(String.self, forKey: .voiceName)
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
         providers = try c.decodeIfPresent(String.self, forKey: .providers)
         detail = try c.decodeIfPresent(String.self, forKey: .detail)

@@ -36,6 +36,10 @@ _URL_SERVICES = {
     "LocalSpeechTTSService": "Kokoro",
 }
 
+# A designed voice runs on a different local engine from the Kokoro presets.
+_DESIGNED_PREFIX = "designed:"
+_DESIGNED_LABEL = "Designed voice (Qwen3-TTS)"
+
 # The subscription command-line tools run on this Mac, but the model they
 # call does not, so these routes are cloud.
 _SUBSCRIPTION_LABELS = {
@@ -106,9 +110,12 @@ def speech_part(service: Any) -> dict:
         return _part(CLOUD, _CLOUD_SERVICES[name])
     if name in _URL_SERVICES:
         where, on_this_mac = place_for_url(getattr(service, "_base_url", None))
-        return _part(where, getattr(service, "_engine_label", None) or _URL_SERVICES[name],
-                     getattr(service, "_voice", None),
-                     on_this_mac=on_this_mac)
+        # The voice being heard: the fallback while it stands in. The engine
+        # follows the voice, which can change during a session.
+        voice = getattr(service, "_stand_in", None) or getattr(service, "_voice", None)
+        designed = isinstance(voice, str) and voice.startswith(_DESIGNED_PREFIX)
+        return _part(where, _DESIGNED_LABEL if designed else _URL_SERVICES[name],
+                     voice, on_this_mac=on_this_mac)
     return unknown_part()
 
 
@@ -146,6 +153,24 @@ def model_name(part: dict) -> str | None:
         return model
     family, major, minor = match.groups()
     return f"{family.capitalize()} {major}" + (f".{minor}" if minor else "")
+
+
+def _short_voice(voice: Any) -> str | None:
+    """"designed:jarvis" -> "Jarvis", "bm_daniel" -> "Daniel"."""
+    if not isinstance(voice, str):
+        return None
+    name = re.sub(r"^(?:designed:|[a-z]{2}_)", "", voice.strip()).replace("_", " ").strip()
+    return name[:40].title() or None
+
+
+def voice_name(service: Any) -> str | None:
+    """The voice shown under the orb: the one being heard. When the fallback
+    stands in for the chosen voice (still loading, or failed) it says so."""
+    chosen = _short_voice(getattr(service, "_voice", None))
+    stand_in = _short_voice(getattr(service, "_stand_in", None))
+    if stand_in and chosen and stand_in != chosen:
+        return f"{stand_in} ({chosen} not ready)"
+    return stand_in or chosen
 
 
 def _place_words(part: dict) -> tuple[int, str]:
@@ -214,6 +239,7 @@ def voice_routes_message(*, stt: Any, voice_route: Any, tts: Any) -> dict:
         except Exception:
             parts[name] = unknown_part()
     message = {"type": MESSAGE_TYPE, **parts, "model": model_name(parts["thinking"]),
+               "voice_name": voice_name(tts),
                "summary": summary(parts),
                "providers": providers(parts), "detail": detail(parts)}
     if type(stt).__name__ == "LocalHearing":

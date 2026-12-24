@@ -103,6 +103,18 @@ final class VoiceRouteIndicatorTests: XCTestCase {
         XCTAssertNil(AdaptiveStageView.modelLine(routes: nil), "offline shows no stale model")
     }
 
+    func testVoiceLineNamesTheVoiceBeingHeard() {
+        func reported(_ voice: String?) -> VoiceRoutes {
+            VoiceRoutes(hearing: .unknown, thinking: .unknown, voice: .unknown, voiceName: voice)
+        }
+        XCTAssertEqual(AdaptiveStageView.voiceLine(routes: reported("Jarvis")), "Voice: Jarvis")
+        XCTAssertEqual(AdaptiveStageView.voiceLine(routes: reported("Daniel (Jarvis not ready)")),
+                       "Voice: Daniel (Jarvis not ready)")
+        XCTAssertNil(AdaptiveStageView.voiceLine(routes: reported(nil)), "an older bot does not send one")
+        XCTAssertNil(AdaptiveStageView.voiceLine(routes: reported("  ")))
+        XCTAssertNil(AdaptiveStageView.voiceLine(routes: nil), "offline shows no stale voice")
+    }
+
     // MARK: The key to the ring (Larry, 2026-12-24)
 
     func testTheKeySaysWhatEachColourMeansForThisSession() {
@@ -126,6 +138,7 @@ final class VoiceRouteIndicatorTests: XCTestCase {
         let view = NSHostingView(rootView: VStack(spacing: 4) {
             VoiceRouteRing(routes: routes).frame(width: 260, height: 220)
             Text("Opus 5.6").font(.caption).foregroundStyle(AppTheme.textDim)
+            Text("Voice: Daniel (Jarvis not ready)").font(.caption).foregroundStyle(AppTheme.textDim)
             VoiceRouteLegend(routes: routes)
         }.padding(12).background(AppTheme.bg))
         XCTAssertLessThanOrEqual(NSHostingView(rootView: VoiceRouteLegend(routes: routes)).fittingSize.width,
