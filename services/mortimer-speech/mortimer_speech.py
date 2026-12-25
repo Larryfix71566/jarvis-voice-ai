@@ -19,6 +19,8 @@ environment so the bot can keep numpy==1.26.4. It listens on 127.0.0.1 only
                        knobs each voice has (see tuning.py). A designed
                        voice's row carries its own "ranges" and "notes".
   PUT  /tuning/{voice} -> replace and save one voice's settings.
+  GET  /compare/{voice} -> a designed voice's comparison clip as raw PCM, for
+                       the tuning tab to play beside the voice (see below).
 
 POST /synthesize, POST /warm and PUT /tuning refuse any request with an
 Origin header (403): browsers send one, the bot and the native app do not.
@@ -34,6 +36,10 @@ Designed voices (optional): a Qwen3-TTS Base model (mlx-audio, Apple silicon)
 conditioned on a reference WAV that was generated locally by VoiceDesign. Each
 lives in models/designed/<name>/voice.json and is offered as "designed:<name>".
 Kokoro stays the default and the fallback; with none installed nothing changes.
+
+Such a voice may name a comparison clip in voice.json: "compare": {"audio":
+"compare.wav", "text": what it says, "label": its name}. It is only ever
+played for the person tuning the voice. It never reaches a model.
 
 Nothing here imports the bot. The engine is injected into `make_app`, so the
 request handling is testable with a fake engine and no Kokoro installed.
@@ -53,6 +59,7 @@ import os
 import sys
 import threading
 import urllib.request
+import wave
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as WorkerTimeout
 from pathlib import Path
 from typing import Any, AsyncIterator, NamedTuple, Protocol
@@ -81,6 +88,7 @@ DEFAULT_DESIGNED_DIR = HERE / "models" / "designed"
 DESIGNED_MODEL_DEFAULT = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
 VOICE_DESIGN_MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
 VOICE_FILE = "voice.json"
+MAX_COMPARE_S = 30
 STREAMING_INTERVAL_S = 0.32
 FULL_ISOLATION = "full-isolation-v1"
 # A tuning preview of a designed voice uses this seed, so moving one slider
@@ -179,6 +187,13 @@ class KokoroEngine:
 # --------------------------------------------------------------------------
 
 
+class CompareClip(NamedTuple):
+    """A clip to hear beside a designed voice while tuning it. Played only."""
+    audio: Path
+    text: str
+    label: str
+
+
 class DesignedVoice(NamedTuple):
     # NamedTuple, not a dataclass: immutable all the same, and it survives being
     # loaded via spec_from_file_location without a sys.modules entry (as tests do).
@@ -189,6 +204,7 @@ class DesignedVoice(NamedTuple):
     lang_code: str
     description: str
     output_effect: str | None = None
+    compare: "CompareClip | None" = None
 
 
 def designed_dir() -> Path:
@@ -201,6 +217,27 @@ def _sha256_file(path: Path) -> str:
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def _load_compare(sub: Path, meta: Any) -> CompareClip | None:
+    """The optional comparison clip. A bad one is left out with a warning: it
+    must never cost Mortimer the voice itself."""
+    if meta is None:
+        return None
+    try:
+        name, text = meta["audio"], meta["text"].strip()
+        label = str(meta.get("label") or "Sample").strip()[:40]
+        path = sub / name
+        if not text or "/" in name or "\\" in name or path.resolve().parent != sub.resolve():
+            raise ValueError("bad text or file name")
+        with wave.open(str(path)) as clip:
+            if ((clip.getnchannels(), clip.getsampwidth(), clip.getframerate()) != (1, 2, SAMPLE_RATE)
+                    or not 0 < clip.getnframes() <= MAX_COMPARE_S * SAMPLE_RATE):
+                raise ValueError(f"must be 16-bit mono at {SAMPLE_RATE} Hz, at most {MAX_COMPARE_S} s")
+        return CompareClip(path, text[:500], label)
+    except Exception as exc:  # noqa: BLE001 - optional extra
+        log.warning("comparison clip for %s skipped (%s)", sub.name, type(exc).__name__)
+        return None
 
 
 def _load_voice_dir(sub: Path) -> DesignedVoice:
@@ -251,7 +288,7 @@ def _load_voice_dir(sub: Path) -> DesignedVoice:
     desc = meta.get("description")
     return DesignedVoice(voice=voice, model=model, ref_audio=ref_path, ref_text=ref_text,
                          lang_code=lang, description=desc if isinstance(desc, str) else "",
-                         output_effect=effect)
+                         output_effect=effect, compare=_load_compare(sub, meta.get("compare")))
 
 
 def discover_designed_voices(base: Path) -> dict[str, DesignedVoice]:
@@ -370,6 +407,7 @@ class DesignedVoiceEngine:
             "helper_can_tune": (None if effects is None
                                 else bool(getattr(effects, "can_tune_pitch", False))),
             "model_defaults": self._model_defaults.get(spec.model),
+            "compare": spec.compare,
         }
 
     def _load(self, voice: str) -> None:
@@ -983,6 +1021,24 @@ def _designed_row(store: Any, voice: str, info: dict[str, Any] | None) -> tuple[
              "note": " ".join(parts) or None}, entry)
 
 
+async def get_compare(request: web.Request) -> web.Response:
+    if _from_a_browser(request):
+        return _bad("clips can only be played by Mortimer itself", status=403)
+    voice = request.match_info["voice"]
+    engine: Engine = request.app[ENGINE_KEY]
+    info = _designed_info(engine, voice) if voice in engine.voices() else None
+    clip = (info or {}).get("compare")
+    if clip is None:
+        return _bad(f"voice {voice!r} has no comparison clip", status=404)
+    try:
+        with wave.open(str(clip.audio)) as source:
+            pcm = source.readframes(MAX_COMPARE_S * SAMPLE_RATE)
+    except (OSError, EOFError, wave.Error) as exc:
+        return _bad(f"the comparison clip cannot be read ({type(exc).__name__})", status=500)
+    return web.Response(body=pcm, content_type="application/octet-stream",
+                        headers={"X-Sample-Rate": str(SAMPLE_RATE)})
+
+
 async def get_tuning(request: web.Request) -> web.Response:
     engine: Engine = request.app[ENGINE_KEY]
     store = request.app[TUNING_KEY]
@@ -993,7 +1049,10 @@ async def get_tuning(request: web.Request) -> web.Response:
     rows = []
     for v in engine.voices():
         if v.startswith(DESIGNED_PREFIX):
-            row, entry = _designed_row(store, v, _designed_info(engine, v))
+            info = _designed_info(engine, v)
+            row, entry = _designed_row(store, v, info)
+            if clip := (info or {}).get("compare"):
+                row["compare"] = {"label": clip.label, "text": clip.text}
             rows.append(row)
             if entry:
                 saved[v] = entry
@@ -1062,6 +1121,7 @@ def make_app(engine: Engine, tuning_store: Any = None) -> web.Application:
     app[ENGINE_KEY] = engine
     app[TUNING_KEY] = tuning_store if tuning_store is not None else tuning.TuningStore(tuning.tuning_path())
     app.router.add_get("/tuning", get_tuning)
+    app.router.add_get("/compare/{voice}", get_compare)
     app.router.add_put("/tuning/{voice}", put_tuning)
     app.router.add_post("/warm", warm)
     app.router.add_get("/health", health)

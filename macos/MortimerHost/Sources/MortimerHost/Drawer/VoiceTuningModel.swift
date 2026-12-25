@@ -89,6 +89,12 @@ enum PreviewPhase: Equatable {
     case idle, synthesizing, playing
 }
 
+/// What the Compare section plays: the voice's comparison clip, this voice
+/// saying the same words, or one after the other.
+enum CompareMode: Equatable {
+    case sample, yours, both
+}
+
 @MainActor
 @Observable
 final class VoiceTuningModel {
@@ -118,6 +124,10 @@ final class VoiceTuningModel {
     private(set) var savedSlots: [BlendSlot] = []
     var previewText = ""
     var autoReplay = true
+    /// A released slider replays the comparison instead of the preview line.
+    var compareOnRelease = false
+    /// What is being heard ("Movie sample", "Your version"); nil for a preview.
+    private(set) var nowPlaying: String?
     private(set) var notice: String?
     private(set) var phase: PreviewPhase = .idle
     private(set) var lastClip: PreviewClip?
@@ -131,7 +141,12 @@ final class VoiceTuningModel {
     @ObservationIgnored private var setMicEnabled: ((Bool) -> Void)?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var preferredVoice: String?
+    @ObservationIgnored private var warmTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
+    /// How often and how long to ask whether a loading voice is ready.
+    @ObservationIgnored var warmPollSeconds = 1.0
+    @ObservationIgnored var warmPollLimit = 90
 
     init(service: VoiceTuningService, player: PreviewPlaying? = nil) {
         self.service = service
@@ -164,6 +179,9 @@ final class VoiceTuningModel {
     var voiceNote: String? {
         untunableNote ?? (isTunable ? selectedRow?.note : nil)
     }
+
+    /// The clip to hear beside the selected voice, if it has one.
+    var compareInfo: CompareClipInfo? { selectedRow?.compare }
 
     func supports(_ knob: String) -> Bool {
         isTunable && (selectedRow?.knobs.contains(knob) ?? false)
@@ -266,7 +284,8 @@ final class VoiceTuningModel {
         return out
     }
 
-    static func initialVoice(_ info: VoiceTuningInfo) -> String {
+    static func initialVoice(_ info: VoiceTuningInfo, preferred: String? = nil) -> String {
+        if let preferred, info.voices.contains(where: { $0.voice == preferred }) { return preferred }
         if info.voices.contains(where: { $0.voice == "bm_daniel" }) { return "bm_daniel" }
         return info.voices.first(where: { $0.tunable })?.voice ?? info.voices.first?.voice ?? ""
     }
@@ -304,7 +323,9 @@ final class VoiceTuningModel {
 
     /// Loads once; a later call while loaded does nothing (unsaved slider
     /// positions survive a tab switch). Retries after an error.
-    func start() {
+    /// `preferred` is the voice Mortimer speaks with now; the tab opens on it.
+    func start(preferred: String? = nil) {
+        if let preferred { preferredVoice = preferred }
         guard info == nil, loadTask == nil else { return }
         loadTask = Task { [weak self] in
             await self?.reload()
@@ -317,9 +338,10 @@ final class VoiceTuningModel {
             let next = try await service.info()
             state = .loaded(next)
             if selectedVoice.isEmpty || !next.voices.contains(where: { $0.voice == selectedVoice }) {
-                selectedVoice = Self.initialVoice(next)
+                selectedVoice = Self.initialVoice(next, preferred: preferredVoice)
             }
             applySaved()
+            warmIfNeeded()
             notice = next.fileError.map { "Settings file \($0)" }
         } catch {
             let message = (error as? VoiceTuningError)?.message ?? error.localizedDescription
@@ -356,6 +378,29 @@ final class VoiceTuningModel {
         selectedVoice = voice
         notice = nil
         applySaved()
+        warmIfNeeded()
+    }
+
+    /// A designed voice loads only when asked. Ask, then check until its
+    /// sliders are there, so nobody has to connect to Mortimer first.
+    private func warmIfNeeded() {
+        warmTask?.cancel()
+        warmTask = nil
+        guard let row = selectedRow, row.engine == "designed", !row.tunable else { return }
+        let voice = row.voice, service = self.service
+        let pause = UInt64(warmPollSeconds * 1_000_000_000), limit = warmPollLimit
+        warmTask = Task { [weak self] in
+            guard (try? await service.warm(voice: voice)) != nil else { return }
+            for _ in 0..<limit {
+                try? await Task.sleep(nanoseconds: pause)
+                guard !Task.isCancelled, let next = try? await service.info() else { return }
+                guard let self, !Task.isCancelled, self.selectedVoice == voice else { return }
+                guard next.voices.contains(where: { $0.voice == voice && $0.tunable }) else { continue }
+                self.state = .loaded(next)
+                self.applySaved()
+                return
+            }
+        }
     }
 
     /// "Revert": stop, re-read what is saved, and show it.
@@ -384,7 +429,8 @@ final class VoiceTuningModel {
 
     /// Slider callback: a release replays the preview when auto-replay is on.
     func sliderEditingChanged(_ editing: Bool) {
-        if !editing && autoReplay && isTunable { preview() }
+        guard !editing, autoReplay, isTunable else { return }
+        if compareOnRelease, compareInfo != nil { compare(.both) } else { preview() }
     }
 
     // MARK: - Preview
@@ -420,9 +466,55 @@ final class VoiceTuningModel {
         }
     }
 
-    private func startPlayback(_ audio: PreviewAudio, readySeconds: Double, gen: Int) {
+    /// Plays the comparison clip and/or this voice saying the same words, with
+    /// the sliders as they are now. For `.both` this voice is made first, so
+    /// the two follow each other without a wait.
+    func compare(_ mode: CompareMode) {
+        stopPreview()
+        guard let clip = compareInfo else { return }
+        generation += 1
+        let gen = generation, voice = selectedVoice, service = self.service
+        let tune: VoiceSettings? = isTunable ? currentSettings() : nil
+        let started = Date()
+        phase = .synthesizing
+        notice = nil
+        previewTask = Task { [weak self] in
+            do {
+                var queue: [(String, PreviewAudio)] = []
+                if mode != .yours { queue.append((clip.label, try await service.compareClip(voice: voice))) }
+                if mode != .sample {
+                    queue.append(("Your version", try await service.synthesize(text: clip.text, voice: voice, tune: tune)))
+                }
+                guard let self, !Task.isCancelled, gen == self.generation else { return }
+                self.playQueue(queue[...], readySeconds: Date().timeIntervalSince(started), gen: gen)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard let self, gen == self.generation else { return }
+                self.phase = .idle
+                self.notice = (error as? VoiceTuningError)?.message ?? error.localizedDescription
+            }
+        }
+    }
+
+    private func playQueue(_ queue: ArraySlice<(String, PreviewAudio)>, readySeconds: Double, gen: Int) {
+        guard let (label, audio) = queue.first else { return }
+        let rest = queue.dropFirst()
+        nowPlaying = label
+        startPlayback(audio, readySeconds: readySeconds, gen: gen) { [weak self] in
+            guard let self, !rest.isEmpty else { return false }
+            self.playQueue(rest, readySeconds: readySeconds, gen: gen)
+            return true
+        }
+    }
+
+    /// `then` runs when the clip ends and says whether it started another.
+    private func startPlayback(_ audio: PreviewAudio, readySeconds: Double, gen: Int,
+                               then: @escaping @MainActor () -> Bool = { false }) {
         guard audio.pcm.count >= 2, audio.sampleRate > 0 else {
             phase = .idle
+            nowPlaying = nil
+            restoreMic()
             notice = "The speech service sent no audio."
             return
         }
@@ -433,14 +525,16 @@ final class VoiceTuningModel {
         muteMicForPreview()
         do {
             try player.play(wav: WAV.wrap(pcm: audio.pcm, sampleRate: audio.sampleRate)) { [weak self] in
-                guard let self, gen == self.generation else { return }
+                guard let self, gen == self.generation, !then() else { return }
                 self.phase = .idle
+                self.nowPlaying = nil
                 self.restoreMic()
             }
             phase = .playing
         } catch {
             restoreMic()
             phase = .idle
+            nowPlaying = nil
             notice = "Couldn't play the preview: \(error.localizedDescription)"
         }
     }
@@ -452,6 +546,7 @@ final class VoiceTuningModel {
         previewTask = nil
         player.stop()
         phase = .idle
+        nowPlaying = nil
         restoreMic()
     }
 

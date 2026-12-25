@@ -85,6 +85,14 @@ struct TunableVoice: Codable, Equatable, Sendable {
     let note: String?
     var ranges: [String: KnobRange]? = nil
     var notes: [String: String]? = nil
+    /// A clip to hear beside this voice while tuning it, when it has one.
+    var compare: CompareClipInfo? = nil
+}
+
+/// The clip `GET /compare/{voice}` plays, and the words it says.
+struct CompareClipInfo: Codable, Equatable, Sendable {
+    let label: String
+    let text: String
 }
 
 struct BlendInfo: Codable, Equatable, Sendable {
@@ -146,11 +154,15 @@ struct PreviewAudio: Equatable, Sendable {
     let sampleRate: Int
 }
 
-/// The three calls the tab makes. A protocol so tests inject a fake.
+/// The calls the tab makes. A protocol so tests inject a fake.
 protocol VoiceTuningService: Sendable {
     func info() async throws -> VoiceTuningInfo
     func synthesize(text: String, voice: String, tune: VoiceSettings?) async throws -> PreviewAudio
     func save(voice: String, settings: VoiceSettings) async throws
+    /// The comparison clip of a voice that lists one.
+    func compareClip(voice: String) async throws -> PreviewAudio
+    /// Starts loading a designed voice; it loads only when asked.
+    func warm(voice: String) async throws
 }
 
 struct SpeechTuningHTTPClient: VoiceTuningService {
@@ -212,16 +224,35 @@ struct SpeechTuningHTTPClient: VoiceTuningService {
         return PreviewAudio(pcm: data, sampleRate: rate)
     }
 
-    func save(voice: String, settings: VoiceSettings) async throws {
+    func compareClip(voice: String) async throws -> PreviewAudio {
+        let (data, response) = try await send(URLRequest(url: try url("compare", voice: voice)))
+        let rate = response.value(forHTTPHeaderField: "X-Sample-Rate").flatMap { Int($0) }
+            ?? Self.defaultSampleRate
+        return PreviewAudio(pcm: data, sampleRate: rate)
+    }
+
+    func warm(voice: String) async throws {
+        var request = URLRequest(url: baseURL.appending(path: "warm"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["voice": voice])
+        _ = try await send(request)
+    }
+
+    private func url(_ route: String, voice: String) throws -> URL {
         // The voice id goes in one path segment ("designed:jarvis" included;
         // ":" is legal in a path). Encode defensively anyway.
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/")
         let segment = voice.addingPercentEncoding(withAllowedCharacters: allowed) ?? voice
-        guard let url = URL(string: baseURL.absoluteString + "/tuning/" + segment) else {
+        guard let url = URL(string: baseURL.absoluteString + "/\(route)/" + segment) else {
             throw VoiceTuningError.refused(status: 400, message: "bad voice id")
         }
-        var request = URLRequest(url: url)
+        return url
+    }
+
+    func save(voice: String, settings: VoiceSettings) async throws {
+        var request = URLRequest(url: try url("tuning", voice: voice))
         request.httpMethod = "PUT"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(settings)
