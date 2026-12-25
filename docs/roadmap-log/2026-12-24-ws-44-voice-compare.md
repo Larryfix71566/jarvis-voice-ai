@@ -2,7 +2,7 @@
 date: 2026-12-24
 system: claude
 rows: [WS-44]
-prs: []
+prs: [588]
 ---
 
 # WS-44: compare a voice with its sample while tuning it
