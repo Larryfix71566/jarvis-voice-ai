@@ -37,6 +37,7 @@ struct VoiceTab: View {
                     case .loaded:
                         voiceSection
                         previewSection
+                        if let clip = model.compareInfo { compareSection(clip) }
                         if model.blendAvailable {
                             blendSection
                         } else if model.isTunable, model.selectedRow?.engine == "kokoro",
@@ -63,7 +64,7 @@ struct VoiceTab: View {
             let session = client
             model.attachMic(isEnabled: { [weak session] in session?.micEnabled ?? false },
                             setEnabled: { [weak session] on in session?.setMicEnabled(on) })
-            model.start()
+            model.start(preferred: client.voices.first { $0.id == client.currentVoice }?.localVoice)
         }
     }
 
@@ -122,6 +123,43 @@ struct VoiceTab: View {
                 hint("Mute the microphone first, or Mortimer may hear the preview.")
             }
         }
+    }
+
+    /// Hear the sample this voice was modelled on beside the voice itself.
+    private func compareSection(_ clip: CompareClipInfo) -> some View {
+        section("Compare", trailing: "same words, one after the other") {
+            HStack(spacing: 6) {
+                compareButton("Sample", .sample)
+                compareButton("Yours", .yours)
+                compareButton("Both", .both)
+                if model.nowPlaying != nil {
+                    Button("Stop") { model.stopPreview() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                Spacer(minLength: 0)
+            }
+            Text(model.nowPlaying.map { "Playing: \($0)" } ?? "\u{201C}\(clip.text)\u{201D}")
+                .font(.caption2)
+                .foregroundStyle(model.nowPlaying == nil ? AppTheme.textDim : AppTheme.mortimer)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Compare when a slider is released", isOn: $model.compareOnRelease)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .disabled(!model.autoReplay)
+        }
+    }
+
+    private func compareButton(_ title: String, _ mode: CompareMode) -> some View {
+        Button {
+            model.compare(mode)
+        } label: {
+            Label(title, systemImage: "play.fill").lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .accessibilityLabel("Play \(title)")
     }
 
     private var scope: some View {

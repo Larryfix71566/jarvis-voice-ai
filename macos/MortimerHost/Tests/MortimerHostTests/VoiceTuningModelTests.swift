@@ -18,6 +18,21 @@ final class VoiceTuningModelTests: XCTestCase {
         var audio = PreviewAudio(pcm: Data([0x00, 0x10, 0x00, 0xF0]), sampleRate: 24000)
         private(set) var synthCalls: [(text: String, voice: String, tune: VoiceSettings?)] = []
         private(set) var saves: [(voice: String, settings: VoiceSettings)] = []
+        var clip = PreviewAudio(pcm: Data([0x01, 0x00, 0x02, 0x00]), sampleRate: 24000)
+        private(set) var clipCalls: [String] = []
+        private(set) var warmed: [String] = []
+        /// What `info()` answers once a voice was asked to load.
+        var afterWarm: VoiceTuningInfo?
+
+        func compareClip(voice: String) async throws -> PreviewAudio {
+            clipCalls.append(voice)
+            return clip
+        }
+
+        func warm(voice: String) async throws {
+            warmed.append(voice)
+            if let afterWarm { infoValue = afterWarm }
+        }
 
         init(info: VoiceTuningInfo) { infoValue = info }
 
@@ -111,12 +126,12 @@ final class VoiceTuningModelTests: XCTestCase {
     ]
 
     static func jarvisInfo(saved: [String: VoiceSettings] = [:], knobs: [String] = VoiceTuningModelTests.jarvisKnobs,
-                           note: String? = nil) -> VoiceTuningInfo {
+                           note: String? = nil, compare: CompareClipInfo? = nil) -> VoiceTuningInfo {
         let base = info(saved: saved)
         var voices = base.voices.filter { $0.voice != "designed:jarvis" }
         voices.append(TunableVoice(voice: "designed:jarvis", engine: "designed", tunable: true, knobs: knobs,
                                    note: note, ranges: jarvisRanges,
-                                   notes: ["pitch_cents": "Jarvis is normally raised by 100."]))
+                                   notes: ["pitch_cents": "Jarvis is normally raised by 100."], compare: compare))
         return VoiceTuningInfo(saved: saved, defaults: base.defaults, ranges: base.ranges, notes: base.notes,
                                voices: voices, blend: base.blend, file: base.file, fileError: nil)
     }
@@ -141,6 +156,90 @@ final class VoiceTuningModelTests: XCTestCase {
             await Task.yield()
             try? await Task.sleep(nanoseconds: 2_000_000)
         }
+    }
+
+    // MARK: - Compare with a sample
+
+    private static let clipInfo = CompareClipInfo(label: "Movie sample", text: "At your service.")
+
+    func testBothPlaysTheSampleThenThisVoiceSayingTheSameWords() async {
+        let mic = Mic(true)
+        let (model, service, player) = await makeModel(mic: mic, info: Self.jarvisInfo(compare: Self.clipInfo))
+        XCTAssertNil(model.compareInfo, "Daniel has no sample")
+        model.select("designed:jarvis")
+        XCTAssertEqual(model.compareInfo, Self.clipInfo)
+        model.setValue("pitch_cents", 160)
+        model.compare(.both)
+        await settle()
+        XCTAssertEqual(service.clipCalls, ["designed:jarvis"])
+        XCTAssertEqual(service.synthCalls.map(\.text), ["At your service."])
+        XCTAssertEqual(service.synthCalls.first?.tune?.values["pitch_cents"], 160, "unsaved sliders are heard")
+        XCTAssertEqual(player.played, [WAV.wrap(pcm: service.clip.pcm, sampleRate: 24000)])
+        XCTAssertEqual(model.nowPlaying, "Movie sample")
+        XCTAssertFalse(mic.enabled)
+        player.finish?()
+        XCTAssertEqual(player.played.count, 2)
+        XCTAssertEqual(player.played.last, WAV.wrap(pcm: service.audio.pcm, sampleRate: 24000))
+        XCTAssertEqual(model.nowPlaying, "Your version")
+        XCTAssertFalse(mic.enabled, "still muted between the two")
+        player.finish?()
+        XCTAssertNil(model.nowPlaying)
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertTrue(mic.enabled)
+    }
+
+    func testEitherSideAloneAndStopEndsTheComparison() async {
+        let (model, service, player) = await makeModel(info: Self.jarvisInfo(compare: Self.clipInfo))
+        model.select("designed:jarvis")
+        model.compare(.sample)
+        await settle()
+        XCTAssertTrue(service.synthCalls.isEmpty, "the sample alone makes nothing")
+        model.compare(.yours)
+        await settle()
+        XCTAssertEqual(service.clipCalls.count, 1)
+        XCTAssertEqual(model.nowPlaying, "Your version")
+        model.compare(.both)
+        await settle()
+        model.stopPreview()
+        XCTAssertNil(model.nowPlaying)
+        XCTAssertNil(player.finish, "nothing follows after Stop")
+    }
+
+    func testAReleasedSliderComparesOnlyWhenAskedTo() async {
+        let (model, service, _) = await makeModel(info: Self.jarvisInfo(compare: Self.clipInfo))
+        model.select("designed:jarvis")
+        model.sliderEditingChanged(false)
+        await settle()
+        XCTAssertEqual(service.synthCalls.last?.text, VoiceTuningModel.defaultPreviewText)
+        model.compareOnRelease = true
+        model.sliderEditingChanged(false)
+        await settle()
+        XCTAssertEqual(service.synthCalls.last?.text, "At your service.")
+        model.select("bm_daniel")
+        model.sliderEditingChanged(false)
+        await settle()
+        XCTAssertEqual(service.synthCalls.last?.text, VoiceTuningModel.defaultPreviewText, "no sample: the usual preview")
+    }
+
+    // MARK: - A designed voice loads when chosen
+
+    func testChoosingAVoiceThatIsNotLoadedLoadsItAndShowsItsSliders() async {
+        let (model, service, _) = await makeModel()
+        XCTAssertTrue(service.warmed.isEmpty, "Daniel needs no loading")
+        model.warmPollSeconds = 0.001
+        service.afterWarm = Self.jarvisInfo()
+        model.select("designed:jarvis")
+        XCTAssertFalse(model.isTunable)
+        await settle()
+        XCTAssertEqual(service.warmed, ["designed:jarvis"])
+        XCTAssertTrue(model.isTunable)
+        XCTAssertEqual(model.value("pitch_cents"), 100)
+    }
+
+    func testOpensOnTheVoiceInUse() {
+        XCTAssertEqual(VoiceTuningModel.initialVoice(Self.jarvisInfo(), preferred: "designed:jarvis"), "designed:jarvis")
+        XCTAssertEqual(VoiceTuningModel.initialVoice(Self.jarvisInfo(), preferred: "gone"), "bm_daniel")
+        XCTAssertEqual(VoiceTuningModel.initialVoice(Self.jarvisInfo()), "bm_daniel")
     }
 
     // MARK: - Loading and changed count

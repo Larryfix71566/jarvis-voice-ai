@@ -56,6 +56,7 @@ additions to this service (`tuning.py`); the bot is not involved.
 | Route | Result |
 |---|---|
 | `GET /tuning` | saved settings, `defaults`, slider `ranges`, `notes`, each voice's `knobs`, and the Kokoro voices `blend` can use. A designed voice's row also carries its own `ranges` (each with a `group`: delivery, tone, advanced) and `notes`, and a `note` when something needs saying |
+| `GET /compare/{voice}` | a designed voice's comparison clip as raw PCM, for the Voice tab's Compare section; 404 when it has none, 403 with an `Origin` header |
 | `PUT /tuning/{voice}` | replaces one voice's settings and saves them; 403 if the request carries an `Origin` header, 400 for an unknown voice or a bad value |
 | `POST /synthesize` `"tune": {...}` | optional; overrides the saved settings for that request only |
 | `POST /synthesize` `"preview": true` | optional; marks a tab preview. Kokoro ignores it. For a designed voice the take is seeded (seed 1, so every replay is the same take; the worker is reseeded at random afterwards, so live speech stays varied), the clip is sent whole, and live speech wins: a preview is refused while Mortimer speaks with that voice and is stopped by a live sentence or a newer preview, each as `503` with `state: "busy"` |
@@ -92,6 +93,21 @@ The EQ, pitch and gain run in numpy on each streamed chunk with state carried
 across chunks; they run only when one of them is non-zero.
 
 ### Designed voices (Jarvis)
+
+A designed voice may carry a clip to compare it with while tuning. Put a 16-bit
+mono 24000 Hz WAV of at most 30 s in its folder and name it in `voice.json`:
+
+```json
+"compare": {"audio": "compare.wav", "text": "What the clip says.", "label": "Movie sample"}
+```
+
+The Voice tab then plays the clip, this voice saying the same words with the
+sliders as they are, or both. The clip is only played; it never reaches a model.
+A bad clip is left out with a warning and the voice still works. Keep such clips
+out of git like every other voice file.
+
+The Voice tab opens on the voice Mortimer is using and loads a designed voice
+itself when it is chosen.
 
 A designed voice is tunable once it is `ready` (before that its row says it is
 loading; press Revert in the tab to look again). Values are absolute and their

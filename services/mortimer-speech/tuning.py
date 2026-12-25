@@ -46,7 +46,7 @@ MAX_BLEND = 3
 DESIGNED_PREFIX = "designed:"
 DESIGNED_NOTE = "This designed voice isn't adjustable with this speech service"
 DESIGNED_LOADING_NOTE = ("This voice is still loading ({state}); its sliders appear once it "
-                         "is ready. Press Revert to check again.")
+                         "is ready.")
 HELPER_TOO_OLD = ("Pace, pitch and pitch smoothing need the rebuilt pitch helper: run "
                   "setup.sh --pitch-helper, then restart the speech service.")
 SAVED_FAILED = ("Mortimer couldn't speak with the settings saved for this voice, so he used "

@@ -789,3 +789,73 @@ def test_model_defaults_are_unknown_rather_than_wrong():
     assert tn.model_defaults(broken) is None
     found = tn.model_defaults(FakeModel())
     assert found == {"expressiveness": 0.9, "top_p": 1.0, "top_k": 50, "repetition_penalty": 1.5}
+
+
+# ------------------------------------------------- a clip to compare with
+
+
+def _voice_folder(tmp_path, compare, rate=24000, seconds=1, channels=1):
+    import hashlib
+    import json
+    import wave
+
+    folder = tmp_path / "designed" / "jarvis"
+    folder.mkdir(parents=True)
+    (folder / "reference.wav").write_bytes(b"reference")
+    pcm = bytes(range(256)) * (2 * rate * seconds * channels // 256 + 1)
+    pcm = pcm[:2 * rate * seconds * channels]
+    with wave.open(str(folder / "compare.wav"), "wb") as clip:
+        clip.setnchannels(channels)
+        clip.setsampwidth(2)
+        clip.setframerate(rate)
+        clip.writeframes(pcm)
+    (folder / "voice.json").write_text(json.dumps({
+        "voice": "designed:jarvis", "model": "fake/model", "ref_audio": "reference.wav",
+        "ref_text": "hello", "reference_sha256": hashlib.sha256(b"reference").hexdigest(),
+        "compare": compare}))
+    return ms.discover_designed_voices(tmp_path / "designed"), pcm
+
+
+GOOD_CLIP = {"audio": "compare.wav", "text": "At your service.", "label": "Movie sample"}
+
+
+async def test_the_comparison_clip_is_listed_and_played_but_never_reaches_the_model(tmp_path):
+    voices, pcm = _voice_folder(tmp_path, GOOD_CLIP)
+    model, loaded = FakeModel(), []
+    designed = ms.DesignedVoiceEngine(voices, load_model=lambda _: model,
+                                      load_reference=lambda path: loaded.append(path) or "ref")
+    engine = ms.CombinedEngine(Daniel(), designed)
+    server = TestServer(ms.make_app(engine, tuning_store=tn.TuningStore(tmp_path / "tuning.json")))
+    client = TestClient(server)
+    await client.start_server()
+    try:
+        body = await (await client.get("/tuning")).json()
+        rows = {row["voice"]: row for row in body["voices"]}
+        # Listed before the voice has loaded, too.
+        assert rows["designed:jarvis"]["compare"] == {"label": "Movie sample", "text": "At your service."}
+        assert all("compare" not in row for name, row in rows.items() if name != "designed:jarvis")
+        reply = await client.get("/compare/designed:jarvis")
+        assert reply.status == 200 and reply.headers["X-Sample-Rate"] == "24000"
+        assert await reply.read() == pcm
+        assert (await client.get("/compare/designed:jarvis", headers={"Origin": "http://x"})).status == 403
+        assert (await client.get("/compare/nobody")).status == 404
+        designed.warm("designed:jarvis")
+        await until(lambda: designed.states()["designed:jarvis"] == "ready")
+        assert [Path(path).name for path in loaded] == ["reference.wav"]
+    finally:
+        await client.close()
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("compare,shape", [
+    ({**GOOD_CLIP, "audio": "../compare.wav"}, {}),
+    ({**GOOD_CLIP, "audio": "missing.wav"}, {}),
+    ({**GOOD_CLIP, "text": " "}, {}),
+    ("compare.wav", {}),
+    (GOOD_CLIP, {"rate": 16000}),
+    (GOOD_CLIP, {"channels": 2}),
+    (GOOD_CLIP, {"seconds": 31}),
+])
+def test_a_bad_comparison_clip_never_costs_the_voice(tmp_path, compare, shape):
+    voices, _ = _voice_folder(tmp_path, compare, **shape)
+    assert voices["designed:jarvis"].compare is None
