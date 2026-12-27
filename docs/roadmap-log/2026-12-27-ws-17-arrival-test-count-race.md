@@ -2,7 +2,7 @@
 date: 2026-12-27
 system: claude
 rows: [WS-17]
-prs: []
+prs: [592]
 ---
 
 # WS-17: one current-request test counted frames a step too early
