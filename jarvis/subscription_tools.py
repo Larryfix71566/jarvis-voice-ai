@@ -171,6 +171,45 @@ def claude_tool_runtime_identity() -> dict[str, str]:
         raise SubscriptionCapabilityError("Claude native tool identity could not be checked") from exc
 
 
+# 2026-12-27 (WS-40, closure plan 10.9 package 1): the last identity that
+# passed, with the file state it was read from. Checking it starts
+# `claude --version` and hashes the binary, which ran on every voice turn.
+_identity_cache: tuple[tuple, dict[str, str]] | None = None
+
+
+def _runtime_file_state() -> tuple | None:
+    """The resolved CLI and what changes when its file does; None if unreadable."""
+    selected = shutil.which(provider_command("claude"))
+    if not selected:
+        return None
+    try:
+        path = Path(selected).resolve()
+        info = path.stat()
+    except OSError:
+        return None
+    # The change time catches a rewrite that restores the modification time.
+    return (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _request_runtime_identity() -> dict[str, str]:
+    """claude_tool_runtime_identity, checked again only when the file changes.
+
+    For request validation only: the receipt scripts call the check itself, so
+    their before-and-after comparisons always read the binary.
+    """
+    global _identity_cache
+    state = _runtime_file_state()
+    cached = _identity_cache
+    if state is not None and cached is not None and cached[0] == state:
+        return dict(cached[1])
+    identity = claude_tool_runtime_identity()  # A refusal raises, so it is never kept.
+    # A file replaced during the check no longer has this state, so it is checked
+    # again; a link moved during it could move back, so the paths must agree.
+    if state is not None and identity["path"] == state[0]:
+        _identity_cache = (state, dict(identity))
+    return identity
+
+
 _logger = logging.getLogger(__name__)
 
 # 2026-11-23 (WS-40): every native tool request needs a receipt for its EXACT
@@ -306,7 +345,7 @@ def _validate_native_receipt(model: str, names: list[str], tools: Any = (), *,
         raise SubscriptionCapabilityError("native tool capability acceptance receipt is required")
     try:
         candidates = _receipt_candidates(Path(path))
-        identity = claude_tool_runtime_identity()
+        identity = _request_runtime_identity()
         for candidate in candidates:
             if candidate.stat().st_size > MAX_RECEIPT_BYTES:
                 continue
