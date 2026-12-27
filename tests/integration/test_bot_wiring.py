@@ -1065,12 +1065,21 @@ async def test_client_disconnect_ends_task_and_folds_memory(monkeypatch, tmp_pat
                  "voices": [{"id": "rachel", "label": "Rachel",
                              "local_voice": "af_rachel"}]},
     )
-    monkeypatch.setattr(
-        bp, "build_pipeline",
-        lambda transport, runtime: (
-            FakePipeline([]), FakeLLM("k", "u", "m"), FakeAggregators(), FakePusher()
-        ),
-    )
+    # WS-42: the session starts the routing CLI it will also stop.
+    prestart = []
+
+    class FakePrestart:
+        def start(self):
+            prestart.append("start")
+
+        async def aclose(self):
+            prestart.append("aclose")
+
+    def fake_build_pipeline(transport, runtime):
+        runtime.decision_prestart = FakePrestart()
+        return FakePipeline([]), FakeLLM("k", "u", "m"), FakeAggregators(), FakePusher()
+
+    monkeypatch.setattr(bp, "build_pipeline", fake_build_pipeline)
     monkeypatch.setattr(bp, "PipelineTask", FakeTask)
     monkeypatch.setattr(bp, "PipelineRunner", FakeRunner)
     monkeypatch.setattr(bp, "RemindersWatcher", FakeWatcher)
@@ -1106,6 +1115,7 @@ async def test_client_disconnect_ends_task_and_folds_memory(monkeypatch, tmp_pat
     assert watcher_stopped, "RemindersWatcher was not stopped (leaks per connection)"
     assert memory_watcher_stopped, "MemorySweepWatcher was not stopped (leaks per connection)"
     assert registry_stopped, "skill registry was not stopped"
+    assert prestart == ["start", "aclose"], "the waiting routing CLI outlived the session"
 
 
 @pytest.mark.asyncio

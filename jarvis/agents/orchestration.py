@@ -40,10 +40,12 @@ from jarvis.model_execution import (
     ModelExecutionRequest,
     execute_chat,
 )
-from jarvis.model_routing import ModelRouteError, resolve_model_route
+from jarvis.model_routing import ModelRouteError, make_route_client, resolve_model_route
 from jarvis.privacy_policy import DataPolicy, strictest
 from jarvis.provider_access import ProviderAccessError
-from jarvis.subscription import SubscriptionRuntimeError
+from jarvis.subscription import (
+    ClaudeTextPrestart, SubscriptionRuntimeError, SubscriptionTextClient,
+)
 from jarvis.toolresult import failure_class_for, failure_tag
 from jarvis.usage_ledger import record_execution_result
 from jarvis.voice_sources import ClassifiedText, text_policy
@@ -52,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 ORCHESTRATOR_ENABLED_ENV = "JARVIS_ORCHESTRATOR_ENABLED"
 FAST_PATH_ENV = "JARVIS_ORCHESTRATOR_FAST_PATH"
+PRESTART_ENV = "JARVIS_ORCHESTRATOR_PRESTART_ENABLED"
 WORKLOAD = "orchestration"
 MAX_STEPS = 4
 TASK_MAX_CHARS = 2000
@@ -66,6 +69,7 @@ TAIL_TOOL_CHARS = 4000
 TAIL_TOTAL_CHARS = 12000
 
 _TRUTHY = frozenset({"1", "true", "yes"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 _STEP_KEYS = frozenset({"agent_name", "task", "model_profile", "continuation", "findings_path"})
 _TOP_KEYS = frozenset({"steps", "ask_user"})
 _FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*")
@@ -96,6 +100,17 @@ def fast_path_enabled(environ: Mapping[str, str] | None = None) -> bool:
     if not orchestrator_enabled(env):
         return False
     return str(env.get(FAST_PATH_ENV, "")).strip().lower() in _TRUTHY
+
+
+def prestart_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """WS-42 (closure plan §10.9 package 3): keep one routing CLI started.
+
+    On with the orchestrator unless JARVIS_ORCHESTRATOR_PRESTART_ENABLED is
+    "0", "false", "no" or "off". Means nothing with the orchestrator off.
+    """
+    env = os.environ if environ is None else environ
+    return (orchestrator_enabled(env)
+            and str(env.get(PRESTART_ENV, "")).strip().lower() not in _FALSY)
 
 
 @dataclass(frozen=True)
@@ -333,6 +348,45 @@ def _classify_exception(exc: BaseException) -> DecisionError:
     return DecisionError("orchestrator_runtime_error", detail=_detail(type(exc).__name__))
 
 
+class DecisionPrestart:
+    """One Claude CLI kept started for this session's next routing decision.
+
+    The route is resolved and its client built by the ordinary code both here
+    and at the decision, so every gate and refusal still applies then. A route
+    that is not the Claude text one gets its ordinary client and no pre-start.
+    """
+
+    def __init__(self) -> None:
+        self._cli = ClaudeTextPrestart()
+        self._started = False
+
+    def start(self) -> None:
+        """Called by the session that will also close this. Until then nothing
+        is launched, so building a pipeline alone starts no CLI."""
+        self._started = True
+        self.ready()
+
+    def ready(self) -> None:
+        """Have a CLI waiting soon. Never raises; the decision can start its own."""
+        if not self._started:
+            return
+        try:
+            resolved = resolve_model_route(WORKLOAD)
+            if type(make_route_client(resolved)) is SubscriptionTextClient:
+                self._cli.schedule(resolved.model)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("hand_off_prestart_unavailable error=%s", type(exc).__name__)
+
+    def client(self, resolved: Any) -> Any:
+        client = make_route_client(resolved, timeout=DECISION_TIMEOUT_S)
+        if type(client) is SubscriptionTextClient:
+            client.chat.completions.prestart = self._cli
+        return client
+
+    async def aclose(self) -> None:
+        await self._cli.aclose()
+
+
 async def decide_route(
     *,
     system_prompt: str,
@@ -463,6 +517,7 @@ def build_hand_off_tool(
     context_policy: Callable[[], DataPolicy] | None = None,
     session_id: str | None = None,
     decide: Callable[..., Awaitable[Decision]] = decide_route,
+    prestart: DecisionPrestart | None = None,
 ) -> tuple[dict, Callable[[dict], Awaitable[Any]]]:
     """Return (openai_tool_schema, async_handler) for hand_off.
 
@@ -525,18 +580,21 @@ def build_hand_off_tool(
         decision: Decision | None = None
         attempts = 0
         error: DecisionError | None = None
+        options = {} if prestart is None else {"client_factory": prestart.client}
         while attempts < MAX_ATTEMPTS:
             attempts += 1
             try:
                 decision = await decide(
                     system_prompt=system_prompt, transcript=transcript, note=note,
                     tail=tail, data_policy=policy, agent_names=names,
-                    session_id=session_id,
+                    session_id=session_id, **options,
                 )
                 error = None
                 break
             except asyncio.CancelledError:
                 logger.info("hand_off_cancelled_before_dispatch attempts=%d", attempts)
+                if prestart is not None:
+                    prestart.ready()
                 raise
             except DecisionError as exc:
                 error = exc
@@ -546,6 +604,8 @@ def build_hand_off_tool(
                 error = _classify_exception(exc)
                 if not error.retryable:
                     break
+        if prestart is not None:
+            prestart.ready()  # For the next decision; this one used the last.
         if decision is None:
             assert error is not None
             logger.info("hand_off_failed reason=%s detail=%s attempts=%d ms=%d",

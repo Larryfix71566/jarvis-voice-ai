@@ -84,6 +84,22 @@ async def test_flag_on_hand_off_runs_a_step_through_the_registered_handler(
     assert str(delivered[0]).startswith("done\n[routed by claude-fable-5-2: scheduler]")
 
 
+@pytest.mark.parametrize("orchestrator,prestart,kept", [
+    (None, None, False), (None, "1", False), ("1", None, True), ("1", "0", False)])
+def test_building_the_pipeline_prepares_but_never_starts_the_waiting_cli(
+        runtime, fakes, monkeypatch, orchestrator, prestart, kept):
+    from jarvis.agents import orchestration as orch
+
+    for name, value in ((orch.ORCHESTRATOR_ENABLED_ENV, orchestrator), (orch.PRESTART_ENV, prestart)):
+        monkeypatch.delenv(name, raising=False)
+        if value is not None:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(orch.ClaudeTextPrestart, "schedule",
+                        lambda *_a: pytest.fail("a CLI was started without a session"))
+    build_pipeline(FakeTransport(), runtime)
+    assert (getattr(runtime, "decision_prestart", None) is not None) is kept
+
+
 # --- WS-42 fast path (JARVIS_ORCHESTRATOR_FAST_PATH) -------------------------
 
 class _Params:
