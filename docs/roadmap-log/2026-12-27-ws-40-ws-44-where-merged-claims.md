@@ -2,7 +2,7 @@
 date: 2026-12-27
 system: claude
 rows: [WS-40, WS-44]
-prs: []
+prs: [594]
 ---
 
 # WS-40 and WS-44: Where lines name two merged claims by PR, not by branch
