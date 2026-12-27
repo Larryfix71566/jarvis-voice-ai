@@ -329,6 +329,7 @@ async def test_actual_tool_result_assistant_upstream_round_keeps_original_reques
     owner = ForegroundRequests(transport, "synthetic-session", "synthetic-generation")
     ready, first_entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     second_done, new_inference, first_result = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    second_flush = asyncio.Event()
     interrupted, bot_speaking = asyncio.Event(), asyncio.Event()
     observed = []
 
@@ -370,6 +371,8 @@ async def test_actual_tool_result_assistant_upstream_round_keeps_original_reques
                     await self.run_function_calls([FunctionCallFromLLM(
                         function_name="second_round", tool_call_id="real-second-round",
                         arguments={}, context=frame.context)])
+                else:
+                    second_flush.set()
             await self.push_frame(LLMFullResponseEndFrame())
 
     async def first_handler(_arguments):
@@ -448,7 +451,16 @@ async def test_actual_tool_result_assistant_upstream_round_keeps_original_reques
         expected = owner.current if mode == "interrupted-deferred" else original
         assert upstream and upstream[0] == expected, "The actual continuation keeps its request; abandoned deferred ownership cannot suppress the next request."
         if mode == "interrupted-deferred":
-            assert len(upstream) == 1, "Interruption abandons the original deferred SDK flush."
+            # The second tool's own result is flushed upstream too. Reading the
+            # count as soon as the second tool has run races that flush: Python
+            # 3.11 sees two frames there and 3.12 sees one. Wait for it, then
+            # count. An original flush that was not abandoned would be a third
+            # frame, bound to the original request.
+            await asyncio.wait_for(second_flush.wait(), timeout=5)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            upstream = [binding for direction, binding in observed if direction == FrameDirection.UPSTREAM]
+            assert upstream == [expected, expected], "Interruption abandons the original deferred SDK flush."
         display = next(m["display"] for m in transport.messages if m["type"] == "display")
         assert display.get("origin_request_id") == expected.request_id
     finally:
