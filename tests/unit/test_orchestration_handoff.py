@@ -228,6 +228,47 @@ def test_render_tail_survives_junk():
     assert O.render_tail([None, 3, {"role": "user"}]) == ""
 
 
+async def pasted(text):
+    """The context message the real read_clipboard tool makes from `text`."""
+    from jarvis.bot.handoff_tools import build_read_clipboard_tool
+
+    messages = []
+
+    async def inject(content):
+        messages.append({"role": "user", "content": content})
+
+    _, read = build_read_clipboard_tool(
+        lambda: {"ok": True, "text": text, "chars": len(text)}, inject, lambda _card: None)
+    assert (await read({})).startswith("Got ")
+    return messages[0]
+
+
+async def test_pasted_output_keeps_its_end_and_says_what_was_cut():
+    output = "START\n" + "Collecting package\n" * 1000 + "ERROR: disk full"
+    line = O.render_tail([await pasted(output)])
+    assert line.startswith("PASTED: START Collecting") and line.endswith("ERROR: disk full")
+    head, _, rest = line.removeprefix("PASTED: ").partition(" [")
+    cut, _, end = rest.partition(" characters cut here] ")
+    assert len(head) == O.PASTED_HEAD_CHARS and len(head) + len(end) == O.TAIL_TOOL_CHARS
+    assert len(head) + int(cut) + len(end) == len(" ".join(output.split()))
+    assert "\n" not in line
+
+
+async def test_short_pasted_output_is_whole():
+    assert O.render_tail([await pasted("exit 1\nno such file")]) == "PASTED: exit 1 no such file"
+    exact = "x" * O.TAIL_TOOL_CHARS
+    assert O.render_tail([await pasted(exact)]) == "PASTED: " + exact
+
+
+async def test_a_model_named_in_pasted_output_is_not_the_users_request():
+    tail = O.render_tail([await pasted("started with claude-opus-5-5"),
+                          {"role": "user", "content": "I copied it"}])
+    client = StubClient(decision_json([one_step(model_profile="claude-opus-5-5")]))
+    with pytest.raises(O.DecisionError) as err:
+        await decide(client, tail=tail)
+    assert err.value.detail == "model_profile_not_named"
+
+
 # --- decide_route ----------------------------------------------------------
 
 async def test_decide_route_sends_a_text_only_request_with_the_voice_policy(monkeypatch):
