@@ -48,6 +48,9 @@ PROTOCOL = "claude-stream-json-mortimer-mcp-v2"
 # 2.1.291 evidence: docs/acceptance/command-console/receipts/ws17-claude-291-native-contract-2026-10-21.json
 CLAUDE_NATIVE_VERSIONS = frozenset({"2.1.290 (Claude Code)", "2.1.291 (Claude Code)"})
 MAX_TOOL_CALLS = 32
+# 2026-12-27 (WS-40): bare tool names tolerated per native session; see
+# _ClaudeNativeSession._misnamed_condition.
+MAX_MISNAMED_CALLS = 2
 MAX_RESULT_CHARACTERS = 1_000_000  # Same content limit as ModelContextMessage.
 MAX_RESULT_FRAME_BYTES = 6 * MAX_RESULT_CHARACTERS + 128
 MAX_NATIVE_FRAME_BYTES = MAX_RESULT_FRAME_BYTES + 65_536
@@ -402,6 +405,10 @@ class _ClaudeNativeSession:
         self.effort = effort
         self.round_text: list[str] = []
         self.streaming_round = False
+        # Calls the model wrote without the gateway prefix, by id, until the CLI
+        # reports its own "no such tool" error for them.
+        self.misnamed: set[str] = set()
+        self.misnamed_count = 0
         self.bound = False
         self.launched_at: float | None = None
         self.system_written: str | None = None
@@ -574,6 +581,38 @@ class _ClaudeNativeSession:
                     and inner.get("type") not in {"message_delta", "message_stop"})
         return False
 
+    def _misnamed_condition(self, call_id: Any, staged: list[_Pending]) -> str | None:
+        """First refusal for an advertised tool called by its bare name, or None.
+
+        2026-12-27: Opus sometimes writes ``delegate_task`` for
+        ``mcp__mortimer__delegate_task``. The CLI has no tool of that name: it
+        answers the model with an error, never contacts the gateway, and the
+        model can try again. None means only "leave it to the CLI". The call is
+        never staged, published or run, and it still uses up the call budget.
+        """
+        if not isinstance(call_id, str) or not call_id:
+            return "bad_id"
+        if call_id in self.seen_ids or any(item.call_id == call_id for item in staged):
+            return "repeated_id"
+        if self.call_count + len(staged) >= self.max_tool_calls:
+            return "call_cap"
+        if self.misnamed_count >= MAX_MISNAMED_CALLS:
+            return "unknown_tool"
+        return None
+
+    def _settle_misnamed(self, event: dict[str, Any]) -> None:
+        """Require the CLI's own error for every bare-name call left to it."""
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if (not isinstance(block, dict) or block.get("type") != "tool_result"
+                    or not isinstance(block.get("tool_use_id"), str)
+                    or block["tool_use_id"] not in self.misnamed):
+                continue
+            if block.get("is_error") is not True:
+                raise SubscriptionCapabilityError("native runtime answered a tool Mortimer did not run")
+            self.misnamed.discard(block["tool_use_id"])
+
     def _refusal_condition(self, native_name: Any, name: str, call_id: Any, arguments: Any,
                            staged: list[_Pending], message_id: Any) -> str | None:
         """Name the first refusal that applies to one tool_use block, or None."""
@@ -701,9 +740,13 @@ class _ClaudeNativeSession:
                             prefix = f"mcp__{_GATEWAY_NAME}__"
                             name = native_name.removeprefix(prefix)
                             arguments = block.get("input")
-                            condition = self._refusal_condition(
-                                native_name, name, call_id, arguments, staged, message_id)
-                            if condition is None:
+                            misnamed = native_name in self.schemas
+                            if misnamed:
+                                condition = self._misnamed_condition(call_id, staged)
+                            else:
+                                condition = self._refusal_condition(
+                                    native_name, name, call_id, arguments, staged, message_id)
+                            if condition is None and not misnamed:
                                 try:
                                     from jsonschema import Draft202012Validator
                                     Draft202012Validator(self.schemas[name]).validate(arguments)
@@ -716,6 +759,13 @@ class _ClaudeNativeSession:
                                 _logger.warning("native_tool_refused condition=%s tool=%s",
                                                 condition, name if name in self.schemas else "unknown")
                                 raise SubscriptionCapabilityError("native runtime requested an unapproved or excessive tool")
+                            if misnamed:
+                                self.call_count += 1
+                                self.misnamed_count += 1
+                                self.seen_ids.add(call_id)
+                                self.misnamed.add(call_id)
+                                _logger.warning("native_tool_misnamed tool=%s", name)
+                                continue
                             staged.append(_Pending(call_id, name, copy.deepcopy(arguments),
                                                    asyncio.get_running_loop().create_future(), self.task_id))
                     if staged:
@@ -733,9 +783,12 @@ class _ClaudeNativeSession:
                                 self.pending[pending.call_id] = pending
                                 self.unpublished.append(pending)
                             self.batch_message_id = message_id
+                elif event.get("type") == "user":
+                    self._settle_misnamed(event)
                 elif event.get("type") == "result":
                     if (event.get("is_error") is not False or event.get("subtype") != "success"
-                            or self.pending or self.deferred or any(not item.hook_done for item in self.completed.values())):
+                            or self.pending or self.deferred or self.misnamed
+                            or any(not item.hook_done for item in self.completed.values())):
                         raise SubscriptionRuntimeError("native runtime did not finish successfully")
                     result = event.get("result")
                     if not isinstance(result, str) or not result.strip():
@@ -763,7 +816,7 @@ class _ClaudeNativeSession:
                             and isinstance(delta.get("text"), str) and delta["text"]):
                         self.round_text.append(delta["text"])
                         await self.queue.put(_TextDelta(delta["text"]))
-                elif event.get("type") not in {"system", "user", "stream_event", "rate_limit_event"}:
+                elif event.get("type") not in {"system", "stream_event", "rate_limit_event"}:
                     raise SubscriptionRuntimeError("native runtime returned an unsupported event")
             await self._flush_batch()
             raise SubscriptionRuntimeError("native stream ended without a terminal result")
