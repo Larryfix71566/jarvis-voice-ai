@@ -45,6 +45,18 @@ if os.environ.get("RUN_LIVE") != "1":
     os.environ["JARVIS_COSTS_DB"] = os.path.join(
         tempfile.mkdtemp(prefix="mortimer-test-"), "costs.db")
 
+# Test isolation for the reminder notifier (WS-05, claim #547). Importing
+# jarvis.admin.server starts a daemon thread that polls reminders every 30
+# seconds for the rest of the process, in whatever database JARVIS_DB_PATH
+# names at that moment: another test's temporary path, or the checkout's real
+# data/jarvis.db when none is set. It created a file that
+# test_storage_context.py asserts is absent. Set before collection because
+# the thread starts at import. Assigned, so an enabled value in the shell does
+# not win. Tests of the notifier build their own and are not affected; live
+# runs keep the caller's setting.
+if os.environ.get("RUN_LIVE") != "1":
+    os.environ["JARVIS_REMINDER_NOTIFICATIONS_ENABLED"] = "false"
+
 # Select verified bundled tokenizer bytes before any Pipecat imports can
 # invoke its network downloader. Live runs keep their explicit resource setup.
 if os.environ.get("RUN_LIVE") != "1":
