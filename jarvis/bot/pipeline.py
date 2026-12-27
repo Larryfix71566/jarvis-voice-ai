@@ -98,6 +98,7 @@ from jarvis.bot.weather_intent import (WeatherIntent, accepted_weather_intent, a
     current_weather_intent)
 from jarvis.bot.device_location import DeviceLocation, resolve_location, summarize_location
 from jarvis import ambient_weather
+from jarvis.bitcoin import delivery as bitcoin
 from jarvis.bot.console_actions import build_console_action_tool, _disclosed_inventory
 from jarvis.bot.console_protocol import (
     ALLOWED_ACTIONS,
@@ -357,6 +358,22 @@ class ForegroundRequests:
         self.input_overflow = False
         self.input_identity = (timestamp, user_id)
 
+    async def begin_host_answer(self, identity: tuple[str, str] | None) -> ForegroundRequest | None:
+        """The request for a turn the host answers without a model.
+
+        No context frame follows such a turn, so ``before_push`` never makes
+        one, and the app would file the answer's card instead of opening it.
+        ``identity`` is a typed turn's; a spoken turn's is already here.
+        """
+        identity = identity or self.input_identity
+        if identity is None:
+            return None
+        self.sequence += 1
+        request = ForegroundRequest(str(uuid.uuid4()), self.sequence, *identity)
+        self.current = request
+        await self.announce(request, "started")
+        return request
+
     async def before_push(self, source, frame) -> None:
         if isinstance(frame, UserStartedSpeakingFrame):
             if source is self.user_aggregator:
@@ -595,7 +612,8 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
         await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
         return tag.startswith("typed:")  # An approval must remain pending.
     model_request = getattr(runtime, "model_request", None)
-    if tag.startswith("typed:") and model_request is not None and await model_request(text):
+    if (tag.startswith("typed:") and model_request is not None
+            and await model_request(text, (f"{time.time():.6f}", tag))):
         _log_transcript("USER:", text)
         await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
         return True
@@ -886,7 +904,9 @@ class Runtime:
     weather_context: Any = field(default_factory=WeatherContextMinimizer)
     voice_sources: Any = field(default_factory=VoiceSources)
     # Awaited with a finished user turn; True when the host answered it as a
-    # request to change or name the voice model (jarvis/bot/voice_model.py).
+    # request to change or name the voice model (jarvis/bot/voice_model.py) or
+    # for the Bitcoin chart (jarvis/bitcoin/delivery.py). A typed turn also
+    # passes its input identity.
     model_request: Any = None
     foreground_requests: Any = None
     # Where hearing, thinking and voice run for this session (the app's
@@ -1665,7 +1685,8 @@ def build_pipeline(
     brief_session: dict[str, Any] = {"peer": None, "open": False}
     brief_jobs = BriefJobs()
     runtime.brief_jobs = brief_jobs
-    if brief_on and client_messages is not None:
+    # The Bitcoin chart goes by the same facts, with or without the brief.
+    if (brief_on or bitcoin.snapshot_dir() is not None) and client_messages is not None:
         @transport.event_handler("on_client_connected")
         async def _brief_on_connected(_transport: Any, websocket: Any) -> None:
             client = getattr(websocket, "client", None)
@@ -2274,8 +2295,19 @@ def build_pipeline(
     model_switcher = VoiceModelSwitcher(
         llm, context=lambda: runtime.voice_sources.context, changed=model_changed)
 
-    async def answer_model_request(text: str) -> bool:
+    async def answer_model_request(text: str, identity: tuple[str, str] | None = None) -> bool:
+        async def send_bitcoin(payload: dict) -> None:
+            request = await runtime.foreground_requests.begin_host_answer(identity)
+            token = _foreground_request.set(request)
+            try:
+                await _brief_send(payload)
+            finally:
+                _foreground_request.reset(token)
+
         reply = await model_switcher.answer(text)
+        if reply is None:
+            # The brief's rule: this Mac's own app, while it is connected.
+            reply = await bitcoin.answer(text, eligible=_brief_eligible, send=send_bitcoin)
         if reply is None:
             return False
         await pusher.push(TTSSpeakFrame(reply, append_to_context=False))
