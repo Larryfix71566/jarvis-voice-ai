@@ -653,6 +653,26 @@ async def test_retry_guard_still_refuses_through_hand_off():
     assert agent.tasks == [task]
 
 
+@pytest.mark.parametrize("others", [(), (O.Step("librarian", "find the note about the car"),)])
+async def test_retry_guard_advice_names_what_the_voice_model_can_do(others):
+    """Its last sentence is about delegate_task's arguments; hand_off has none of them."""
+    task = "investigate why the weather chip went stale yesterday evening"
+    agents = {"developer": ScriptedAgent("developer", ["FAILED: could not read the log", "second"]),
+              "librarian": ScriptedAgent("librarian", ["found it", "found it"])}
+    handler = _real_tool(agents, O.Decision((O.Step("developer", task), *others), "", "m"))
+    await handler({})
+    refused = await handler({})
+    assert "REFUSED: this delegation was blocked by a safety guard" in refused
+    assert "call hand_off again" in refused
+    assert "continuation" not in refused and "in the task" not in refused
+
+
+async def test_only_a_refusal_is_reworded():
+    said = "The log says: include it in the task and set continuation to true; that is not a retry."
+    _, handler, _ = _tool(Recorder({"developer": said}), O.Decision((O.Step("developer", "a"),), "", "m"))
+    assert (await handler({})).startswith(said)
+
+
 async def test_unearned_continuation_is_ignored_by_the_existing_handler():
     """The step claims a continuation, but the agent never asked the user for
     anything, so the handler does not reset its retry guard."""

@@ -468,6 +468,18 @@ async def decide_route(
 # Combining step results
 # --------------------------------------------------------------------------
 
+# The retry guard's last sentence is written for delegate_task's arguments, which
+# the voice model does not have here: the router sets them.
+_GUARD_ADVICE = "include it in the task and set continuation to true; that is not a retry."
+_GUARD_ADVICE_ROUTED = "call hand_off again and the router passes it on; that is not a retry."
+
+
+def _result_text(result: Any) -> str:
+    text = str(result)
+    return (text.replace(_GUARD_ADVICE, _GUARD_ADVICE_ROUTED)
+            if text.startswith("REFUSED:") else text)
+
+
 def combine_results(decision: Decision, results: list) -> str:
     """One string for the voice model.
 
@@ -478,9 +490,9 @@ def combine_results(decision: Decision, results: list) -> str:
     """
     steps = decision.steps
     if len(steps) == 1:
-        text = f"{results[0]}\n[routed by {decision.model}: {steps[0].agent_name}]"
+        text = f"{_result_text(results[0])}\n[routed by {decision.model}: {steps[0].agent_name}]"
     else:
-        blocks = [f"[{step.agent_name}]\n{result}" for step, result in zip(steps, results)]
+        blocks = [f"[{step.agent_name}]\n{_result_text(result)}" for step, result in zip(steps, results)]
         text = "\n\n".join(blocks)
         text += f"\n\n[routed by {decision.model}: {', '.join(s.agent_name for s in steps)}]"
         if all(str(r).lstrip().startswith("FAILED") for r in results):
