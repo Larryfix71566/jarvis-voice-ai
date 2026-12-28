@@ -14,6 +14,7 @@ from jarvis.subscription import (
     CodexSubscriptionTextClient,
     SubscriptionCapabilityError,
     SubscriptionRuntimeError,
+    _claude_response,
     _codex_argv,
     _codex_text,
     _failure_category,
@@ -178,6 +179,48 @@ def test_claude_rejects_malformed_failed_or_empty_envelopes(monkeypatch, output)
     monkeypatch.setattr("jarvis.subscription.subprocess.Popen", fake_popen)
     with pytest.raises(SubscriptionRuntimeError):
         _run_claude("claude-sonnet", [], 3)
+
+
+@pytest.mark.parametrize("fields", [
+    {},  # Existing compact restricted-text envelope.
+    {"type": "result", "subtype": "success", "stop_reason": "end_turn"},
+    {"type": "result", "subtype": "success", "stop_reason": "stop_sequence",
+     "errors": [], "usage": {"input_tokens": 2, "output_tokens": 1}},
+])
+def test_restricted_claude_accepts_terminal_text(fields):
+    response = _claude_response(json.dumps({"is_error": False, "result": " answer ", **fields}))
+    assert response.choices[0].message.content == " answer "
+
+
+@pytest.mark.parametrize("fields", [
+    {"is_error": 0}, {"type": "assistant"}, {"type": "stream_event"},
+    {"subtype": "error_max_turns"}, {"subtype": "partial"}, {"subtype": None},
+    {"stop_reason": "tool_use"}, {"stop_reason": "max_tokens"},
+    {"stop_reason": None}, {"stop_reason": []}, {"status": "in_progress"},
+    {"error": "synthetic"}, {"errors": ["synthetic"]}, {"is_final": False},
+    {"is_partial": True}, {"interrupted": True}, {"finish_reason": "length"},
+    {"partial": True}, {"tool_calls": [{"id": "synthetic"}]},
+    {"content": [{"type": "tool_use"}]}, {"result": [{"type": "text"}]},
+    {"result": "   "}, {"result": None},
+])
+def test_restricted_claude_text_cannot_override_nonterminal_evidence(fields):
+    envelope = {"type": "result", "subtype": "success", "stop_reason": "end_turn",
+                "is_error": False, "result": "synthetic", **fields}
+    with pytest.raises(SubscriptionRuntimeError) as exc:
+        _claude_response(json.dumps(envelope))
+    assert "synthetic" not in str(exc.value)
+
+
+@pytest.mark.parametrize("raw", [
+    '{"type":"result","is_error":false,"result":"synthetic"}',
+    '{"subtype":"success","is_error":false,"result":"synthetic"}',
+    '{"is_error":true,"is_error":false,"result":"synthetic"}',
+    '{"is_error":false,"result":"synthetic","usage":NaN}',
+    '{"is_error":false,"result":"synthetic"} {}',
+])
+def test_restricted_claude_rejects_ambiguous_json(raw):
+    with pytest.raises(SubscriptionRuntimeError):
+        _claude_response(raw)
 
 
 def test_codex_requires_no_tools_verification_before_invocation(monkeypatch):
@@ -428,17 +471,40 @@ async def test_async_cancellation_terminates_real_provider_child_process_group(t
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "posix", reason="process-group behavior is POSIX-specific")
-async def test_timeout_kills_descendant_after_provider_leader_has_exited(tmp_path):
+async def test_timeout_kills_descendant_after_provider_leader_has_exited(tmp_path, monkeypatch):
     child_pid_file = tmp_path / "orphan.pid"
     child_code = (
-        "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)"
+        "import os,signal,sys,time,pathlib; "
+        "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+        "ready=pathlib.Path(sys.argv[1]); pending=ready.with_suffix('.tmp'); "
+        "pending.write_text(str(os.getpid())); pending.replace(ready); time.sleep(60)"
     )
     parent_code = (
         "import subprocess,sys; "
-        "child=subprocess.Popen([sys.executable,'-c',sys.argv[2]]); "
-        "open(sys.argv[1],'w').write(str(child.pid))"
+        "subprocess.Popen([sys.executable,'-c',sys.argv[2],sys.argv[1]])"
     )
+    spawn = asyncio.create_subprocess_exec
 
+    async def spawn_ready(*args, **kwargs):
+        # Separate interpreter startup from the 50 ms communication timeout.
+        # The orphan holds the pipes open, so wait for returncode, not wait().
+        process = await spawn(*args, **kwargs)
+        try:
+            async with asyncio.timeout(3):
+                while process.returncode is None or not child_pid_file.exists():
+                    await asyncio.sleep(0.01)
+            assert process.returncode == 0
+            assert os.getpgid(int(child_pid_file.read_text())) == process.pid
+            return process
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await asyncio.wait_for(process.wait(), timeout=2)
+            raise
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_ready)
     with pytest.raises(SubscriptionRuntimeError) as exc:
         await _run_async(
             [sys.executable, "-c", parent_code, str(child_pid_file), child_code],
