@@ -22,8 +22,9 @@ private final class RanCommands { var actions: [CommandPalette.Action] = [] }
 ///
 /// There are two keyboard routes and they are not equal. The Mute button
 /// beside the orb is a Tab stop only when macOS's "Keyboard navigation"
-/// setting is on (off by default), as for every AppKit button. The command
-/// menu needs no setting, so it is the route these tests hold the app to.
+/// setting is on (off by default), as for every button on the Mac. The
+/// command menu needs no setting, so it is the route these tests hold the
+/// app to with real keys.
 @MainActor
 final class KeyboardMuteTests: XCTestCase {
     override func setUp() { PushToTalkOwnership.reset() }
@@ -163,35 +164,55 @@ final class KeyboardMuteTests: XCTestCase {
 
     // MARK: The button beside the orb
 
-    /// With macOS's "Keyboard navigation" on, Tab reaches the Mute button
-    /// and Space presses it. The setting is forced for this process only.
-    func testWithKeyboardNavigationOnTabReachesTheMuteButtonAndSpaceTogglesIt() async throws {
-        let previous = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        var forced = previous
-        forced["AppleKeyboardUIMode"] = 2
-        UserDefaults.standard.setVolatileDomain(forced, forName: UserDefaults.argumentDomain)
-        defer { UserDefaults.standard.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
+    private func control(named name: String, in root: Any) -> NSObject? {
+        var seen = Set<ObjectIdentifier>()
+        var found: NSObject?
+        func visit(_ value: Any) {
+            guard found == nil, let object = value as? NSObject,
+                  seen.insert(ObjectIdentifier(object)).inserted else { return }
+            let label = NSSelectorFromString("accessibilityLabel")
+            if object.responds(to: label), object.perform(label)?.takeUnretainedValue() as? String == name,
+               object.responds(to: NSSelectorFromString("accessibilityPerformPress")) { found = object; return }
+            let children = NSSelectorFromString("accessibilityChildren")
+            if object.responds(to: children), let values = object.perform(children)?.takeUnretainedValue() as? [Any] {
+                values.forEach(visit)
+            }
+        }
+        visit(root)
+        return found
+    }
 
+    private func press(_ object: NSObject) -> Bool {
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(object.method(for: selector), to: Press.self)(object, selector)
+    }
+
+    /// The press action is what Space sends to the focused button when
+    /// macOS's "Keyboard navigation" is on, and what VoiceOver sends. This
+    /// process cannot turn that setting on for itself (measured on the Mac,
+    /// 12-27: `isFullKeyboardAccessEnabled` stayed false), so Tab reaching
+    /// the button is not tested here; the command menu above is the route
+    /// that needs no setting.
+    func testTheMuteButtonsPressActionMutesAndUnmutesAndRenamesItself() async throws {
         let (client, transport) = await connectedClient()
         let (view, window) = window(OrbMuteButton().environmentObject(client).padding(20)
             .preferredColorScheme(.dark), width: 240, height: 90)
         defer { closeRenderingFixtureWindow(window) }
-        print("KEYBOARD_MUTE_PROBE fullKeyboardAccess=\(NSApplication.shared.isFullKeyboardAccessEnabled)")
-        XCTAssertTrue(NSApplication.shared.isFullKeyboardAccessEnabled,
-                      "keyboard navigation could not be turned on for this process")
 
-        XCTAssertTrue(window.makeFirstResponder(view))
-        press("\t", keyCode: 48, in: window)
-        pump(0.2)
-        press(" ", keyCode: 49, in: window)
-        pump(0.2)
-        XCTAssertFalse(client.micEnabled, "Tab then Space mutes")
+        let mute = try XCTUnwrap(control(named: "Mute microphone", in: view), "connected: the Mute button is shown")
+        XCTAssertTrue(press(mute))
+        pump(0.3)
+        XCTAssertFalse(client.micEnabled)
         XCTAssertEqual(transport.micRequests, [false])
+        XCTAssertNil(control(named: "Mute microphone", in: view), "muted: the button no longer offers Mute")
 
-        press(" ", keyCode: 49, in: window)
-        pump(0.2)
-        XCTAssertTrue(client.micEnabled, "Space again unmutes; focus stays on the button")
+        let unmute = try XCTUnwrap(control(named: "Unmute microphone", in: view), "muted: the button offers Unmute")
+        XCTAssertTrue(press(unmute))
+        pump(0.3)
+        XCTAssertTrue(client.micEnabled)
         XCTAssertEqual(transport.micRequests, [false, true])
+        XCTAssertNotNil(control(named: "Mute microphone", in: view))
         await client.disconnect()
     }
 }

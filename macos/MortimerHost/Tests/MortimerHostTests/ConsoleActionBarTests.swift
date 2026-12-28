@@ -141,6 +141,11 @@ final class ConsoleActionBarTests: XCTestCase {
                 let text = (raw as? String) ?? (raw as? NSAttributedString)?.string ?? ""
                 if !text.isEmpty, names.insert(text).inserted { found.append(text) }
             }
+            // A static text reports its string as its value. Kept apart from
+            // the names so that body text never reads as a control.
+            let value = NSSelectorFromString("accessibilityValue")
+            if object.responds(to: value), let text = object.perform(value)?.takeUnretainedValue() as? String,
+               !text.isEmpty { found.append("value:" + text) }
             // One marker for each control that offers to connect, whatever
             // of label and title it reports.
             if !names.isDisjoint(with: ["Connect", "Connect to Mortimer"]) { found.append("control:connect") }
@@ -172,8 +177,9 @@ final class ConsoleActionBarTests: XCTestCase {
                                "layout 2 at \(width): console.\(id) must be in the capsule exactly once: \(found)")
             }
             // What the capsule carries beside the control row (plan §5.1).
-            for name in ["MORTIMER", "Inspect", "More"] {
-                XCTAssertTrue(found.contains(name), "layout 2 at \(width): the capsule has no \(name): \(found)")
+            for name in ["value:MORTIMER", "Glance", "Command menu", "Inspect", "More"] {
+                XCTAssertTrue(found.contains(where: { $0 == name || $0.hasPrefix(name + ":") }),
+                              "layout 2 at \(width): the capsule has no \(name): \(found)")
             }
             // "One Connect" (plan §5.3): the one beside the orb, none in the capsule.
             XCTAssertEqual(found.filter { $0 == "control:connect" }.count, 1,

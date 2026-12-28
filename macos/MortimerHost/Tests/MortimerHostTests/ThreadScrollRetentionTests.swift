@@ -6,10 +6,22 @@ import JarvisKit
 
 /// Interface cleanup Phase 3, plan §6.3: "Focus and scroll position are kept
 /// when the orb moves and when other work finishes." Focus is covered by
-/// `InterfaceCleanupPhase3StageTests`; these cover the reader's place in a
-/// thread long enough to scroll, on the rendered stage.
+/// `InterfaceCleanupPhase3StageTests`. These cover the reader's place in a
+/// thread long enough to scroll, on the rendered stage, after a real
+/// scroll-wheel event.
+///
+/// What is held here: a new turn, other work starting and finishing, and a
+/// width change inside one layout. What is NOT held, and so is not tested
+/// here (measured on the Mac, 12-27, log
+/// `docs/roadmap-log/2026-12-28-ws-37-unwritten-tests.md`): the stage builds
+/// a new thread, at its newest turn, when the orb moves between the side
+/// rail and the bottom strip, when the first result arrives, and when
+/// "Expand voice" is toggled. The orb's move from the centre happens only
+/// from an empty thread, where there is no place to keep.
 @MainActor
 final class ThreadScrollRetentionTests: XCTestCase {
+    private static let rows = 60
+
     private func client() -> JarvisClient {
         JarvisClient(config: JarvisConfig(botURL: URL(string: "http://127.0.0.1:7860")!,
             adminURL: URL(string: "http://127.0.0.1:7861")!,
@@ -25,8 +37,7 @@ final class ThreadScrollRetentionTests: XCTestCase {
     }
 
     private func label(_ index: Int) throws -> String {
-        let row = try entry(index)
-        return (index % 2 == 0 ? "You: " : "Mortimer: ") + row.text
+        (index % 2 == 0 ? "You: " : "Mortimer: ") + (try entry(index)).text
     }
 
     private struct Fixture {
@@ -36,12 +47,12 @@ final class ThreadScrollRetentionTests: XCTestCase {
         let runs: AgentRunStore
     }
 
-    private func stage(rows: Int, width: CGFloat) throws -> Fixture {
+    private func stage(width: CGFloat) throws -> Fixture {
         _ = NSApplication.shared
         NSApplication.shared.accessibilitySetValue(true,
             forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
         let conversation = ConversationStore()
-        conversation.set(try (0..<rows).map(entry))
+        conversation.set(try (0..<Self.rows).map(entry))
         let runs = AgentRunStore()
         let view = NSHostingView(rootView: AdaptiveStageView(voiceState: .offline, wideWindow: true)
             .environment(WorkspaceStore()).environment(conversation).environment(runs)
@@ -53,13 +64,12 @@ final class ThreadScrollRetentionTests: XCTestCase {
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.contentView = view; window.orderFrontRegardless()
         window.layoutIfNeeded(); view.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
         return Fixture(view: view, window: window, conversation: conversation, runs: runs)
     }
 
-    private func settle(_ fixture: Fixture, _ seconds: TimeInterval = 0.5) {
+    private func settle(_ fixture: Fixture, milliseconds: Int = 600) async throws {
         fixture.view.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        try await Task.sleep(for: .milliseconds(milliseconds))
     }
 
     /// The thread's scroll view: the tallest scrolling document on the stage.
@@ -76,37 +86,39 @@ final class ThreadScrollRetentionTests: XCTestCase {
 
     private func offset(_ scroll: NSScrollView) -> CGFloat { scroll.contentView.bounds.origin.y }
 
-    private func scrollable(_ scroll: NSScrollView) -> CGFloat {
-        (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height
+    private func distanceFromEnd(_ scroll: NSScrollView) -> CGFloat {
+        (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height - offset(scroll)
     }
 
-    /// Where a reader who scrolled up would be: well away from both ends.
-    private func scrollUp(_ fixture: Fixture) throws -> NSScrollView {
+    /// Scrolls up as a reader does, with scroll-wheel events. Moving the clip
+    /// view directly is not seen by the thread as the reader leaving the end
+    /// (measured on the Mac, 12-27), so it cannot stand in for the gesture.
+    private func wheelUp(_ fixture: Fixture) async throws -> NSScrollView {
+        try await settle(fixture, milliseconds: 700)
         let scroll = try XCTUnwrap(threadScroll(in: fixture.view), "the stage has a scrolling thread")
-        let range = scrollable(scroll)
-        XCTAssertGreaterThan(range, 600, "the fixture thread must be long enough to scroll")
-        let target = (range * 0.4).rounded()
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: target))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        settle(fixture)
-        XCTAssertEqual(offset(scroll), target, accuracy: 2, "the fixture's own scroll must hold before anything is tested")
+        XCTAssertLessThanOrEqual(distanceFromEnd(scroll), 26, "the thread starts at its newest turn")
+        for _ in 0..<6 {
+            let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                              wheel1: 12, wheel2: 0, wheel3: 0), "could not make a scroll-wheel event")
+            scroll.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        try await settle(fixture, milliseconds: 400)
+        XCTAssertGreaterThan(distanceFromEnd(scroll), 300, "the wheel must have taken the reader well above the end")
+        XCTAssertGreaterThan(offset(scroll), 300, "and not to the very top")
         return scroll
     }
 
-    /// Screen frames of the thread's rows, by accessibility label.
-    private func rowFrames(in view: NSView, rows: Int) throws -> [Int: NSRect] {
-        var wanted: [String: Int] = [:]
-        for index in 0..<rows { wanted[try label(index)] = index }
-        var frames: [Int: NSRect] = [:]
+    private func labels(in view: NSView) -> [String: NSRect] {
+        var frames: [String: NSRect] = [:]
         var seen = Set<ObjectIdentifier>()
         func visit(_ value: Any) {
             guard let object = value as? NSObject, seen.insert(ObjectIdentifier(object)).inserted else { return }
             let selector = NSSelectorFromString("accessibilityLabel")
             if object.responds(to: selector),
-               let text = object.perform(selector)?.takeUnretainedValue() as? String,
-               let index = wanted[text], frames[index] == nil,
+               let text = object.perform(selector)?.takeUnretainedValue() as? String, !text.isEmpty, frames[text] == nil,
                let frame = object.value(forKey: "accessibilityFrame") as? NSValue {
-                frames[index] = frame.rectValue
+                frames[text] = frame.rectValue
             }
             let children = NSSelectorFromString("accessibilityChildren")
             if object.responds(to: children), let values = object.perform(children)?.takeUnretainedValue() as? [Any] {
@@ -117,100 +129,77 @@ final class ThreadScrollRetentionTests: XCTestCase {
         return frames
     }
 
-    private func viewport(_ scroll: NSScrollView, in window: NSWindow) -> NSRect {
-        window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
-    }
-
-    /// The rows wholly inside the viewport, top first.
-    private func rowsInView(_ fixture: Fixture, scroll: NSScrollView, rows: Int) throws -> [Int] {
-        let visible = viewport(scroll, in: fixture.window)
-        return try rowFrames(in: fixture.view, rows: rows)
-            .filter { $0.value.height > 0 && visible.insetBy(dx: -4, dy: -1).contains($0.value) }
-            .sorted { $0.value.maxY > $1.value.maxY }
-            .map(\.key)
+    /// The thread rows wholly inside the viewport, top first.
+    private func rowsInView(_ fixture: Fixture, scroll: NSScrollView) throws -> [Int] {
+        let visible = fixture.window.convertToScreen(scroll.convert(scroll.bounds, to: nil))
+        let frames = labels(in: fixture.view)
+        var found: [(index: Int, top: CGFloat)] = []
+        for index in 0..<Self.rows {
+            guard let frame = frames[try label(index)], frame.height > 0,
+                  visible.insetBy(dx: -4, dy: -1).contains(frame) else { continue }
+            found.append((index, frame.maxY))
+        }
+        return found.sorted { $0.top > $1.top }.map(\.index)
     }
 
     private func message(_ json: String) throws -> AppMessage {
         try XCTUnwrap(try AppMessage.decode(frame: Data(json.utf8)))
     }
 
-    // MARK: Other work finishes
+    // MARK: A new turn, and other work starting and finishing
 
-    func testReaderKeepsTheirPlaceWhileOtherWorkStartsAndFinishes() throws {
-        let rows = 60
-        let fixture = try stage(rows: rows, width: 1280)
+    func testReaderKeepsTheirPlaceThroughANewTurnAndOtherWorkStartingAndFinishing() async throws {
+        let fixture = try stage(width: 1280)
         defer { closeRenderingFixtureWindow(fixture.window) }
-        let scroll = try scrollUp(fixture)
+        let scroll = try await wheelUp(fixture)
         let place = offset(scroll)
-        let reading = try rowsInView(fixture, scroll: scroll, rows: rows)
+        let reading = try rowsInView(fixture, scroll: scroll)
         XCTAssertGreaterThanOrEqual(reading.count, 3, "several rows are in view: \(reading)")
+
+        fixture.conversation.set(try (0...Self.rows).map(entry))
+        try await settle(fixture)
+        XCTAssertEqual(offset(scroll), place, accuracy: 1, "a new turn must not move a reader who scrolled up")
+        XCTAssertNotNil(labels(in: fixture.view)["Show 1 new conversation turns"],
+                        "the new turn is counted for the reader instead")
 
         fixture.runs.apply(try message("""
         {"type":"agent","name":"analyst","display_name":"Analyst","state":"working","run_id":"a1","task":"compare"}
         """))
-        settle(fixture)
+        try await settle(fixture)
         XCTAssertEqual(offset(scroll), place, accuracy: 1, "work starting must not move a reader who scrolled up")
 
         fixture.runs.apply(try message("""
         {"type":"agent","state":"done","name":"analyst","display_name":"Analyst","run_id":"a1","ok":true}
         """))
-        settle(fixture)
+        try await settle(fixture)
         XCTAssertEqual(offset(scroll), place, accuracy: 1, "work finishing must not move a reader who scrolled up")
-        XCTAssertEqual(try rowsInView(fixture, scroll: scroll, rows: rows), reading)
+        XCTAssertTrue(threadScroll(in: fixture.view) === scroll, "the thread was not rebuilt")
+        XCTAssertEqual(try rowsInView(fixture, scroll: scroll), reading)
+        XCTAssertNotNil(labels(in: fixture.view)["Show 1 new conversation turns"])
     }
 
-    // MARK: The orb moves
+    // MARK: The stage changes width inside one layout
 
-    /// Narrowing the window moves the orb from the side rail to the strip
-    /// under the thread. The rows the reader had in view must still be there.
-    func testReaderKeepsTheirPlaceWhenTheOrbMovesFromTheRailToTheBottom() throws {
-        let rows = 60
-        let fixture = try stage(rows: rows, width: 1280)
+    /// Opening or resizing the drawer changes the stage's width. While the
+    /// orb stays in the side rail the thread must stay where the reader was.
+    func testReaderKeepsTheirPlaceWhenTheStageChangesWidthWithTheOrbInTheRail() async throws {
+        let fixture = try stage(width: 1280)
         defer { closeRenderingFixtureWindow(fixture.window) }
-        let scroll = try scrollUp(fixture)
-        let reading = try rowsInView(fixture, scroll: scroll, rows: rows)
-        let anchor = try XCTUnwrap(reading.first, "a row is at the top of the reader's view")
-        let orbLabel = "Microphone — tap to toggle, hold to talk"
-        func orbFrame() throws -> NSRect {
-            var found: NSRect?
-            var seen = Set<ObjectIdentifier>()
-            func visit(_ value: Any) {
-                guard found == nil, let object = value as? NSObject,
-                      seen.insert(ObjectIdentifier(object)).inserted else { return }
-                let selector = NSSelectorFromString("accessibilityLabel")
-                if object.responds(to: selector),
-                   object.perform(selector)?.takeUnretainedValue() as? String == orbLabel,
-                   let frame = object.value(forKey: "accessibilityFrame") as? NSValue { found = frame.rectValue; return }
-                let children = NSSelectorFromString("accessibilityChildren")
-                if object.responds(to: children), let values = object.perform(children)?.takeUnretainedValue() as? [Any] {
-                    values.forEach(visit)
-                }
-            }
-            visit(fixture.view)
-            return try XCTUnwrap(found, "the orb is on the stage")
+        let scroll = try await wheelUp(fixture)
+        let place = offset(scroll)
+        let anchor = try XCTUnwrap(try rowsInView(fixture, scroll: scroll).first, "a row is at the top of the view")
+
+        for width: CGFloat in [1000, 1280] {
+            XCTAssertGreaterThanOrEqual(Double(width), AdaptiveLayoutMetrics.minimumRailStageWidth)
+            fixture.window.setFrame(NSRect(x: fixture.window.frame.minX, y: fixture.window.frame.minY,
+                                           width: width, height: 700), display: true)
+            fixture.view.frame = NSRect(x: 0, y: 0, width: width, height: 700)
+            fixture.window.layoutIfNeeded()
+            try await settle(fixture, milliseconds: 800)
+            XCTAssertTrue(threadScroll(in: fixture.view) === scroll, "width \(width): the thread was not rebuilt")
+            XCTAssertEqual(offset(scroll), place, accuracy: 1, "width \(width): the reader's place")
+            XCTAssertTrue(try rowsInView(fixture, scroll: scroll).contains(anchor),
+                          "width \(width): row \(anchor) was at the top of the reader's view")
         }
-        let railOrb = try orbFrame()
-        let stageBefore = fixture.window.convertToScreen(fixture.view.convert(fixture.view.bounds, to: nil))
-        XCTAssertGreaterThan(railOrb.minY, stageBefore.midY - 1, "at 1280 the orb is in the rail, in the upper half: \(railOrb)")
-
-        // Below AdaptiveLayoutMetrics.minimumRailStageWidth: the bottom layout.
-        let narrow: CGFloat = 700
-        XCTAssertLessThan(Double(narrow), AdaptiveLayoutMetrics.minimumRailStageWidth)
-        fixture.window.setFrame(NSRect(x: fixture.window.frame.minX, y: fixture.window.frame.minY,
-                                       width: narrow, height: 700), display: true)
-        fixture.view.frame = NSRect(x: 0, y: 0, width: narrow, height: 700)
-        fixture.window.layoutIfNeeded()
-        settle(fixture, 0.8)
-
-        let stageAfter = fixture.window.convertToScreen(fixture.view.convert(fixture.view.bounds, to: nil))
-        let bottomOrb = try orbFrame()
-        XCTAssertLessThan(bottomOrb.maxY, stageAfter.midY + 1, "at \(narrow) the orb is in the bottom strip: \(bottomOrb)")
-
-        let after = try XCTUnwrap(threadScroll(in: fixture.view), "the thread is still on the stage")
-        let still = try rowsInView(fixture, scroll: after, rows: rows)
-        XCTAssertTrue(still.contains(anchor),
-                      "row \(anchor) was at the top of the reader's view before the orb moved; in view now: \(still)")
-        XCTAssertLessThan(offset(after), scrollable(after) - 200,
-                          "the thread must not have jumped to its end: offset \(offset(after)) of \(scrollable(after))")
     }
 }
