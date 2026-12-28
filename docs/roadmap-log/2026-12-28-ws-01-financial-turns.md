@@ -2,7 +2,7 @@
 date: 2026-12-28
 system: codex
 rows: [WS-01]
-prs: []
+prs: [604]
 ---
 
 # Personal financial questions and follow-ups
@@ -16,7 +16,7 @@ Apply the CX-43 account rule to personal transaction questions without requiring
 
 ## Synthetic evidence
 
-Before the repair, the last-deposit, direct-deposits and paycheck probes reached the simulated dispatch boundary unchanged. A local Python 3.12 replay after the repair exercised the actual typed-turn function, ordinary aggregation and account withholding with SDK and transport stand-ins. Eight mixed private turns produced zero dispatches and three subsequent ordinary turns produced three. A separate holder did not inherit private context. All 28 new synchronous cases and 123 existing sensitivity cases run by the local adapter passed, including the routing fixture. No real personal data or provider calls.
+Before the repair, the last-deposit, direct-deposits and paycheck probes reached the simulated dispatch boundary unchanged. A local Python 3.12 replay after the repair exercised the actual typed-turn function, ordinary aggregation and account withholding with SDK and transport stand-ins. Ten mixed private turns produced zero dispatches and three subsequent ordinary turns produced three. A separate holder did not inherit private context. All 45 new synchronous cases and 123 existing sensitivity cases run by the local adapter passed, including the routing fixture. No real personal data or provider calls.
 
 ## Remaining
 

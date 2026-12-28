@@ -23,6 +23,8 @@ session = voice.session
     "Did the paycheck clear?", "Has the direct deposit hit yet?", "How much did I deposit?",
     "What was my take-home pay?", "Show my pay stubs.", "When did I get paid?",
     "List my pending withdrawals.", "What was our last bank transfer?",
+    "What were my last three deposits?", "Did my check get deposited?", "What is my balance?",
+    "How much did my employer deposit?", "When did the money hit my account?", "What's my next payday?",
 ])
 def test_transaction_questions_are_private(text):
     assert detect_personal_account(text)
@@ -33,9 +35,19 @@ def test_transaction_questions_are_private(text):
     "What is compound interest?", "How do I deposit a check?", "Explain my calendar.",
     "How do banks clear checks?", "Show the weather radar.", "What about yesterday?",
     "What is a routing number?", "How do payroll taxes work?", "Did I transfer the files?",
-    "How long does a direct deposit take to clear?", "How do I calculate paycheck taxes?"
+    "How long does a direct deposit take to clear?", "How do I calculate paycheck taxes?",
+    "How can I improve my balance on one foot?", "How much?", "What date?",
 ])
 def test_public_questions_stay_available(text):
+    assert not detect_personal_account(text)
+
+
+@pytest.mark.parametrize("text", [
+    "How much?", "And the one before that?", "What date?", "How about Friday?",
+    "When exactly?", "Was there another one?", "How much came in?", "Tell me about the last one.",
+])
+def test_short_follow_ups_need_private_context(text):
+    assert detect_personal_account(text, follow_up=True)
     assert not detect_personal_account(text)
 
 
@@ -54,7 +66,7 @@ async def test_spoken_and_typed_share_private_context_without_dispatch(session, 
         for index, text in enumerate([
             "What was my last deposit?", "When did it clear?", "What about the previous one?",
             "Show my direct deposits.", "How much was it?", "When did my paycheck clear?",
-            "And yesterday?", "Was that before taxes?",
+            "And yesterday?", "Was that before taxes?", "How much?", "And the one before that?",
         ]):
             if index % 2:
                 assert await pipeline.start_typed_turn(runtime, pusher, pair, text, f"typed:{index}")
