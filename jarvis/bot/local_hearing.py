@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import struct
+from collections import deque
 from importlib.resources import files
 from pathlib import Path
 from time import perf_counter
@@ -129,9 +130,11 @@ class LocalHearing(FrameProcessor):
         self.epoch = self.sequence = self.queued = 0
         self.reason = "Starting local hearing"
         self.verifier = None
+        self._recent_finals = deque(maxlen=64)
         self.reset_audio()
 
     def reset_audio(self):
+        self._final_claimed = False
         self.pending = bytearray()
         self.audio = bytearray()
         self.active = self.previewed = self.interrupted = False
@@ -184,6 +187,9 @@ class LocalHearing(FrameProcessor):
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
+        if (isinstance(frame, TranscriptionFrame) and frame.user_id == "local"
+                and direction == FrameDirection.DOWNSTREAM):
+            return await self._emit_local(frame)
         if isinstance(frame, InputAudioRawFrame):
             return
         if isinstance(frame, (CancelFrame, EndFrame)):
@@ -273,6 +279,7 @@ class LocalHearing(FrameProcessor):
                     continue
                 self.timing.reset()
                 self.active = True
+                self._final_claimed = False
                 onset = max(0, len(self.audio) - 16 * BLOCK)
                 omitted = bytes(self.audio[:onset])
                 del self.audio[:onset]
@@ -308,9 +315,23 @@ class LocalHearing(FrameProcessor):
         state.speech_secs = {state.turn_id: len(pcm) / RATE}
         return score is not None and score >= speaker.threshold()
 
-    async def finalize(self, epoch, *, vad_stopped_at=None):
-        if self.epoch != epoch or self.blocked:
+    async def _emit_local(self, frame, vad_stopped_at=None):
+        # A stop callback runs after the input hooks. Filter replays before
+        # they can add words or mint a second request. Never compare text.
+        if not frame.finalized or not frame.timestamp or frame.timestamp in self._recent_finals:
             return
+        self._recent_finals.append(frame.timestamp)
+        if vad_stopped_at is not None:
+            self.timing.arm(frame.timestamp, vad_stopped_at)
+        await self.push_frame(frame)
+
+    async def finalize(self, epoch, *, vad_stopped_at=None):
+        if self.epoch != epoch or self.blocked or self._final_claimed:
+            return
+        # Claim the active audio before the first await. A second endpoint
+        # for this buffer must not generate another timestamp.
+        if self.active:
+            self._final_claimed = True
         if not await self.verified(bytes(self.audio)) or self.epoch != epoch:
             return
         text = await asyncio.wait_for(self.decoder.decode(bytes(self.audio)), 5)
@@ -321,8 +342,6 @@ class LocalHearing(FrameProcessor):
                 await self.broadcast_interruption()
         elif public_utterance(text, self.holder).level == "approved_external":
             frame = TranscriptionFrame(text, "local", time_now_iso8601(), finalized=True)
-            if vad_stopped_at is not None:
-                self.timing.arm(frame.timestamp, vad_stopped_at)
-            await self.push_frame(frame)
+            await self._emit_local(frame, vad_stopped_at)
         else:
             await self.refuse()
