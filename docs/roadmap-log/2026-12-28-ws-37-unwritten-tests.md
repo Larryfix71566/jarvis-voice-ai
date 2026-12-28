@@ -4,13 +4,13 @@ system: claude
 rows: [WS-37]
 prs: [597]
 ---
-# 2026-12-28: WS-37 the §5.3 and §6.3 tests that were still unwritten, and mute from the command menu (Claude)
+# 2026-12-28: WS-37 the §5.3 and §6.3 tests that were still unwritten, mute from the command menu, and the reader's place kept (Claude)
 
 - **System:** Claude (Claude Code cloud session, Fable 5.2, with Larry's Mac attached). Written, compiled and run by the main thread.
-- **Go-ahead:** Larry, 2026-12-28 00:08 UTC: "Yes, do both" (watch #596 and start on the unwritten WS-37 interface tests). Claim: #466 on `main`. Branch `claude/ws37-interface-leftovers-20261207`, restarted from `next` at `f451fa1c`.
+- **Go-ahead:** Larry, 2026-12-28 00:08 UTC: "Yes, do both" (watch #596 and start on the unwritten WS-37 interface tests); 00:38 UTC: "Yes, open the WS-37 PR"; 00:40 UTC: "Fix the reader's place fault" (the finding below, fixed in this same PR). Claim: #466 on `main`. Branch `claude/ws37-interface-leftovers-20261207`, restarted from `next` at `f451fa1c`.
 - **Plan:** `docs/plans/MORTIMER_INTERFACE_CLEANUP_PLAN_2026-11-18.md` §5.3, §5.4 item 3 and §6.3. These were the three items the 12-07 log left "not attempted without a compiler".
 
-## One source change: mute from the command menu
+## Source change 1: mute from the command menu
 
 Plan §5.4 item 3 says "The mute control is visible and works without the mouse." It did not, by default. The Mute button beside the orb is a Tab stop only when macOS's "Keyboard navigation" setting is on, which it is not by default (on this Mac the setting is unset). Holding Space is push-to-talk, not mute, and neither the command menu nor the app menus had a mute command. The command menu's "Sounds off" carries the keyword "mute", so typing "mute" there turned the sounds off.
 
@@ -26,7 +26,7 @@ Plan §5.4 item 3 says "The mute control is visible and works without the mouse.
 - **`CompactConversationTests.swift` (fixture only).** Mounts `TopBarView` instead of a standalone control row, at the same real width. Its assertions are unchanged and pass.
 - **`ThreadScrollRetentionTests.swift` (2, new).** A 60-row thread on the rendered stage, scrolled up with real scroll-wheel events. (1) The reader's offset and the rows in view are unchanged through a new turn (counted as "1 new"), other work starting and other work finishing, and the thread is the same view throughout. (2) The same when the stage changes width (1280, 1000, 1280) with the orb staying in the side rail.
 
-## Finding: the reader's place is lost in three cases (not fixed here)
+## Finding: the reader's place was lost in three cases (fixed below)
 
 Measured with a temporary probe (never committed), wheel-scrolled 720 pt above the end of a 60-row thread on the stage:
 
@@ -41,7 +41,19 @@ Measured with a temporary probe (never committed), wheel-scrolled 720 pt above t
 
 In each of the last three, `AdaptiveStageView` puts `ConversationThreadView` in a different branch of its body, so SwiftUI builds a new thread with fresh state, which starts at the newest turn and has forgotten that the reader had scrolled up. That contradicts the thread's own rule ("When he has scrolled up to read, new turns are counted for a 'New' button instead of moving the text under him"). The orb changes between the rail and the bottom strip when the window crosses 1180 pt wide (`AppTuning.wideLayoutMinWidth`) or the stage crosses 773 pt, which opening or widening the drawer can do (`AdaptiveLayoutMetrics.drawerWidth` leaves the stage at least 512 pt, not 773).
 
-§6.3's "when the orb moves" is the move from the centre, and that happens only from an empty thread, where there is no place to keep. So no passing test can be written for "scroll position is kept when the orb moves" beyond the rail case above, and none was faked: the three failing cases are recorded here and in the test file's header, not asserted, expected-to-fail or skipped. A fix means the stage keeping one thread across its layouts, or the reader's place living in a store; either is a layout change in `AdaptiveStageView.swift`, beside the orb's timing-sensitive view tree, and needs Larry's go-ahead.
+§6.3's "when the orb moves" is the move from the centre, and that happens only from an empty thread, where there is no place to keep. When this was found, no passing test could be written for the three failing cases, and none was faked: they were recorded here, not asserted, expected-to-fail or skipped. Larry then asked for the fix.
+
+## Source change 2: the reader's place is kept across a rebuild
+
+Of the two ways to fix it, the stage keeping one thread view across all its layouts means restructuring the stage around the orb, whose frame time has a thin margin (worst p95 15.944 ms against 16.7 in the 12-27 release check). So the orb's part of the stage is not changed; the place is carried instead.
+
+- `Console/ConversationThreadView.swift`: a new `ThreadReadingPlace` (a plain class, not observable, so writing it on every scroll invalidates nothing). The thread on screen records the row at the top of the view, how far down that row the view starts (a fraction, because the row is a different height at a different width), its follow state with the "new" count, and the items it had. A newly built thread starts from that: it scrolls the same row to the top and goes on counting, including turns that arrived during the rebuild. A reader at the newest turn has nothing recorded and stays at the end, following. A thread being removed cannot overwrite the place its replacement started from. If the row is gone, or in the new layout that place is the end, the thread starts at the newest turn.
+- The same file, one change to existing logic: while the thread is scrolling itself to a restored position, a target past the end of the content now counts as reached at the end. Before, such a target was never reached and the thread stopped noticing the reader's scrolling until a trackpad gesture.
+- `Console/AdaptiveStageView.swift`: holds the one `ThreadReadingPlace` and gives it to the thread in each of its three positions. When a full view takes the thread's place (Skills, the graph, the Atlas, workflows, a comparison) the place is cleared, so coming back opens at the newest turn exactly as before. That is deliberate: someone who left the conversation and comes back should see the latest answer.
+
+Not changed: what the thread does inside one layout, and a thread hosted without the stage.
+
+Tests, all in `ThreadScrollRetentionTests.swift` (now 11): the three cases above, each across the rebuild and back, with the "1 new" count kept and a second turn counted as "2 new" after the move; scrolling back to the end of a rebuilt thread follows new turns again; a reader at the newest turn stays there through all three rebuilds and goes on following; coming back from a comparison opens at the newest turn; and three tests of the place's own rules without a window. The rendered tests compare the row at the top of the view, not the offset in points.
 
 Two smaller facts from the same run:
 
@@ -57,13 +69,23 @@ Larry's Mac, in my own clone from GitHub outside every checkout (`~/mortimer-cla
 - 19:25 to 19:31: three probe runs (5, 7 and 4 probe tests), the table above.
 - 19:32, `d7cfadf`: the five classes, **25 tests, 0 failures**: `CompactConversationTests` 2, `ConsoleActionBarTests` 9, `ConsoleCapsuleTests` 9, `KeyboardMuteTests` 3, `ThreadScrollRetentionTests` 2. Load 2.77 2.00 1.87 at the start.
 - 19:33 to 19:36, `d7cfadf`: the whole MortimerHost package with plain `swift test`: **874 tests, 24 failures, all 24 in the 5 `WindowVisibilityTests`**, the same 5 tests and the same count that failed in the locked run of the 12-27 release check and passed once the screen was unlocked ([log](2026-12-27-ws-17-release-check-9f77a014.md)). The screen was locked at the start and the end of this run, so those 5 are not verified here and nothing is claimed about them. 874 is the release check's 867 plus the 7 new tests. No other test failed. 4 `PhoneRemoteAuthorityProcessTests` skipped themselves, as they do outside the release script ("focused process test requires the ..."); they are not touched by this change. Load 2.00 1.93 1.85 at the start, 2.27 2.11 1.94 at the end. The orb timings in this run do not count (locked screen).
+- 19:51, `0581983`: the fix compiled; one new test helper did not (a default argument that builds a main-actor store). Fixed in `9806a1f`.
+- 19:52 to 19:53, `9806a1f`: `ThreadScrollRetentionTests` 11, `CC7aThreadAcceptanceTests` 5, `CompactConversationTests` 2, `InterfaceCleanupPhase3StageTests` 7: **25 tests, 0 failures**.
+- 19:53 to 19:55, the same commit with the fix switched off in the clone, then restored (`git status` clean at `9806a1f`): (A) the stage giving the thread no place: exactly the four tests that cross a rebuild with a reader scrolled up fail (17 failures; the reader was at row 33 and lands on rows 48 to 59, 0 pt from the end, "1 new" gone). (B) the stage not clearing the place for a full view: exactly `testComingBackFromAFullViewOpensAtTheNewestTurn` fails (720 pt from the end).
+- 19:56 to 20:00, `9806a1f`: the whole MortimerHost package: **883 tests (874 plus the 9 new), 25 failures**: the same 24 in the 5 `WindowVisibilityTests` (screen locked at the start and the end), and 1 in `OrbShellFrameTimeTests.testC6ArcsAndRefractionAgainstSameSessionCrystal` ("arcs p50 regression": 1.82 ms against 1.10 times crystal's 1.605). No other failure. The same 4 `PhoneRemoteAuthorityProcessTests` skipped themselves.
+- That timing test is not this change's. It draws the orb's shell on a bare `Canvas` (`ProbeView`); it builds no stage and no thread, so none of the changed code runs in it. In the failing run the heavier probe was the faster one (arcs plus refraction 1.52 ms, arcs alone 1.82), which the drawing cannot explain. Measured, screen locked, load 1.7 to 2.9: without the fix (`d7cfadf`) it failed 3 of 11 runs (the 19:33 full run, 4 in a row at 20:05, 6 alternating); with the fix (`9806a1f`) 6 of 14 (the 19:56 full run, 3 at 20:03, 4 in a row at 20:06, 6 alternating). The 4 in a row with the fix all failed, at the busiest moment; in the 6 pairs alternated between 20:08 and 20:14, one build then the other, it failed 2 of 6 without the fix and 0 of 6 with it. A slow median (1.69 ms or more) was as common without the fix (8 of 30 probe medians in the reruns) as with it (9 of 39). So: unstable on this Mac with the screen locked, with or without the fix. Whether it is stable with the screen unlocked was not measured here; the 12-27 release check passed it unlocked.
+- GitHub's hosted Mac runner (Intel), `Swift (macos/MortimerHost)`: on `9806a1f` **911 tests, 0 failures**, 11 skipped by their own hosted-runner rules, none of them added here; `KeyboardMuteTests` 3 of 3 and `ThreadScrollRetentionTests` 11 of 11 passed there, so the synthesized key and scroll-wheel events work off Larry's Mac. All nine checks on `9806a1f` are green.
+- The same job on the commit before the fix, `cdc5e83`, failed with 1 failure in 902: `MemoryGraphRenderingTests.testGraphLayoutsRenderAtCompactAndWideSizes`, line 21, `XCTAssertFalse(store.loading)`. That test waits at most 3 s (600 times 5 ms) for a memory-graph layout to finish. That runner was about twice as slow as the next one (the stress layout test before it took 12.3 s against 5.8 s; the whole suite 365 s against 274 s), and the layout did not finish in 3 s. Nothing in this PR touches the memory graph, and the test passed on `9806a1f`. The 3 s limit is a standing weakness of that test on a slow runner; it is outside WS-37's scope and is not changed here.
 
 ## Not done, not verified
 
-- The three cases in the finding are not fixed.
+- Whether a rebuilt thread shows its newest turn for one frame before it scrolls to the kept place. The place is applied after the first layout, so it may; a rendered fixture cannot show it. To look at in the running app.
+- The orb's frame time with this change. The orb's views are not touched, but the stage holds one more value. The timing tests ran only with the screen locked, where their numbers do not count; the next release check measures them.
 - Tab to the Mute button with "Keyboard navigation" on: not tested (above).
 - Nothing was looked at in the running app; these are rendered fixtures in the test process.
-- CI's Swift jobs on #597 (hosted runner) are the first run off this Mac, and they started after this log was written; their result is not recorded here. The new tests send synthesized key and scroll-wheel events, which have only been run on Larry's Mac.
+- The 5 `WindowVisibilityTests` and every orb timing number, with the screen unlocked. Larry's Mac was locked for all of this work.
+- The hosted results above are for `9806a1f`. The commit that adds this log text changes no Swift file; its own checks are not recorded here.
 - Not checked by mutation: that `KeyboardMuteTests` fails without the new command. By reading, "mute" would then run "Sounds off" and both tests would fail at their first assertion.
 
-- **Next actor:** Larry: merge, and decide whether the reader's place should be fixed (it would be a new change on this row).
+- #597 was a draft while the fix was built and checked, and was marked ready again afterwards.
+- **Next actor:** Larry: merge.
