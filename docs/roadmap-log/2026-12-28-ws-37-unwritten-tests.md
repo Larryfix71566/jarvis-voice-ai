@@ -83,9 +83,18 @@ Larry's Mac, in my own clone from GitHub outside every checkout (`~/mortimer-cla
 - The orb's frame time with this change. The orb's views are not touched, but the stage holds one more value. The timing tests ran only with the screen locked, where their numbers do not count; the next release check measures them.
 - Tab to the Mute button with "Keyboard navigation" on: not tested (above).
 - Nothing was looked at in the running app; these are rendered fixtures in the test process.
-- The 5 `WindowVisibilityTests` and every orb timing number, with the screen unlocked. Larry's Mac was locked for all of this work.
+- The orb timing gate with the screen unlocked and the other apps hidden, with and without the fix. See "Unlocked run" below: the one unlocked run failed it, and the comparison that would say why has not been made.
 - The hosted results above are for `9806a1f`. The commit that adds this log text changes no Swift file; its own checks are not recorded here.
 - Not checked by mutation: that `KeyboardMuteTests` fails without the new command. By reading, "mute" would then run "Sounds off" and both tests would fail at their first assertion.
 
 - #597 was a draft while the fix was built and checked, and was marked ready again afterwards.
-- **Next actor:** Larry: merge.
+
+## Unlocked run, 12-28 (Larry: "Mac is unlocked")
+
+- 12:36 to 12:41 EST, `9806a1f`, screen unlocked at the start and the end, load 2.42 to 3.10: the whole MortimerHost package, **883 tests, 4 failures, all 4 in `OrbShellFrameTimeTests.testC6ArcsAndRefractionAgainstSameSessionCrystal`**. The 5 `WindowVisibilityTests` passed, so the 24 earlier failures were the locked screen. The same 4 `PhoneRemoteAuthorityProcessTests` skipped themselves.
+- The 4 failures are the p95 limits, not the p50 one that failed locked: arcs p95 17.701 ms and arcs plus refraction 17.589 ms, each against 1.10 times crystal's 15.942 (17.536) and against the 16.7 ms frame. Crystal itself passed at 15.942; the 12-27 release check's worst was 15.944.
+- The Mac was not quiet. One minute after the run: the ChatGPT app's Codex renderer at 26% of a core and its main process at 15%, WindowServer at 30%; Chrome, Safari, ChatGPT and Claude all showing. The 12-27 release check ran with Chrome and Safari hidden.
+- Not established: whether the gate also fails without the fix under the same conditions. The comparison run (13:24 to 13:27, 3 alternating pairs) does not count: the screen had locked itself again before it (locked at the end; p95 about 3 ms on every probe, the locked signature, against 16 to 18 unlocked). For the record it failed 1 of 3 without the fix and 0 of 3 with it.
+- So the claim stands as argued, not as measured: the test draws only the orb's shell and runs none of the changed code, and the crystal probe matched 12-27 to 0.002 ms. An unlocked comparison with the other apps hidden is still owed.
+- GitHub: the cancelled `Swift (macos/MortimerHost)` job on `94e21cb` (same Swift code as the head; it ran 53 minutes with no log kept) was re-run once and passed in 11 minutes (02:13 to 02:24 UTC). Why the first attempt stalled is not known.
+- **Next actor:** Larry: unlock the Mac with Chrome, Safari and ChatGPT hidden for the comparison, or merge without it.
