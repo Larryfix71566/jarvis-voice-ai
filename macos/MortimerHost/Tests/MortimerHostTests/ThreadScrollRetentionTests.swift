@@ -56,7 +56,8 @@ final class ThreadScrollRetentionTests: XCTestCase {
         let suite: String
     }
 
-    private func stage(width: CGFloat, workspace: WorkspaceStore = WorkspaceStore()) throws -> Fixture {
+    private func stage(width: CGFloat, workspace given: WorkspaceStore? = nil) throws -> Fixture {
+        let workspace = given ?? WorkspaceStore()
         _ = NSApplication.shared
         NSApplication.shared.accessibilitySetValue(true,
             forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
