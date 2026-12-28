@@ -63,7 +63,7 @@ Larry's Mac, in my own clone from GitHub outside every checkout (`~/mortimer-cla
 - The three cases in the finding are not fixed.
 - Tab to the Mute button with "Keyboard navigation" on: not tested (above).
 - Nothing was looked at in the running app; these are rendered fixtures in the test process.
-- No CI job builds Swift. The sandbox's `mortimer` profile and the release run are the next compile off this Mac.
+- CI's Swift jobs on #597 (hosted runner) are the first run off this Mac, and they started after this log was written; their result is not recorded here. The new tests send synthesized key and scroll-wheel events, which have only been run on Larry's Mac.
 - Not checked by mutation: that `KeyboardMuteTests` fails without the new command. By reading, "mute" would then run "Sounds off" and both tests would fail at their first assertion.
 
 - **Next actor:** Larry: merge, and decide whether the reader's place should be fixed (it would be a new change on this row).
