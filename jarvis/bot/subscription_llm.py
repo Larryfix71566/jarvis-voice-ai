@@ -35,9 +35,8 @@ from jarvis.model_execution import (
 from jarvis.model_routing import ModelRouteError, ResolvedModelRoute, make_route_client
 from jarvis.prompts import VOICE_REQUEST_FAILED_SPOKEN
 from jarvis.privacy_policy import DataPolicy, assert_route_allowed, strictest
-from jarvis.bot.sensitive_turn import ACCOUNT_INFO_KINDS
 from jarvis.sensitive import (
-    asks_for_credential, detect_credential, detect_financial,
+    asks_for_credential, detect_personal_account,
     leaves_credential_pending, redact_account_details, redact_spoken_credentials,
 )
 from jarvis.subscription import SubscriptionCapabilityError, SubscriptionRuntimeError
@@ -62,11 +61,6 @@ _MAX_CAUSE_DEPTH = 5
 ACCOUNT_DETAILS_WITHHELD = (
     "[The user's message held account or password details. They stay on this "
     "Mac and were not sent; ask for the rest without them.]")
-
-
-def _holds_account_details(text: str) -> bool:
-    match = detect_financial(text)
-    return (match is not None and match.kind in ACCOUNT_INFO_KINDS) or detect_credential(text)
 
 
 def _failure_causes(exc: BaseException) -> list[str]:
@@ -405,49 +399,55 @@ class SubscriptionVoiceLLMService(LLMService):
             self._turn_policy = None
 
     def _withhold_account_details(self, context):
-        """Replace user messages that hold account or credential details, and
-        blank account numbers inside tool results before the model reads them."""
-        def withhold(message):
-            message["content"] = ACCOUNT_DETAILS_WITHHELD
+        """Withhold private history and results without changing source policy."""
+        def replace_content(message, value):
+            def rewrite(item):
+                item["content"] = value
+            if self.sources is not None:
+                self.sources.rewrite(message, rewrite)
+            else:
+                rewrite(message)
 
         prev: tuple[str, str] | None = None
+        financial = False
         for message in context.get_messages():
             if type(message) is not dict:
                 continue
             role, content = message.get("role"), message.get("content")
+            if role not in ("user", "assistant", "tool") or content is None:
+                continue
+            if content == ACCOUNT_DETAILS_WITHHELD:
+                financial = True
+                continue
             before = prev
-            if role in ("user", "assistant") and type(content) is str:
+            if role in ("user", "assistant") and isinstance(content, str):
                 prev = (role, content)
-            if role == "tool" and type(content) is str:
+
+            if not isinstance(content, str):
+                # Inspect structured tool results and multipart text without
+                # altering the shape of ordinary messages.
+                cleaned = json.dumps(content, ensure_ascii=False)
+            elif role == "tool":
                 cleaned = redact_account_details(content)
-                if cleaned != content:
-                    def blank(m, value=cleaned):
-                        m["content"] = value
-                    if self.sources is not None:
-                        self.sources.rewrite(message, blank)
-                    else:
-                        blank(message)
-                continue
-            if (role != "user" or type(content) is not str
-                    or content == ACCOUNT_DETAILS_WITHHELD):
-                continue
-            pending = bool(before is not None and (
-                asks_for_credential(before[1]) if before[0] == "assistant"
-                else leaves_credential_pending(before[1])))
-            redacted = redact_spoken_credentials(content, pending=pending)
-            if redacted != content:
-                def spoken(m, value=redacted):
-                    m["content"] = value
-                if self.sources is not None:
-                    self.sources.rewrite(message, spoken)
-                else:
-                    spoken(message)
-            if not _holds_account_details(message["content"]):
-                continue
-            if self.sources is not None:
-                self.sources.rewrite(message, withhold)
+            elif role == "user":
+                pending = bool(before is not None and (
+                    asks_for_credential(before[1]) if before[0] == "assistant"
+                    else leaves_credential_pending(before[1])))
+                cleaned = redact_spoken_credentials(content, pending=pending)
             else:
-                withhold(message)
+                cleaned = content
+
+            # A result may hold only an amount or date. The protected user
+            # question supplies its meaning even when the tool omits a label.
+            private = (role == "tool" and financial) or detect_personal_account(
+                cleaned, follow_up=financial)
+            if private:
+                replace_content(message, ACCOUNT_DETAILS_WITHHELD)
+            elif isinstance(content, str) and cleaned != content:
+                replace_content(message, cleaned)
+            # A neutral assistant reply must not clear a protected antecedent.
+            if role == "user" or private:
+                financial = private
 
     async def _process_context(self, context):
         if self._cleanup_failed:

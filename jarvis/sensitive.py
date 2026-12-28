@@ -283,7 +283,55 @@ _PERSONAL_ACCOUNT_RES = (
 )
 
 
-def detect_personal_account(text: str) -> bool:
+# Keep this at the account boundary. The financial identifier detector also
+# runs on general prose and should not flag a discussion of direct deposit.
+_TRANSACTION = (r"(?:deposits?|pay[\s-]?checks?|pay[\s-]?stubs?|payroll|salary|"
+                r"paydays?|take[\s-]?home pay|withdrawals?|bank transfers?|direct debits?|"
+                r"account activity|(?:bank |card )?transactions?)")
+_PERSONAL_TRANSACTION_RES = (
+    re.compile(rf"(?i)\b(?:my|our|your)\s+(?:(?:last|latest|first|most|recent|next|pending|direct|bank|cash|"
+               rf"previous|scheduled|monthly|weekly|net|gross|payroll|incoming|ach|checking|savings|"
+               rf"two|three|four|five|ten|\d{{1,3}})\s+){{0,4}}{_TRANSACTION}\b"),
+    re.compile(rf"(?i)\b(?:last|latest|recent|previous|pending|next|yesterday['’]s)\s+"
+               rf"(?:direct\s+)?{_TRANSACTION}\b"),
+    re.compile(r"(?i)\b(?:my|our|your) (?:available |current |remaining )?balances?\b"
+               r"(?! (?:board|bike|beam|exercises?|while|when|on one foot)\b)"),
+    re.compile(r"(?i)\b(?:my|our|your)\s+(?:employer|check|cheque|money|funds)\b.{0,25}"
+               r"\b(?:deposit(?:ed)?|clear(?:ed)?|post(?:ed)?|arrive[ds]?)\b"),
+    re.compile(r"(?i)\b(?:deposits?|paychecks?|money|funds|paid)\b.{0,32}"
+               r"\b(?:my|our|your)\s+(?:bank\s+)?accounts?\b"),
+    re.compile(r"(?i)\b(?:did|have)\s+(?:i|we)\s+(?:deposit|withdraw|receive (?:my |a )?pay)\b"),
+    re.compile(r"(?i)\b(?:i|we)\s+(?:get paid|got paid|receive[ds]? (?:a |the )?(?:direct )?deposit|"
+               r"deposited|withdrew|transferred (?:funds|money|cash))\b"),
+    re.compile(r"(?i)\b(?:how much|when|what amount)\b.{0,36}\b(?:deposited|credited|withdrawn|"
+               r"paid (?:me|us)|paid (?:into|to) (?:my|our))\b"),
+    re.compile(rf"(?i)\b{_TRANSACTION}\b.{{0,30}}(?:\$\s*\d|\b(?:posted|cleared|arrived|"
+               rf"hit|landed|went through|came in|to (?:my|our)|into (?:my|our))\b)"),
+    re.compile(rf"(?i)\b(?:did|has|was|is|when will)\s+(?:the |a )?(?:direct )?{_TRANSACTION}\s+"
+               r"(?:post|clear|arrive|land|go through|come in|pending|due)\b"),
+    re.compile(rf"(?i)\b(?:show|list|check|find|read)\s+(?:me\s+)?(?:the\s+)?"
+               rf"(?:direct\s+)?{_TRANSACTION}\b"),
+    # Labeled tool data, including JSON with snake_case keys.
+    re.compile(rf"(?i)\b(?:[\w-]+_)?(?:{_TRANSACTION}|balance)(?:_[\w-]+)?[\"']?\s*[:=]"),
+)
+# Only in a financial exchange. Do not classify an isolated "How much?"
+# or a day-of-week question as a transaction in an ordinary session.
+_FINANCIAL_FOLLOW_UP = re.compile(
+    r"(?i)^\s*(?:(?:and|but|then|also|okay|ok|so)[,\s]+)?(?:"
+    r"(?:what|how) about (?:the |that |my |our )?(?:one|other|previous|prior|last|next|first|second|"
+    r"earlier|yesterday|today|this|that|those|it|mine|ours|before|after|from|on|\d+|\w+day)|"
+    r"(?:how much|when|what date|what amount|which day|how many|what time|how often)"
+    r"(?: exactly)?(?=[?.! ]*$)|"
+    r"how much (?:more|less|before|after|in total|did (?:i|we)|came in|went out)|"
+    r"(?:when|where|what|which|why|how|did|has|was|is|can you|show|read|check|tell me)\b.{0,24}"
+    r"\b(?:it|that|those|them|the amount|the date|(?:the |an)?(?:other|previous|last|next) one)|"
+    r"(?:the )?(?:one (?:before|after)|(?:previous|prior|next|last|other|first|second) "
+    r"(?:one|week|month|year|\w+day))|"
+    r"(?:yesterday|today|again|before taxes|after taxes|gross|net)|\$\s*\d+)\b"
+)
+
+
+def detect_personal_account(text: str, *, follow_up: bool = False) -> bool:
     """True when `text` holds, or asks about, the user's own account details.
 
     Covers detect_financial's values (including a balance), credential
@@ -294,7 +342,9 @@ def detect_personal_account(text: str) -> bool:
         return False
     return (detect_financial(text) is not None or detect_credential(text)
             or _SSN_RE.search(text) is not None
-            or any(pattern.search(text) for pattern in _PERSONAL_ACCOUNT_RES))
+            or any(pattern.search(text) for pattern in _PERSONAL_ACCOUNT_RES)
+            or any(pattern.search(text) for pattern in _PERSONAL_TRANSACTION_RES)
+            or (follow_up and _FINANCIAL_FOLLOW_UP.search(text) is not None))
 
 
 def redact_account_details(text: str) -> str:
