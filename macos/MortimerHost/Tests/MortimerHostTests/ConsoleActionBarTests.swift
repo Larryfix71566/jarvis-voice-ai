@@ -102,10 +102,16 @@ final class ConsoleActionBarTests: XCTestCase {
         workspace.select(first.id)                       // the results view, a result shown
         let client = JarvisClient(config: JarvisConfig(botURL: URL(string: "http://127.0.0.1:7860")!,
             adminURL: URL(string: "http://127.0.0.1:7861")!, wakeWordURL: URL(string: "ws://127.0.0.1:7862/ws")!, token: "synthetic"))
-        let view = NSHostingView(rootView: VStack(spacing: 0) {
+        // The capsule spans the console window, which is never narrower than
+        // 900 (ConsoleView); the stage below it is narrower when the drawer
+        // is open. `width` is the stage's width.
+        let windowWidth = max(width, 900)
+        let view = NSHostingView(rootView: VStack(alignment: .leading, spacing: 0) {
                 if withBar { TopBarView() }
                 AdaptiveStageView(voiceState: .offline, wideWindow: width >= 1000)
+                    .frame(width: width)
             }
+            .frame(width: windowWidth, alignment: .leading)
             .defaultAppStorage(defaults)
             .environment(workspace).environmentObject(client)
             .environment(AgentRunStore()).environment(DrawerState()).environment(DisplayResultStore())
@@ -113,7 +119,7 @@ final class ConsoleActionBarTests: XCTestCase {
             .environment(DisplayWindowStore()).environment(ShareCoordinator())
             .environment(\.mortimerReduceMotion, true)
             .preferredColorScheme(.dark))
-        view.frame = NSRect(x: 0, y: 0, width: width, height: 640)
+        view.frame = NSRect(x: 0, y: 0, width: windowWidth, height: 640)
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.contentView = view; window.orderFrontRegardless()
         defer { closeRenderingFixtureWindow(window) }

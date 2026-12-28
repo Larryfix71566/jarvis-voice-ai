@@ -40,6 +40,12 @@ final class KeyboardMuteTests: XCTestCase {
         return (client, transport)
     }
 
+    /// Lets SwiftUI and AppKit settle. A plain function, because the run
+    /// loop may not be spun directly from an async test body.
+    private func pump(_ seconds: TimeInterval) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
     private func window<V: View>(_ root: V, width: CGFloat, height: CGFloat) -> (NSHostingView<V>, NSWindow) {
         _ = NSApplication.shared
         NSApplication.shared.accessibilitySetValue(true,
@@ -50,7 +56,7 @@ final class KeyboardMuteTests: XCTestCase {
         window.isReleasedWhenClosed = false; window.contentView = view
         window.orderFrontRegardless(); window.makeKey()
         window.layoutIfNeeded(); view.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        pump(0.3)
         return (view, window)
     }
 
@@ -80,7 +86,7 @@ final class KeyboardMuteTests: XCTestCase {
         for character in text {
             press(String(character), keyCode: codes[character] ?? 0, in: window)
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        pump(0.2)
     }
 
     // MARK: The command menu
@@ -101,12 +107,12 @@ final class KeyboardMuteTests: XCTestCase {
             defer { closeRenderingFixtureWindow(window) }
             let field = try XCTUnwrap(textField(in: view), "the command menu has a search field")
             XCTAssertTrue(window.makeFirstResponder(field), "the search field takes keyboard focus")
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            pump(0.1)
 
             type("mute", in: window)
             XCTAssertEqual(field.stringValue, "mute", "the typed keys reach the search field")
             press("\r", keyCode: 36, in: window)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            pump(0.2)
             XCTAssertEqual(ran.actions, [.toggleMicrophone], "mic enabled \(micEnabled)")
         }
     }
@@ -132,7 +138,7 @@ final class KeyboardMuteTests: XCTestCase {
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
                 characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40))
             XCTAssertTrue(window.performKeyEquivalent(with: commandK), "Command-K is handled by the capsule")
-            RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+            pump(0.6)
             let sheet = try XCTUnwrap(window.attachedSheet, "Command-K opens the command menu")
             let content = try XCTUnwrap(sheet.contentView)
             let field = try XCTUnwrap(textField(in: content), "the command menu has a search field")
@@ -140,7 +146,7 @@ final class KeyboardMuteTests: XCTestCase {
             type("mute", in: sheet)
             XCTAssertEqual(field.stringValue, "mute", "the typed keys reach the search field")
             press("\r", keyCode: 36, in: sheet)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+            pump(0.6)
             XCTAssertNil(window.attachedSheet, "running a command closes the menu")
         }
 
@@ -176,14 +182,14 @@ final class KeyboardMuteTests: XCTestCase {
 
         XCTAssertTrue(window.makeFirstResponder(view))
         press("\t", keyCode: 48, in: window)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        pump(0.2)
         press(" ", keyCode: 49, in: window)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        pump(0.2)
         XCTAssertFalse(client.micEnabled, "Tab then Space mutes")
         XCTAssertEqual(transport.micRequests, [false])
 
         press(" ", keyCode: 49, in: window)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        pump(0.2)
         XCTAssertTrue(client.micEnabled, "Space again unmutes; focus stays on the button")
         XCTAssertEqual(transport.micRequests, [false, true])
         await client.disconnect()
