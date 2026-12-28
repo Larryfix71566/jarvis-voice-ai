@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from ipaddress import ip_address
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator, LLMUserAggregator, UserTurnMessageAddedMessage,
@@ -28,6 +29,13 @@ def loopback_speech_url(url):
         return False
 
 
+# Typed input, local decoding and spoken aggregation run on different tasks.
+# SensitiveTurn is slotted and cleared between turns. Keep one bit on the
+# session aggregator, which owns a strong reference to this exact holder.
+# The weak index neither retains a session nor stores the user's words.
+_sessions = WeakValueDictionary()
+
+
 def public_utterance(text, holder):
     """The policy for one finished user turn, spoken or typed.
 
@@ -39,8 +47,12 @@ def public_utterance(text, holder):
     """
     if type(text) is not str or not text.strip() or holder is None:
         return UNKNOWN
-    if (holder.credential_prompted or getattr(holder, "account_info", False)
-            or detect_personal_account(text)):
+    session = _sessions.get(id(holder))
+    private = detect_personal_account(
+        text, follow_up=session is not None and session.financial_follow_up)
+    if session is not None:
+        session.financial_follow_up = private
+    if holder.credential_prompted or getattr(holder, "account_info", False) or private:
         return UNKNOWN
     return HOST_PUBLIC
 
@@ -53,6 +65,8 @@ class OrdinaryUserAggregator(LLMUserAggregator):
         self._model_request = model_request
         self._requests = requests
         self._holder = holder
+        self.financial_follow_up = False
+        _sessions[id(holder)] = self
         self._refuse = refuse
 
     async def push_aggregation(self):
