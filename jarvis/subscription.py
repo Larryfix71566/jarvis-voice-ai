@@ -312,13 +312,39 @@ def _codex_argv(model: str, *, command: str | None = None) -> list[str]:
 
 
 def _claude_text(stdout: str) -> str:
+    """Accept compact pinned results and require all supplied evidence to agree."""
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate field")
+            obj[key] = value
+        return obj
+
+    def invalid_constant(_value):
+        raise ValueError("non-finite number")
+
     try:
-        payload = json.loads(stdout)
-    except (TypeError, json.JSONDecodeError) as exc:
+        payload = json.loads(stdout, object_pairs_hook=unique_object,
+                             parse_constant=invalid_constant)
+    except (TypeError, ValueError, RecursionError):
         raise SubscriptionRuntimeError(
-            "Claude returned malformed structured output", category="malformed_output") from exc
+            "Claude returned malformed structured output", category="malformed_output") from None
     if not isinstance(payload, dict) or payload.get("is_error") is not False:
         raise SubscriptionRuntimeError("Claude did not return a successful completion")
+    # Restricted text runs have no tools. A nonempty result on a failed,
+    # truncated or intermediate event can be diagnostic or provisional text.
+    structured = "type" in payload or "subtype" in payload
+    if ((structured and (payload.get("type"), payload.get("subtype")) != ("result", "success"))
+            or payload.get("stop_reason", "end_turn") not in ("end_turn", "stop_sequence")
+            or payload.get("status", "success") not in ("success", "completed")
+            or payload.get("is_final", True) is not True
+            or payload.get("finish_reason", "stop") not in ("stop", "end_turn", "stop_sequence")
+            or any(payload.get(key, False) is not False for key in ("partial", "is_partial", "interrupted"))
+            or payload.get("error") is not None or payload.get("errors", []) != []
+            or any(payload.get(key) not in (None, []) for key in ("tool_calls", "tool_use", "content"))):
+        raise SubscriptionRuntimeError(
+            "Claude returned inconsistent completion evidence", category="malformed_output")
     result = payload.get("result")
     if not isinstance(result, str) or not result.strip():
         raise SubscriptionRuntimeError(
