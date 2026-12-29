@@ -93,3 +93,67 @@ async def test_unverified_speaker_cannot_replay_an_endpoint():
     await hearing.finalize(0)
     hearing.decoder.decode.assert_not_awaited()
     hearing.push_frame.assert_not_awaited()
+
+
+async def test_old_final_stays_consumed_across_turns_and_cancellation():
+    hearing = local()
+
+    owner = pipeline.ForegroundRequests(None, "fixture", "generation")
+    owner.input_source, owner.user_aggregator = hearing, object()
+    owner.announce = AsyncMock()
+    messages = []
+    issued = []
+
+    async def deliver(frame):
+        await owner.before_push(hearing, frame)
+        messages.append({"role": "user", "content": frame.text})
+        context = LLMContextFrame(SimpleNamespace(get_messages=lambda: messages))
+        await owner.before_push(owner.user_aggregator, context)
+        issued.append(context.metadata[pipeline._FOREGROUND_FRAME_KEY].request_id)
+
+    hearing.push_frame.side_effect = deliver
+
+    async def emit(stamp, words="Show the demo."):
+        await hearing._emit_local(TranscriptionFrame(words, "local", stamp, finalized=True))
+
+    await emit("first")
+    for index in range(130):
+        hearing.reset_audio()
+        await emit(f"later-{index}")
+        if index in (62, 63, 64, 129):
+            await emit("first")
+            await emit("first", "Corrected demo.")
+            assert hearing.push_frame.await_count == index + 2
+
+    hearing.invalidate()
+    hearing.reset_audio()
+    await emit("first")
+    assert hearing.push_frame.await_count == 131
+    await emit("fresh")
+    assert hearing.push_frame.await_count == 132
+    assert len(set(issued)) == owner.sequence == 132
+
+    another = local()
+    await another._emit_local(TranscriptionFrame("Show the demo.", "local", "first", finalized=True))
+    another.push_frame.assert_awaited_once()
+
+
+async def test_concurrent_duplicate_is_consumed_before_delivery():
+    hearing = local()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(frame):
+        started.set()
+        await release.wait()
+
+    hearing.push_frame.side_effect = delayed
+    first = asyncio.create_task(hearing._emit_local(
+        TranscriptionFrame("Show the demo.", "local", "one", finalized=True)))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(hearing._emit_local(
+            TranscriptionFrame("Late correction.", "local", "one", finalized=True)), 1)
+    finally:
+        release.set()
+        await first
+    hearing.push_frame.assert_awaited_once()
