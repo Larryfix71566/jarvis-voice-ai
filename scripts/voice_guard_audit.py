@@ -47,7 +47,30 @@ known-values rule: they print every action= kind= pair as they always
 have, and they read a bare carriage return as a line end, as Python's
 text mode does. The listing, the reconciliation and the JSON end a line
 only at a newline, as grep does, so their line numbers are grep's. When
-the two disagree the reconciliation says so.
+the two disagree the reconciliation says so. Each line is put in one
+bucket by its first match and dated by its start. A line that holds
+"reply_guard" more than once, or a carriage return before its end, can
+therefore hide or misdate a record; the reconciliation lists those lines
+by file and line, whatever their date.
+
+Every input is read before anything is printed. Each of these ends in one
+line on stderr, nothing on stdout and exit code 2:
+  - a missing database, one that does not open within 30 seconds, or one with
+    a stored reply that is not text
+  - an input that cannot be read, or that is not a file (--logs and --gaps
+    also take a pipe or /dev/stdin, once each, and wait for its writer)
+  - a file that disappears or is replaced before it is opened, or that ends
+    before the size it had at the start of the run
+A log or gaps file may grow during the run, and may be renamed once it is
+open. One that is not there at the start is skipped. This is not a snapshot:
+a file cut short and then refilled past its old size is not noticed.
+
+A gaps record ends at a newline only. It counts when it is a JSON object
+whose "ts" is an ISO date, or date and time, not before --since in UTC (a
+time with no offset is taken as UTC). Lines that are not a JSON object, and
+objects without such a "ts", are left out and their numbers reported; blank
+lines and earlier records are not. Texts are grouped by their first 120
+characters. A latency of more than seven digits is left out and reported.
 
 --logs takes file paths (default: logs/bot.launchd.log*, sorted by name).
 Files are read in the order given; the announced mode is tracked per file.
@@ -60,12 +83,20 @@ from __future__ import annotations
 import argparse
 import builtins
 import json
+import os
 import re
 import sqlite3
+import stat
 import statistics
 import sys
+import threading
 from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
+from typing import IO
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -123,6 +154,10 @@ DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?=[ T])")
 STAMP_MAX_CHARS = 26
 MINUTE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}")
 SAFE_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+GAP_TS_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,6})?)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?")
+LATENCY_MAX_DIGITS = 7      # under three hours, in milliseconds
 UNKNOWN_MODE = "?"
 
 # The modes under which the guard can write each action:
@@ -172,10 +207,17 @@ gap texts and every action/kind pair, as it always has.
 """
 
 
-def spoken_violations(db: Path, since: str) -> tuple[int, list[tuple[int, str, str, str]]]:
+DB_OPEN_LIMIT_S = 30.0
+NOT_LOOKED: Mapping[Path, os.stat_result] = MappingProxyType({})
+
+
+def spoken_violations(db: Path, since: str, opened: Callable[[], None] = lambda: None
+                      ) -> tuple[int, list[tuple[int, str, str, str]]]:
+    """`opened` is called once the database is open."""
     # as_uri() percent-escapes the path. Unescaped, a "#" or "?" in it cut
     # off or replaced "?mode=ro", and the open became read-write-create.
     conn = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+    opened()
     rows = conn.execute(
         "SELECT id, created_at, content FROM conversations "
         "WHERE role = 'assistant' AND created_at >= ? ORDER BY id", (since,)
@@ -183,10 +225,44 @@ def spoken_violations(db: Path, since: str) -> tuple[int, list[tuple[int, str, s
     conn.close()
     hits = []
     for row_id, created, content in rows:
+        if not isinstance(created, str) or not isinstance(content, (str, type(None))):
+            raise InputError(f"cannot read the database {db}: a stored reply is not text")
         for sentence, kind in reply_violations(content or ""):
             hits.append((row_id, created[:16], kind, sentence))
             break
     return len(rows), hits
+
+
+def _spoken_violations_in_time(db: Path, since: str) -> tuple[int, list]:
+    """spoken_violations, given up on when the database does not open in time.
+
+    input_error refuses a database that is not a regular file, but a pipe can
+    take its place after that check, and SQLite then waits inside open(), where
+    neither a signal nor its own timeout ends the wait. So the read runs in a
+    daemon thread, which cannot keep the process alive. Only the opening has a
+    limit: a long query on an open database is never cut off.
+    """
+    result: list = []
+    failure: list[BaseException] = []
+    ready = threading.Event()
+
+    def read() -> None:
+        try:
+            result.append(spoken_violations(db, since, ready.set))
+        except BaseException as exc:  # noqa: BLE001 - raised again below
+            failure.append(exc)
+        finally:
+            ready.set()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    if not ready.wait(DB_OPEN_LIMIT_S):
+        raise InputError(f"cannot read the database {db}: it did not open within "
+                         f"{DB_OPEN_LIMIT_S:g} seconds")
+    reader.join()
+    if failure:
+        raise failure[0]
+    return result[0]
 
 
 def _stamp(line: str) -> str:
@@ -256,7 +332,69 @@ def _classify(line: str) -> tuple:
     return ("other",)
 
 
-def scan_logs(log_paths: list[Path], since: str) -> dict:
+class InputError(Exception):
+    """An input that cannot be read; the text is the line for stderr."""
+
+
+@contextmanager
+def _reading(path: Path) -> Iterator[None]:
+    """Turn a failure to open or read `path`, however late, into InputError."""
+    try:
+        yield
+    except OSError as exc:
+        raise InputError(f"cannot read {path}: {exc.strerror or exc}") from exc
+
+
+def _look(path: Path) -> os.stat_result | None:
+    """What is at `path`, or None when nothing is. Any other failure to look is
+    raised; Path.exists() hides or raises it depending on the Python version."""
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
+
+
+def _skip(path: Path, start: Mapping[Path, os.stat_result]) -> bool:
+    """Whether to skip `path` as missing. `start` holds the inputs that were
+    there at the start of the run; one of those is never just missing."""
+    if _look(path) is not None:
+        return False
+    if path in start:
+        raise InputError(f"{path} disappeared before it was read")
+    return True
+
+
+def _open_text(path: Path, extra_flags: int, **how) -> IO[str]:
+    return open(path, opener=lambda name, flags: os.open(name, flags | extra_flags), **how)
+
+
+@contextmanager
+def _whole(path: Path, start: Mapping[Path, os.stat_result], **how) -> Iterator[IO[str]]:
+    """`path` open for reading, checked to be the input seen at the start and,
+    for a regular file, to have given at least the bytes it held then. More is
+    fine: the bot appends to its live log. A pipe has no size to hold it to.
+    """
+    with _reading(path):
+        before = start.get(path) or path.stat()
+        regular = stat.S_ISREG(before.st_mode)
+        # Without O_NONBLOCK, a pipe put in a file's place would be waited for.
+        with _open_text(path, os.O_NONBLOCK if regular else 0, **how) as fh:
+            now = os.fstat(fh.fileno())
+            if not os.path.samestat(before, now):
+                raise InputError(f"{path} was replaced before it was read; run again")
+            first = os.lseek(fh.fileno(), 0, os.SEEK_CUR) if regular else 0
+            yield fh
+            if regular:
+                # The descriptor's own position: at the end, all that was read.
+                read = os.lseek(fh.fileno(), 0, os.SEEK_CUR) - first
+                size = max(before.st_size, now.st_size)
+                if read < size:
+                    raise InputError(f"{path} ended early: {read} of {size} bytes "
+                                     "could be read; run again")
+
+
+def scan_logs(log_paths: list[Path], since: str,
+              start: Mapping[Path, os.stat_result] = NOT_LOOKED) -> dict:
     """One pass over the logs, in the order given; nothing is written.
 
     A line ends at "\\n" only, so line numbers and counts are grep's. The
@@ -271,9 +409,12 @@ def scan_logs(log_paths: list[Path], since: str) -> dict:
     startup: list[dict] = []
     other: list[dict] = []
     files: list[dict] = []
+    by_hand: list[str] = []                 # file:line, counted or before `since`
     startup_rows: list[list[dict]] = []     # per file: counted and kept rows, by line
     for path, label in zip(log_paths, _labels(log_paths)):
-        if not path.exists():
+        with _reading(path):
+            skip = _skip(path, start)
+        if skip:
             files.append({"file": label, "missing": True})
             startup_rows.append([])
             continue
@@ -284,12 +425,15 @@ def scan_logs(log_paths: list[Path], since: str) -> dict:
         source = None       # the before-`since` announcement `mode` came from, if any
         kept: list[dict] = []
         rows: list[dict] = []
-        with path.open(errors="replace", newline="\n") as fh:
+        with _whole(path, start, errors="replace", newline="\n") as fh:
             for number, line in enumerate(fh, 1):
-                for piece in _default_pieces(line):
+                pieces = _default_pieces(line)
+                for piece in pieces:
                     _tally_default(piece, since, guard, hooks)
                 if GUARD_SUBSTRING not in line:
                     continue
+                if len(pieces) > 1 or line.count(GUARD_SUBSTRING) > 1:
+                    by_hand.append(f"{label}:{number}")
                 found = _classify(line)
                 ts = TS_RE.match(line)
                 if ts and ts.group(1) < since:
@@ -327,7 +471,8 @@ def scan_logs(log_paths: list[Path], since: str) -> dict:
         files.append(entry)
         startup_rows.append(sorted(rows, key=lambda r: r["line"]))
     return {"guard": guard, "hooks": hooks, "events": events, "startup": startup,
-            "other": other, "files": files, "startup_rows": startup_rows}
+            "other": other, "files": files, "startup_rows": startup_rows,
+            "by_hand": by_hand}
 
 
 def log_counts(log_paths: list[Path], since: str) -> tuple[Counter, Counter]:
@@ -350,6 +495,7 @@ def reconciliation(scan: dict) -> dict:
     out["excluded_before_since"] = sum(f["excluded_before_since"] for f in present)
     out["all_reply_guard_lines"] = out["sum"] + out["excluded_before_since"]
     out["other_locations"] = [f"{o['file']}:{o['line']}" for o in scan["other"]]
+    out["check_by_hand"] = list(scan["by_hand"])
     out["mode_conflicts"] = sum(e["mode_conflict"] for e in scan["events"])
     out["default_tally_total"] = sum(scan["guard"].values())
     out["default_tallies_match_events"] = scan["guard"] == event_tallies(scan)
@@ -423,47 +569,157 @@ def render_reconciliation(scan: dict, since: str) -> list[str]:
                      f"{rec['default_tally_total']} and differ from (a): they count every "
                      f"action/kind pair, known or not, and read a bare carriage return as "
                      f"a line end, as they always have.")
+    if rec["check_by_hand"]:
+        lines.append(f"  note: read these lines in the log: {', '.join(rec['check_by_hand'])}. "
+                     f"Each holds reply_guard more than once or a carriage return before "
+                     f"its end, and only its first match and first date are used.")
     lines.append(ONLY_EVENTS_SENTENCE)
     return lines
 
 
+def _json_int(digits: str) -> int | str:
+    """A JSON integer; its digits as text when Python refuses to convert it."""
+    try:
+        return int(digits)
+    except ValueError:
+        return digits
+
+
+def _not_json(name: str) -> None:
+    """NaN and Infinity, which Python reads although JSON has no such values."""
+    raise ValueError(name)
+
+
+def _gap_date(ts: object) -> str | None:
+    """The UTC date of a gap record's "ts", or None when it is not a valid one."""
+    if not isinstance(ts, str) or not GAP_TS_RE.fullmatch(ts):
+        return None
+    try:
+        when = datetime.fromisoformat(ts)
+        if when.tzinfo is not None:
+            when = when.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    return when.date().isoformat()
+
+
+def _gap_record(line: str) -> tuple[str | None, tuple, str] | None:
+    """(date, (source, kind, agent), text) of one line, or None when it is
+    not a JSON object that can be read."""
+    try:
+        rec = json.loads(line, parse_int=_json_int, parse_constant=_not_json)
+        if not isinstance(rec, dict):
+            return None
+        # A list or object cannot be part of a Counter key; its text can.
+        key = tuple(str(v) if isinstance(v, (list, dict)) else v
+                    for v in (rec.get("source"), rec.get("kind"), rec.get("agent")))
+        return _gap_date(rec.get("ts")), key, " ".join(str(rec.get("text", "")).split())[:120]
+    except (ValueError, RecursionError):
+        return None
+
+
+def read_gaps(path: Path, since: str,
+              start: Mapping[Path, os.stat_result] = NOT_LOOKED) -> dict:
+    """The gaps file's count, kinds and texts, and what was left out."""
+    gaps = {"count": 0, "kinds": Counter(), "texts": Counter(),
+            "skipped": {"not_a_json_object": 0, "no_valid_timestamp": 0}}
+    with _reading(path):
+        if _skip(path, start):
+            return gaps
+        # Split at "\n" only: a JSON string may hold U+2028 or U+0085 as is.
+        with _whole(path, start, encoding="utf-8", errors="replace", newline="\n") as fh:
+            for line in fh:
+                if not line.strip(" \t\r\n"):
+                    continue
+                record = _gap_record(line)
+                if record is None:
+                    gaps["skipped"]["not_a_json_object"] += 1
+                    continue
+                date, key, text = record
+                if date is None:
+                    gaps["skipped"]["no_valid_timestamp"] += 1
+                elif date >= since:
+                    gaps["count"] += 1
+                    gaps["kinds"][key] += 1
+                    gaps["texts"][text] += 1
+    return gaps
+
+
+def _top_texts(texts: Counter) -> list[str]:
+    return [f"{n}x {t}" for t, n in texts.most_common(10)]
+
+
 def gap_summary(path: Path, since: str) -> tuple[int, Counter, list[str]]:
-    if not path.exists():
-        return 0, Counter(), []
-    kinds, texts, total = Counter(), Counter(), 0
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if str(rec.get("ts", ""))[:10] < since:
-            continue
-        total += 1
-        kinds[(rec.get("source"), rec.get("kind"), rec.get("agent"))] += 1
-        texts[" ".join(str(rec.get("text", "")).split())[:120]] += 1
-    return total, kinds, [f"{n}x {t}" for t, n in texts.most_common(10)]
+    gaps = read_gaps(path, since)
+    return gaps["count"], gaps["kinds"], _top_texts(gaps["texts"])
+
+
+def read_first_audio(log: Path, after: int,
+                     start: Mapping[Path, os.stat_result] = NOT_LOOKED) -> dict:
+    """Latency lines after the first `after`: how many, their median, and how
+    many were left out because the number cannot be a latency."""
+    values, seen, left_out = [], 0, 0
+    with _reading(log):
+        skip = _skip(log, start)
+    if not skip:
+        with _whole(log, start, errors="replace") as fh:
+            for line in fh:
+                m = TURN_RE.search(line)
+                if not m:
+                    continue
+                seen += 1
+                if seen <= after:
+                    continue
+                if len(m.group(1)) > LATENCY_MAX_DIGITS:
+                    left_out += 1
+                else:
+                    values.append(int(m.group(1)))
+    return {"n": len(values), "p50_ms": statistics.median(values) if values else None,
+            "left_out": left_out}
 
 
 def first_audio_p50(log: Path, after: int) -> tuple[int, float | None]:
-    if not log.exists():
-        return 0, None
-    values = []
-    seen = 0
-    with log.open(errors="replace") as fh:
-        for line in fh:
-            m = TURN_RE.search(line)
-            if not m:
-                continue
-            seen += 1
-            if seen > after:
-                values.append(int(m.group(1)))
-    return len(values), (statistics.median(values) if values else None)
+    audio = read_first_audio(log, after)
+    return audio["n"], audio["p50_ms"]
+
+
+def input_error(db: Path, logs: list[Path], gaps: Path) -> str | None:
+    """Why the inputs cannot be used, or None, from their type alone: nothing
+    is opened, because opening a pipe here would block or use it up. A missing
+    log or gaps file is not an error: both have always been skipped."""
+    pipes = []
+    for path in (db, *logs, gaps):
+        try:
+            found = _look(path)
+        except OSError as exc:
+            return f"cannot read {path}: {exc.strerror or exc}"
+        if found is None:
+            if path is db:
+                return f"no database at {db}; name it with --db"
+        elif stat.S_ISFIFO(found.st_mode) and path is not db:
+            if any(os.path.samestat(found, pipe) for pipe in pipes):
+                return f"{path} is a pipe that is named twice; it can be read only once"
+            pipes.append(found)
+        elif not stat.S_ISREG(found.st_mode):
+            return f"{path} is not a file"
+    return None
+
+
+def _since(text: str) -> str:
+    """--since: a real date, written YYYY-MM-DD, because dates are compared as text."""
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a date like 2026-09-25")
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a real date") from None
+    return text
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=HELP_NOTES,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--since", required=True, help="YYYY-MM-DD (UTC for the database)")
+    ap.add_argument("--since", required=True, type=_since, help="YYYY-MM-DD (UTC for the database)")
     ap.add_argument("--db", type=Path, default=REPO / "data" / "jarvis.db")
     ap.add_argument("--logs", type=Path, nargs="*",
                     default=sorted((REPO / "logs").glob("bot.launchd.log*")))
@@ -483,9 +739,37 @@ def main(argv: list[str] | None = None) -> int:
 
     def print(*values: object) -> None:      # --json prints one object, at the end
         if not args.json:
-            builtins.print(*values)
+            # A lone surrogate, which a JSON string can carry, cannot be encoded.
+            builtins.print(*(str(v).encode("utf-8", "replace").decode() for v in values))
 
-    total, hits = spoken_violations(args.db, args.since)
+    # Read everything first: a failure part-way must not leave half a report.
+    live_log = REPO / "logs" / "bot.launchd.log"
+    logs_read = [*args.logs] if args.turn_lines_after is None else [*args.logs, live_log]
+    audio, problem = None, None
+    try:
+        start = {}                  # what was there at the start, before any reading
+        for path in (args.db, *logs_read, args.gaps):
+            with _reading(path):
+                found = _look(path)
+            if found is not None:
+                start[path] = found
+        problem = input_error(args.db, logs_read, args.gaps)
+        if problem is None:
+            total, hits = _spoken_violations_in_time(args.db, args.since)
+            with _reading(args.db):
+                if not os.path.samestat(start[args.db], args.db.stat()):
+                    raise InputError(f"{args.db} was replaced before it was read; run again")
+            scan = scan_logs(args.logs, args.since, start)
+            gaps = read_gaps(args.gaps, args.since, start)
+            if args.turn_lines_after is not None:
+                audio = read_first_audio(live_log, args.turn_lines_after, start)
+    except sqlite3.Error as exc:
+        problem = f"cannot read the database {args.db}: {exc}"
+    except InputError as exc:
+        problem = str(exc)
+    if problem is not None:
+        builtins.print(f"voice_guard_audit: {problem}", file=sys.stderr)
+        return 2
     rate = (len(hits) / total * 100) if total else 0.0
     print(f"Assistant turns since {args.since}: {total}")
     print(f"  spoken refusal/hand-off: {len(hits)} ({rate:.1f} per 100; "
@@ -493,7 +777,6 @@ def main(argv: list[str] | None = None) -> int:
     for row_id, created, kind, sentence in hits[:25]:
         print(f"    #{row_id} {created} {kind}: {sentence[:110]}")
 
-    scan = scan_logs(args.logs, args.since)
     guard, hooks = scan["guard"], scan["hooks"]
     print("Reply guard (bot log):")
     for (action, kind), n in sorted(guard.items()):
@@ -502,21 +785,25 @@ def main(argv: list[str] | None = None) -> int:
     for (hook, name), n in sorted(hooks.items()):
         print(f"  {hook:<7} {name:<28} {n}")
 
-    n_gaps, kinds, top = gap_summary(args.gaps, args.since)
+    n_gaps, kinds, skipped = gaps["count"], gaps["kinds"], gaps["skipped"]
     print(f"Capability gaps logged: {n_gaps}")
     for (source, kind, agent), n in kinds.most_common():
-        print(f"  {source:<12} {kind:<13} {agent or '-':<10} {n}")
-    for line in top:
+        print(f"  {source or '-':<12} {kind or '-':<13} {agent or '-':<10} {n}")
+    for line in _top_texts(gaps["texts"]):
         print(f"    {line}")
+    if any(skipped.values()):
+        print(f"  note: left out {skipped['not_a_json_object']} line(s) that are not a JSON "
+              f"object and {skipped['no_valid_timestamp']} record(s) without a valid ts")
 
     first_audio = None
-    if args.turn_lines_after is not None:
-        live_log = REPO / "logs" / "bot.launchd.log"
-        n, p50 = first_audio_p50(live_log, args.turn_lines_after)
+    if audio is not None:
+        p50 = audio["p50_ms"]
         shown = f"{p50:.0f} ms" if p50 is not None else "n/a"
-        print(f"user_end->first_audio: n={n} p50={shown} "
+        print(f"user_end->first_audio: n={audio['n']} p50={shown} "
               f"(pre-plan p50 {BASELINE_FIRST_AUDIO_P50_MS} ms; gate {BASELINE_FIRST_AUDIO_P50_MS + 150} ms)")
-        first_audio = {"lines_after": args.turn_lines_after, "n": n, "p50_ms": p50}
+        if audio["left_out"]:
+            print(f"  note: left out {audio['left_out']} line(s) whose number cannot be a latency")
+        first_audio = {"lines_after": args.turn_lines_after, **audio}
 
     if args.events:
         for line in render_events(scan):
@@ -557,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
             "workflow_injections": injections,
             "workflow_injections_unrecognised": injections_odd,
             "capability_gaps": {"count": n_gaps, "unrecognised": gaps_odd, "kinds": gap_kinds},
+            "capability_gaps_skipped": skipped,
             "first_audio": first_audio,
             "files": scan["files"],
             "reconciliation": reconciliation(scan),

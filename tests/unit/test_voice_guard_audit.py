@@ -9,10 +9,12 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -982,3 +984,596 @@ def test_the_audit_connection_itself_refuses_a_write(tmp_path, monkeypatch):
     monkeypatch.setattr(audit.sqlite3, "connect", lambda *a, **k: Spy(real(*a, **k)))
     audit.spoken_violations(db, "2026-01-01")
     assert len(refused) == 1 and "readonly" in refused[0]
+
+
+# -- lines to read by hand ----------------------------------------------------
+
+EVENT = "2026-09-26 09:01:00,000 INFO x: reply_guard action=logged kind=refusal"
+OLD_EVENT = "2026-09-20 09:01:00,000 INFO x: reply_guard action=logged kind=refusal"
+PLAIN = "2026-09-26 09:01:00,000 INFO x: something else"
+
+
+def _byte_log(tmp_path: Path, *lines: str) -> Path:
+    return _write_bytes_log(tmp_path, "only.log", "".join(f"{x}\n" for x in lines).encode())
+
+
+@pytest.mark.parametrize("joint", ["\r", " "])
+def test_a_second_record_on_one_line_is_located(fx, capsys, joint):
+    log = _byte_log(fx, EVENT + joint + EVENT, EVENT)
+    out = _run(capsys, fx, "--reconcile", logs=(log.name,))
+    assert "  note: read these lines in the log: only.log:1. " in out
+    assert "  all lines containing reply_guard: 2 " in out      # still grep's count
+    data = json.loads(_run(capsys, fx, "--json", logs=(log.name,)))
+    assert data["reconciliation"]["check_by_hand"] == ["only.log:1"]
+
+
+def test_opposite_differences_that_cancel_in_the_tallies_are_located(tmp_path):
+    # Line 1 hides a new event behind an old date; line 2 gives an old event
+    # a new date. The two readings then agree on the total, so the
+    # comparison of tallies says nothing.
+    log = _byte_log(tmp_path, OLD_EVENT + "\r" + EVENT, PLAIN + "\r" + OLD_EVENT)
+    rec = audit.reconciliation(audit.scan_logs([log], SINCE))
+    assert rec["default_tallies_match_events"] is True
+    assert rec["check_by_hand"] == ["only.log:1", "only.log:2"]
+
+
+def test_ordinary_and_crlf_lines_are_not_listed(fx, capsys):
+    assert "read these lines" not in _run(capsys, fx, "--events")
+    log = _write_bytes_log(fx, "crlf.log", LOG_B.replace("\n", "\r\n").encode())
+    data = json.loads(_run(capsys, fx, "--json", logs=("a.log", log.name)))
+    assert data["reconciliation"]["check_by_hand"] == []
+
+
+# -- inputs that cannot be read -----------------------------------------------
+
+def _refused(capsys, argv: list[str]) -> str:
+    assert audit.main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("voice_guard_audit: ") and captured.err.count("\n") == 1
+    return captured.err
+
+
+@pytest.mark.parametrize("extra", [(), ("--events",), ("--json",)])
+def test_a_missing_database_is_one_line_and_exit_2(fx, capsys, extra):
+    (fx / "t.db").unlink()
+    before = sorted(p.name for p in fx.iterdir())
+    assert "no database at " in _refused(capsys, _argv(fx, *extra))
+    assert sorted(p.name for p in fx.iterdir()) == before
+
+
+@pytest.mark.parametrize("flag", ["--db", "--logs", "--gaps"])
+def test_a_directory_in_place_of_a_file_is_one_line_and_exit_2(fx, capsys, flag):
+    folder = fx / "folder"
+    folder.mkdir()
+    argv = _argv(fx)
+    argv[argv.index(flag) + 1] = str(folder)
+    assert f"{folder} is not a file" in _refused(capsys, argv)
+
+
+def test_a_file_that_is_not_the_bots_database_is_one_line_and_exit_2(fx, capsys):
+    (fx / "t.db").write_text("not a database, but long enough to be read as one " * 20)
+    assert "cannot read the database" in _refused(capsys, _argv(fx))
+    (fx / "t.db").unlink()
+    sqlite3.connect(fx / "t.db").close()
+    assert "no such table: conversations" in _refused(capsys, _argv(fx))
+
+
+# -- inputs that fail while they are being read --------------------------------
+
+FLAGS = [(), ("--events",), ("--reconcile",), ("--json",)]
+AUDIO = ("--turn-lines-after", "0")
+
+
+@pytest.fixture
+def live(fx, monkeypatch):
+    """`fx` with a live log, which --turn-lines-after reads on its own."""
+    monkeypatch.setattr(audit, "REPO", fx)
+    (fx / "logs").mkdir()
+    (fx / "logs" / "bot.launchd.log").write_text(LOG_A)
+    return fx
+
+
+INPUTS = ["b.log", "gaps.jsonl", "logs/bot.launchd.log"]
+
+
+class _FailsAfterOneLine:
+    """An open file whose first line reads and whose second raises EIO."""
+
+    def __init__(self, handle):
+        self.handle, self.lines = handle, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.handle.close()
+
+    def __iter__(self):
+        return self
+
+    def fileno(self):
+        return self.handle.fileno()
+
+    def __next__(self):
+        self.lines += 1
+        if self.lines > 1:
+            raise OSError(5, "Input/output error")
+        return next(self.handle)
+
+    def read(self, *_size):
+        raise OSError(5, "Input/output error")
+
+
+@pytest.mark.parametrize("extra", FLAGS)
+@pytest.mark.parametrize("name", INPUTS)
+def test_a_read_that_fails_part_way_prints_nothing(live, capsys, monkeypatch, name, extra):
+    real, target = audit._open_text, live / name
+
+    def opened(path, *args, **kwargs):
+        handle = real(path, *args, **kwargs)
+        return _FailsAfterOneLine(handle) if path == target else handle
+
+    monkeypatch.setattr(audit, "_open_text", opened)
+    assert _refused(capsys, _argv(live, *AUDIO, *extra)) == (
+        f"voice_guard_audit: cannot read {target}: Input/output error\n")
+
+
+@pytest.mark.parametrize("extra", FLAGS)
+@pytest.mark.parametrize("name", INPUTS)
+@pytest.mark.parametrize("nth", [1, 2])
+def test_permission_lost_at_any_open_never_prints_a_partial_report(
+        live, capsys, monkeypatch, name, extra, nth):
+    """The nth open is refused. A file the script opens fewer than n times is
+    read normally, so the run must then be the ordinary report."""
+    argv = _argv(live, *AUDIO, *extra)
+    assert audit.main(argv) == 0
+    ordinary = capsys.readouterr().out
+    real, target, opens = audit._open_text, live / name, []
+
+    def opened(path, *args, **kwargs):
+        if path == target:
+            opens.append(1)
+            if len(opens) == nth:
+                raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "_open_text", opened)
+    if nth == 1:
+        assert "Permission denied" in _refused(capsys, argv)
+    else:
+        assert audit.main(argv) == 0 and capsys.readouterr().out == ordinary
+        assert len(opens) == 1
+
+
+@pytest.mark.parametrize("extra", FLAGS)
+@pytest.mark.parametrize("name", INPUTS)
+def test_an_input_removed_after_the_checks_is_not_an_empty_result(
+        live, capsys, monkeypatch, name, extra):
+    checked = audit.input_error
+
+    def then_removed(*args):
+        problem = checked(*args)
+        (live / name).unlink()
+        return problem
+
+    monkeypatch.setattr(audit, "input_error", then_removed)
+    assert _refused(capsys, _argv(live, *AUDIO, *extra)) == (
+        f"voice_guard_audit: {live / name} disappeared before it was read\n")
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="root ignores file modes")
+@pytest.mark.parametrize("name", [*INPUTS, "t.db"])
+def test_a_file_with_mode_000_is_one_line_and_exit_2(live, capsys, name):
+    (live / name).chmod(0)
+    assert str(live / name) in _refused(capsys, _argv(live, *AUDIO))
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="root ignores file modes")
+def test_a_log_in_a_folder_that_cannot_be_searched_is_not_skipped_as_missing(fx, capsys):
+    folder = fx / "closed"
+    folder.mkdir()
+    (folder / "c.log").write_text(LOG_B)
+    folder.chmod(0)
+    try:
+        assert "Permission denied" in _refused(capsys, _argv(fx, logs=("closed/c.log",)))
+    finally:
+        folder.chmod(0o700)
+
+
+# -- pipes, in a child process that is killed if it hangs ----------------------
+
+PIPE_LIMIT_S = 30
+
+
+def _script(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """The script as a process. subprocess.run kills it at the limit, so a
+    blocked open fails the test instead of hanging the suite."""
+    return subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True,
+                          text=True, timeout=PIPE_LIMIT_S, **kwargs)
+
+
+def _with_writer(pipe: Path, text: str, argv: list[str]) -> subprocess.CompletedProcess:
+    """`_script` while another process writes `text` into `pipe`."""
+    writer = subprocess.Popen([sys.executable, "-c",
+                               "import sys; open(sys.argv[1], 'w').write(sys.argv[2])",
+                               str(pipe), text])
+    try:
+        return _script(argv)
+    finally:
+        writer.kill()
+        writer.wait()
+
+
+def test_a_pipe_as_the_database_is_refused_and_never_waited_for(fx):
+    os.mkfifo(fx / "db.fifo")
+    argv = _argv(fx)
+    argv[argv.index("--db") + 1] = str(fx / "db.fifo")
+    done = _script(argv)
+    assert (done.returncode, done.stdout) == (2, "")
+    assert done.stderr == f"voice_guard_audit: {fx / 'db.fifo'} is not a file\n"
+
+
+@pytest.mark.parametrize("flag", ["--logs", "--gaps"])
+def test_a_log_or_gaps_pipe_gives_the_same_report_as_the_file(fx, flag):
+    argv = _argv(fx, "--json", logs=("a.log",))
+    source = fx / ("a.log" if flag == "--logs" else "gaps.jsonl")
+    (fx / "pipes").mkdir()
+    pipe = fx / "pipes" / source.name
+    os.mkfifo(pipe)
+    ordinary = _script(argv)
+    argv[argv.index(flag) + 1] = str(pipe)
+    piped = _with_writer(pipe, source.read_text(), argv)
+    assert (piped.returncode, piped.stderr) == (0, "")
+    assert piped.stdout == ordinary.stdout
+
+
+def test_a_log_on_standard_input_is_read(fx):
+    done = _script(_argv(fx, "--json", logs=("/dev/stdin",)), input=LOG_B)
+    assert done.returncode == 0, done.stderr
+    assert len(json.loads(done.stdout)["events"]) == 2
+
+
+# -- the gaps file: lines, records and timestamps ------------------------------
+
+GAP = {"ts": "2026-09-26T00:00:00+00:00", "source": "s", "kind": "k", "agent": None,
+       "text": "one"}
+
+
+def _gaps(capsys, root: Path, body: str) -> dict:
+    """The JSON facts for a gaps file; the text report must succeed as well."""
+    (root / "gaps.jsonl").write_bytes(body.encode())
+    text = _run(capsys, root)
+    data = json.loads(_run(capsys, root, "--json"))
+    skipped = data["capability_gaps_skipped"]
+    assert f"Capability gaps logged: {data['capability_gaps']['count']}\n" in text
+    assert ("  note: left out" in text) == any(skipped.values())
+    return {**data["capability_gaps"], **skipped}
+
+
+@pytest.mark.parametrize("ts, counted", [
+    ("2026-09-26T00:00:00+00:00", 1), ("2026-09-26T00:00:00Z", 1),
+    ("2026-09-26 10:00:00", 1), ("2026-09-25", 1), ("2026-09-24T23:59:59+00:00", 0),
+    ("2026-09-24T23:30:00-05:00", 1),       # 04:30 UTC on the 25th
+    ("2026-09-25T01:00:00+05:00", 0),       # 20:00 UTC on the 24th
+])
+def test_a_valid_timestamp_is_compared_as_a_utc_date(fx, capsys, ts, counted):
+    got = _gaps(capsys, fx, json.dumps({**GAP, "ts": ts}) + "\n")
+    assert (got["count"], got["no_valid_timestamp"]) == (counted, 0)
+
+
+@pytest.mark.parametrize("ts", [
+    None, "", "not a date", 5, 20260926, True, ["2026-09-26"], {"a": 1}, "9999", "20260926",
+    "2026-W39-6", "2026-99-99T00:00:00", "2026-09-26T99:00:00", "2026-09-26garbage", "2026-09-26T10:00:00+01:75", "2026-09-26T10", "2026-09-26T10:00:00+25:00",
+    " 2026-09-26", "2026-09-26\n", "9999-12-31T23:59:59-23:00",
+    "\uff12\uff10\uff12\uff16-09-26"])
+def test_a_record_without_a_valid_timestamp_is_left_out_and_counted(fx, capsys, ts):
+    got = _gaps(capsys, fx, json.dumps(GAP) + "\n" + json.dumps({**GAP, "ts": ts}) + "\n")
+    assert (got["count"], got["no_valid_timestamp"], got["not_a_json_object"]) == (1, 1, 0)
+
+
+def test_a_record_with_no_timestamp_key_is_left_out_and_counted(fx, capsys):
+    got = _gaps(capsys, fx, '{"source": "s", "kind": "k"}\n')
+    assert (got["count"], got["no_valid_timestamp"]) == (0, 1)
+
+
+@pytest.mark.parametrize("line", ['["a"]', "[]", "7", '"text"', "null", "true", "not json",
+                                  "\u2028", '{"ts": "2026-09-26", "text": ' + "[" * 200_000,
+                                  *[f'{{"ts": "2026-09-26", "n": {word}}}'
+                                    for word in ("NaN", "Infinity", "-Infinity")]])
+def test_a_line_that_is_not_an_object_is_left_out_and_counted(fx, capsys, line):
+    got = _gaps(capsys, fx, f"{line}\n\n \t\n{json.dumps(GAP)}\n")
+    assert (got["count"], got["not_a_json_object"], got["no_valid_timestamp"]) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("char", ["\u2028", "\u2029", "\x85", "\x7f"])
+def test_a_line_separator_inside_a_string_does_not_end_the_record(fx, capsys, char):
+    record = json.dumps({**GAP, "text": f"a{char}b"}, ensure_ascii=False)
+    got = _gaps(capsys, fx, f"{record}\r\n{record}")
+    assert (got["count"], got["not_a_json_object"]) == (2, 0)
+
+
+def test_the_bots_own_gap_writer_and_the_audit_agree_on_lines(fx, capsys):
+    from jarvis.voice_workflows import log_capability_gap
+    path = fx / "gaps.jsonl"
+    path.unlink()
+    for text in ("plain", "a\u2028b", "a\x85b", "a\nb\rc"):
+        log_capability_gap(source="s", kind="k", text=text, path=path)
+    got = _gaps(capsys, fx, path.read_text(encoding="utf-8"))
+    assert (got["count"], got["not_a_json_object"], got["no_valid_timestamp"]) == (4, 0, 0)
+
+
+@pytest.mark.parametrize("field", ["n", "text", "source", "ts"])
+def test_an_integer_too_long_to_convert_does_not_stop_the_run(fx, capsys, field):
+    body = json.dumps({**GAP, field: 0}).replace(f'"{field}": 0', f'"{field}": ' + "9" * 5000)
+    got = _gaps(capsys, fx, body + "\n")
+    assert got["not_a_json_object"] == 0
+    assert (got["count"], got["no_valid_timestamp"]) == ((0, 1) if field == "ts" else (1, 0))
+
+
+@pytest.mark.parametrize("record", [
+    {}, {"source": "s"}, {"kind": "k"}, {"source": None, "kind": None},
+    {"source": ["a"], "kind": {"b": 1}, "agent": ["c"]}, {"source": 5, "kind": True}])
+def test_a_record_with_missing_or_odd_fields_is_still_counted(fx, capsys, record):
+    got = _gaps(capsys, fx, json.dumps({"ts": "2026-09-27", **record}) + "\n")
+    assert (got["count"], got["unrecognised"], got["kinds"]) == (1, 1, [])
+
+
+def test_a_lone_surrogate_in_a_gap_text_does_not_stop_the_report(fx):
+    (fx / "gaps.jsonl").write_text(json.dumps({**GAP, "text": "a\ud800b"}) + "\n")
+    done = _script(_argv(fx), env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    assert (done.returncode, done.stderr) == (0, "")
+    assert "    1x a?b\n" in done.stdout
+
+
+# -- what callers of the script and its helpers can rely on --------------------
+
+def test_the_json_adds_one_key_and_the_helpers_keep_their_shapes(fx, capsys):
+    data = json.loads(_run(capsys, fx, "--json"))
+    assert data["capability_gaps_skipped"] == {"not_a_json_object": 0, "no_valid_timestamp": 0}
+    assert list(data) == [
+        "since", "database", "guard_tallies", "workflow_injections",
+        "workflow_injections_unrecognised", "capability_gaps", "capability_gaps_skipped",
+        "first_audio", "files", "reconciliation", "startup_setting_lines",
+        "events_by_mode", "events"]
+    assert list(data["capability_gaps"]) == ["count", "unrecognised", "kinds"]
+    absent = fx / "absent"
+    assert audit.gap_summary(fx / "gaps.jsonl", SINCE) == (
+        1, Counter({("reply_guard", "refusal", None): 1}), ["1x SYNTHETIC-GAP-TEXT"])
+    assert audit.gap_summary(absent, SINCE) == (0, Counter(), [])
+    assert audit.first_audio_p50(fx / "a.log", 0) == (1, 900)
+    assert audit.first_audio_p50(absent, 0) == (0, None)
+    assert audit.input_error(fx / "t.db", [fx / "a.log", absent], absent) is None
+
+
+# -- inputs that change while they are being read ------------------------------
+
+class _ChangesAfterOneLine(_FailsAfterOneLine):
+    """An open file that calls `change` after its first line, then reads on."""
+
+    def __init__(self, handle, change):
+        super().__init__(handle)
+        self.change = change
+
+    def __next__(self):
+        self.lines += 1
+        if self.lines == 2:
+            self.change()
+        return next(self.handle)
+
+
+ROWS = 5000        # far more than one read buffer holds, so a cut is met on the way
+LONG = {
+    "b.log": EVENT + "\n",
+    "gaps.jsonl": json.dumps(GAP) + "\n",
+    "logs/bot.launchd.log": "TURN user_end->first_audio = 900ms\n",
+}
+
+
+def _counted(data: dict, name: str) -> int:
+    if name == "b.log":
+        return sum(event["file"] == "b.log" for event in data["events"])
+    return data["capability_gaps"]["count"] if name == "gaps.jsonl" else data["first_audio"]["n"]
+
+
+@pytest.fixture
+def changing(live, monkeypatch):
+    """Arrange for `change(path)` to run while the named input is being read."""
+    def arrange(name: str, change):
+        target, real = live / name, audit._open_text
+        target.write_text(LONG[name] * ROWS)
+
+        def opened(path, *args, **kwargs):
+            handle = real(path, *args, **kwargs)
+            return _ChangesAfterOneLine(handle, lambda: change(target)) \
+                if path == target else handle
+
+        monkeypatch.setattr(audit, "_open_text", opened)
+        return target
+    return arrange
+
+
+@pytest.mark.parametrize("extra", FLAGS)
+@pytest.mark.parametrize("name", INPUTS)
+@pytest.mark.parametrize("kept", ["1000 whole lines", "1000 lines and a piece", "nothing"])
+def test_a_file_cut_short_while_it_is_read_is_an_error(live, changing, capsys, name, kept, extra):
+    size = {"1000 whole lines": 1000 * len(LONG[name]), "nothing": 0,
+            "1000 lines and a piece": 1000 * len(LONG[name]) + 9}[kept]
+    target = changing(name, lambda path: os.truncate(path, size))
+    # The buffer read before the cut may already hold more than was kept.
+    err = _refused(capsys, _argv(live, *AUDIO, *extra))
+    assert err.startswith(f"voice_guard_audit: {target} ended early: ")
+    assert err.endswith(f" of {ROWS * len(LONG[name])} bytes could be read; run again\n")
+
+
+@pytest.mark.parametrize("name", INPUTS)
+def test_a_file_cut_short_before_it_is_opened_is_an_error(live, capsys, monkeypatch, name):
+    checked, target = audit.input_error, live / name
+    target.write_text(LONG[name] * 10)
+
+    def then_cut(*args):
+        os.truncate(target, 5 * len(LONG[name]))
+        return checked(*args)
+
+    monkeypatch.setattr(audit, "input_error", then_cut)
+    assert "ended early: " in _refused(capsys, _argv(live, *AUDIO))
+
+
+def _append(path: Path) -> None:
+    with open(path, "ab") as out:
+        out.write((LONG.get(path.name) or LONG[f"logs/{path.name}"]).encode() * 3)
+
+
+def _rotate(path: Path) -> None:
+    path.rename(path.with_name(path.name + ".old"))
+    path.touch()
+
+
+@pytest.mark.parametrize("name", INPUTS)
+@pytest.mark.parametrize("change, more", [(_append, 3), (_rotate, 0)])
+def test_a_file_that_grows_or_is_renamed_while_it_is_read_is_read_whole(
+        live, changing, capsys, name, change, more):
+    changing(name, change)
+    data = json.loads(_run(capsys, live, *AUDIO, "--json"))
+    assert _counted(data, name) == ROWS + more
+
+
+# Something else takes an input's place after the checks.
+SWAP = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from scripts import voice_guard_audit as audit
+audit.DB_OPEN_LIMIT_S = 1.0
+target, other = Path(sys.argv[2]), sys.argv[3]
+audit.REPO = Path(sys.argv[4])
+checked = audit.input_error
+def then_swapped(*args):
+    problem = checked(*args)
+    data = target.read_bytes()
+    target.rename(str(target) + ".old")
+    if other == "pipe":
+        os.mkfifo(target)
+    else:
+        target.write_bytes(data if other == "copy" else b"")
+    return problem
+audit.input_error = then_swapped
+sys.exit(audit.main(sys.argv[5:]))
+"""
+
+
+def _swapped(root: Path, name: str, other: str, *extra: str) -> str:
+    done = subprocess.run([sys.executable, "-c", SWAP, str(REPO), str(root / name), other,
+                           str(root), *_argv(root, *AUDIO, *extra)],
+                          capture_output=True, text=True, timeout=PIPE_LIMIT_S)
+    assert (done.returncode, done.stdout) == (2, "")
+    return done.stderr
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_a_pipe_put_in_the_databases_place_ends_the_run_in_time(live, extra):
+    assert _swapped(live, "t.db", "pipe", *extra) == (
+        f"voice_guard_audit: cannot read the database {live / 't.db'}: "
+        "it did not open within 1 seconds\n")
+
+
+@pytest.mark.parametrize("name, other", [
+    *[(name, other) for name in INPUTS for other in ("pipe", "copy", "empty")], ("t.db", "copy")])
+def test_an_input_replaced_after_the_checks_is_an_error(live, name, other):
+    assert _swapped(live, name, other) == (
+        f"voice_guard_audit: {live / name} was replaced before it was read; run again\n")
+
+
+def test_only_opening_the_database_has_a_limit_not_reading_it(fx, capsys, monkeypatch):
+    real = audit.reply_violations
+
+    def slow(text):
+        time.sleep(0.5)
+        return real(text)
+
+    ordinary = _run(capsys, fx)
+    monkeypatch.setattr(audit, "DB_OPEN_LIMIT_S", 0.3)
+    monkeypatch.setattr(audit, "reply_violations", slow)
+    assert _run(capsys, fx) == ordinary
+
+
+def test_an_unexpected_failure_in_the_database_thread_is_not_hidden(fx, monkeypatch):
+    def broken(_text):
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(audit, "reply_violations", broken)
+    with pytest.raises(RuntimeError, match="synthetic"):
+        audit.main(_argv(fx))
+
+
+# -- pipes named twice, other kinds of file, and values that cannot be right ---
+
+@pytest.mark.parametrize("first, second", [("--logs", "--logs"), ("--logs", "--gaps")])
+def test_a_pipe_named_twice_is_refused_before_it_is_opened(fx, first, second):
+    os.mkfifo(fx / "twice")
+    argv = _argv(fx, logs=("a.log",))
+    argv[argv.index(first) + 1] = str(fx / "twice")
+    argv.insert(argv.index(second) + 1, str(fx / "twice"))
+    if second == "--gaps":
+        del argv[argv.index("--gaps") + 2]
+    done = _script(argv)
+    assert (done.returncode, done.stdout) == (2, "")
+    assert "named twice" in done.stderr and done.stderr.count("\n") == 1
+
+
+def test_a_live_log_pipe_is_not_read_for_both_the_events_and_the_latency(live, capsys):
+    log = live / "logs" / "bot.launchd.log"
+    log.unlink()
+    os.mkfifo(log)
+    argv = _argv(live, *AUDIO, logs=("logs/bot.launchd.log",))
+    assert "named twice" in _refused(capsys, argv)
+
+
+def test_one_regular_log_may_be_read_for_both(live, capsys):
+    data = json.loads(_run(capsys, live, *AUDIO, "--json", logs=("logs/bot.launchd.log",)))
+    assert data["first_audio"] == {"lines_after": 0, "n": 1, "p50_ms": 900, "left_out": 0}
+
+
+@pytest.mark.parametrize("flag", ["--db", "--logs", "--gaps"])
+def test_a_device_is_refused(fx, capsys, flag):
+    argv = _argv(fx)
+    argv[argv.index(flag) + 1] = "/dev/zero"
+    assert _refused(capsys, argv) == "voice_guard_audit: /dev/zero is not a file\n"
+
+
+@pytest.mark.parametrize("flag", ["--db", "--logs", "--gaps"])
+def test_a_path_through_a_file_is_an_error_not_a_missing_file(fx, capsys, flag):
+    argv = _argv(fx)
+    argv[argv.index(flag) + 1] = str(fx / "a.log" / "x")
+    assert "Not a directory" in _refused(capsys, argv)
+
+
+def test_a_number_that_cannot_be_a_latency_is_left_out_and_reported(live, capsys):
+    line = "TURN user_end->first_audio = {}ms\n"
+    (live / "logs" / "bot.launchd.log").write_text(
+        "".join(line.format(n) for n in ("9" * 5000, "9" * 400, "8" * 400, 12345678, 700, 900)))
+    assert ("n=2 p50=800 ms" in (text := _run(capsys, live, *AUDIO))
+            and "  note: left out 4 line(s) whose number cannot be a latency\n" in text)
+    # The count of lines to pass over is grep's, so it includes those lines.
+    data = json.loads(_run(capsys, live, "--turn-lines-after", "3", "--json"))
+    assert data["first_audio"] == {"lines_after": 3, "n": 2, "p50_ms": 800, "left_out": 1}
+
+
+@pytest.mark.parametrize("column", ["content", "created_at"])
+def test_a_stored_reply_that_is_not_text_is_an_error(fx, capsys, column):
+    with sqlite3.connect(fx / "t.db") as conn:
+        conn.execute(f"UPDATE conversations SET {column} = x'32303237' WHERE id = 3")
+    conn.close()
+    assert "a stored reply is not text" in _refused(capsys, _argv(fx))
+
+
+@pytest.mark.parametrize("since", ["yesterday", "", "2026-9-1", "2026-13-01", "2026-02-30",
+                                   "20260925", "2026-09-25T00:00", "\uff12026-09-25"])
+def test_a_cutoff_that_is_not_a_date_is_refused(fx, capsys, since):
+    with pytest.raises(SystemExit) as stop:
+        audit.main(["--since", since, *_argv(fx)[2:]])
+    captured = capsys.readouterr()
+    assert (stop.value.code, captured.out) == (2, "")
+    assert "argument --since" in captured.err
