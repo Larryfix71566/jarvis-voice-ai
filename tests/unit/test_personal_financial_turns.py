@@ -1,4 +1,5 @@
 """WS-01 / CX-47. No external service, personal history or live accounts."""
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -110,3 +111,92 @@ def test_retained_history_and_tool_data_are_withheld_before_projection():
         assert messages[10]["content"] == "What is a direct deposit?"
         assert "000123456789" not in messages[11]["content"]
         assert "$420.00" in messages[11]["content"]
+
+
+# Frozen acceptance matrix from the ca5c4392 replay. Exercise both entry paths.
+PRIVATE = [
+    "Has my pay hit yet?",
+    "How much was my bonus this month?",
+    "How much did I earn last month?",
+    "How much was my most recent ACH credit?",
+    "What did I spend on groceries last month?",
+    "What was my last deposit?",
+    "When did my paycheck clear?",
+    "Show my direct deposits.",
+    "How much was my last direct deposit?",
+    "When was my last paycheck deposited?",
+]
+FOLLOW = [
+    "Who sent it?", "What was the net amount?", "How much did they withhold?",
+    "How much?", "When did it clear?", "And the one before that?",
+]
+PUBLIC = ["What is compound interest?", "What is a paycheck?", "Show the weather radar."]
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "spoken"])
+@pytest.mark.parametrize("text", PRIVATE + FOLLOW + PUBLIC)
+async def test_turn_policy(session, monkeypatch, typed, text):
+    runtime, service, pair, pusher, native = session
+    runtime.alive = True
+
+    async def confirm(frame):
+        if isinstance(frame, InterruptionFrame):
+            runtime.interruption_passed._waiting[frame.id].set_result(True)
+
+    pusher.push.side_effect = confirm
+    monkeypatch.setattr(pipeline, "_persist", Mock())
+
+    async def send(is_typed, prompt):
+        if is_typed:
+            assert await pipeline.start_typed_turn(runtime, pusher, pair, prompt, "typed:probe")
+        else:
+            await voice.spoken(runtime, pair.user(), prompt)
+
+    try:
+        if text in FOLLOW:
+            await send(not typed, "Show my direct deposits.")
+            assert not native.requests, "The private precursor reached the recorder"
+        await send(typed, text)
+        if text in PUBLIC:
+            assert len(native.requests) == 1
+            assert native.requests[0][1]["messages"][-1]["content"] == text
+        else:
+            assert not native.requests, "Private turn reached the recording client"
+            assert pusher.push.await_args.args[0].text == PRIVATE_REPLY
+            assert text not in repr(pair.user().context.get_messages())
+    finally:
+        await service.cleanup()
+
+
+@pytest.mark.parametrize("key", ["last_deposit", "paycheck", "ach_credit", "net_pay", "payroll", "direct_deposit"])
+async def test_tool_redaction(session, key):
+    runtime, service, pair, pusher, native = session
+    marker = "syntheticCanary"
+    try:
+        context = pair.user().context
+        message = {"role": "tool", "tool_call_id": "t1", "content": json.dumps({key: marker})}
+        context.add_message(message)
+        service._withhold_account_details(context)
+        assert marker not in message["content"], "Synthetic amount survived tool withholding"
+        assert not native.requests
+    finally:
+        await service.cleanup()
+
+@pytest.mark.parametrize("text", [
+    "What is an ACH credit?", "How is net pay calculated?",
+    "How do I earn airline miles?", "How much time did I spend on this?",
+    "Did I spend time with the team?", "How much do bakers earn?",
+    "What is a performance bonus?", "How does tax withholding work?",
+])
+def test_general_questions_do_not_inherit_financial_context(text):
+    assert not detect_personal_account(text, follow_up=True)
+
+
+@pytest.mark.parametrize("text", [
+    "What was our last ACH debit?", "What did we earn in December?",
+    "How much did we spend on fuel?", "Show me my net pay.",
+    "What was my quarterly bonus?", "What's my gross pay?",
+    '{"netPay": "synthetic"}', '{"incoming_ach_credit_amount": "synthetic"}',
+])
+def test_personal_finance_variants(text):
+    assert detect_personal_account(text)

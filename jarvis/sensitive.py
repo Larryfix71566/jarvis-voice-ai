@@ -289,6 +289,15 @@ _TRANSACTION = (r"(?:deposits?|pay[\s-]?checks?|pay[\s-]?stubs?|payroll|salary|"
                 r"paydays?|take[\s-]?home pay|withdrawals?|bank transfers?|direct debits?|"
                 r"account activity|(?:bank |card )?transactions?)")
 _PERSONAL_TRANSACTION_RES = (
+    # A personal earnings or spending question need not contain an amount.
+    # Keep definitions and questions about how to earn points or spend time public.
+    re.compile(r"(?i)\b(?:my|our|your)\s+(?:(?:last|latest|most|recent|next|pending|"
+               r"monthly|quarterly|annual|yearly|performance|gross|net|take-home)\s+){0,4}"
+               r"(?:pay|bonus(?:es)?|earnings|income|spending|expenses|"
+               r"ach[\s-]+(?:credits?|debits?|transfers?))\b"),
+    re.compile(r"(?i)\b(?:what|how much)\s+(?:did|do|have|will|are)\s+(?:i|we)\s+"
+               r"(?:earn(?:ed|ing)?|spen(?:d|t|ding))\b"
+               r"(?!\s+(?:time|hours?|minutes?|days?|points?|miles?|credits?)\b)"),
     re.compile(rf"(?i)\b(?:my|our|your)\s+(?:(?:last|latest|first|most|recent|next|pending|direct|bank|cash|"
                rf"previous|scheduled|monthly|weekly|net|gross|payroll|incoming|ach|checking|savings|"
                rf"two|three|four|five|ten|\d{{1,3}})\s+){{0,4}}{_TRANSACTION}\b"),
@@ -312,7 +321,8 @@ _PERSONAL_TRANSACTION_RES = (
     re.compile(rf"(?i)\b(?:show|list|check|find|read)\s+(?:me\s+)?(?:the\s+)?"
                rf"(?:direct\s+)?{_TRANSACTION}\b"),
     # Labeled tool data, including JSON with snake_case keys.
-    re.compile(rf"(?i)\b(?:[\w-]+_)?(?:{_TRANSACTION}|balance)(?:_[\w-]+)?[\"']?\s*[:=]"),
+    re.compile(rf"(?i)\b(?:[\w-]+_)?(?:{_TRANSACTION}|balance|"
+               rf"ach[\s_-]?(?:credit|debit|transfer)s?|(?:net|gross)[\s_-]?pay|bonus(?:es)?)(?:_[\w-]+)?[\"']?\s*[:=]"),
 )
 # Only in a financial exchange. Do not classify an isolated "How much?"
 # or a day-of-week question as a transaction in an ordinary session.
@@ -323,8 +333,9 @@ _FINANCIAL_FOLLOW_UP = re.compile(
     r"(?:how much|when|what date|what amount|which day|how many|what time|how often)"
     r"(?: exactly)?(?=[?.! ]*$)|"
     r"how much (?:more|less|before|after|in total|did (?:i|we)|came in|went out)|"
-    r"(?:when|where|what|which|why|how|did|has|was|is|can you|show|read|check|tell me)\b.{0,24}"
-    r"\b(?:it|that|those|them|the amount|the date|(?:the |an)?(?:other|previous|last|next) one)|"
+    r"(?:what|how much|how many)\b.{0,30}\b(?:withhold|withheld|deducted|deduct|taken out)|"
+    r"(?:who|when|where|what|which|why|how|did|has|was|is|can you|show|read|check|tell me)\b.{0,24}"
+    r"\b(?:it|that|those|them|(?:the )?(?:net |gross )?amount|the date|(?:the |an)?(?:other|previous|last|next) one)|"
     r"(?:the )?(?:one (?:before|after)|(?:previous|prior|next|last|other|first|second) "
     r"(?:one|week|month|year|\w+day))|"
     r"(?:yesterday|today|again|before taxes|after taxes|gross|net)|\$\s*\d+)\b"
