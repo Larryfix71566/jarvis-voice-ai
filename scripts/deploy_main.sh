@@ -1,7 +1,11 @@
 #!/bin/bash
-# DEPLOY-MAIN: deploy GitHub main to production (~/jarvis-voice-ai-clean).
+# DEPLOY-MAIN: deploy GitHub main, or one chosen commit of next, to
+# production (~/jarvis-voice-ai-clean).
 # Run it from any checkout of this repository, production included:
-#   RUN_LIVE=1 bash scripts/deploy_main.sh             fresh verification
+#   RUN_LIVE=1 bash scripts/deploy_main.sh             fresh verification of main
+#   RUN_LIVE=1 bash scripts/deploy_main.sh --next COMMIT   the same, for a commit on next
+# --next takes the full 40-character commit. It must be on origin/next.
+# Either target must contain the installed build. ROLLBACK.sh is the way back.
 # Read scripts/deploy_verify.py for live prerequisites. Confirm subscription
 # identity and disable overages first. No ambient credentials go to tests.
 # Set HEARING_TEST_ASSETS to the absolute directory of pinned hearing assets
@@ -31,11 +35,14 @@
 set -uo pipefail
 
 main() {
-  HELD=0; REUSE=0; HELD_OP=""; APPROVAL=""; SNAPSHOT=""; LOCAL_SERVICES=""
+  HELD=0; REUSE=0; HELD_OP=""; APPROVAL=""; PIN=""; SNAPSHOT=""; LOCAL_SERVICES=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --install-held) [ -z "$HELD_OP" ] && [ "$HELD" = 0 ] || return 2; HELD=1; shift;;
       --reuse-verification) [ "$REUSE" = 0 ] || return 2; REUSE=1; shift;;
+      --next) [ $# -ge 2 ] && [ -z "$PIN" ] || return 2; PIN=$2
+        [[ "$PIN" =~ ^[0-9a-f]{40}$ ]] || { echo "--next needs the full 40-character commit" >&2; return 2; }
+        shift 2;;
       --approval-receipt) [ $# -ge 2 ] && [ -z "$APPROVAL" ] || return 2; APPROVAL=$2; shift 2;;
       --rollback-held) [ $# -eq 2 ] && [ "$HELD" = 0 ] && [ "$REUSE" = 0 ] && [ -z "$APPROVAL" ] || return 2; HELD_OP=rollback; SNAPSHOT=$2; shift 2;;
       --restore-local) [ $# -eq 3 ] && [ "$HELD" = 0 ] && [ "$REUSE" = 0 ] && [ -z "$APPROVAL" ] || return 2; HELD_OP=restore; SNAPSHOT=$2; LOCAL_SERVICES=$3; shift 3;;
@@ -44,6 +51,7 @@ main() {
   done
   [ "$HELD" = 1 ] || [ -z "$APPROVAL" ] || return 2
   [ "$HELD" = 0 ] || [ -n "$APPROVAL" ] || return 2
+  [ -z "$PIN" ] || { [ "$HELD" = 0 ] && [ -z "$HELD_OP" ]; } || { echo "--next cannot be combined with held options" >&2; return 2; }
   held_python() {
     /usr/bin/python3 -I -S - "$@" <<'PY_HELD'
 # BEGIN HELD PYTHON
@@ -394,9 +402,22 @@ PY_HELD
 
   say "0. target"
   git -C "$HERE" fetch -q origin || die "fetch failed"
-  TARGET=$(git -C "$HERE" rev-parse origin/main); SHORT=${TARGET:0:7}
-  git -C "$HERE" log -1 --format='origin/main: %h %ad %s' --date=format:'%m-%d %H:%M' "$TARGET"
-  git -C "$HERE" merge-base --is-ancestor 88b206f "$TARGET" || die "origin/main does not contain #80 (88b206f)"
+  if [ -n "$PIN" ]; then
+    # rev-parse accepts any 40 hex digits, so ask for the commit itself.
+    BRANCH=next; TARGET=$PIN
+    git -C "$HERE" cat-file -e "$TARGET^{commit}" 2>/dev/null || die "no such commit: $TARGET"
+    git -C "$HERE" merge-base --is-ancestor "$TARGET" origin/next || die "$TARGET is not on origin/next"
+  else
+    BRANCH=main; TARGET=$(git -C "$HERE" rev-parse origin/main)
+  fi
+  SHORT=${TARGET:0:7}
+  git -C "$HERE" log -1 --format="origin/$BRANCH"': %h %ad %s' --date=format:'%m-%d %H:%M' "$TARGET"
+  git -C "$HERE" merge-base --is-ancestor 88b206f "$TARGET" || die "origin/$BRANCH does not contain #80 (88b206f)"
+  # A target without the installed build would remove work: main did not
+  # contain the next build installed on 23 Dec.
+  INSTALLED=$(git -C "$C" rev-parse HEAD) || die "cannot read the installed commit in $C"
+  git -C "$HERE" merge-base --is-ancestor "$INSTALLED" "$TARGET" 2>/dev/null \
+    || die "origin/$BRANCH at $SHORT does not contain the installed build ${INSTALLED:0:7} -- nothing changed. To go back a build, use its ROLLBACK.sh"
   [ -x "$PY" ] || die "production venv python missing: $PY"
   if [ "$HELD" = 1 ]; then
     held_python preflight "$C" "$SOURCE_PATH" "$HERE" "$TARGET" "$APPROVAL" || die "held preflight refused"
@@ -649,9 +670,9 @@ RBEOF
     die "services did not come healthy in 60 s. Code is deployed. To roll back code+app: $RB/ROLLBACK.sh"; }
   open "$APPP"; sleep 6
 
-  "$PY" - "$C" "$RB" "$TARGET" "$LOGD" <<'PYD' || die "receipt failed"
+  "$PY" - "$C" "$RB" "$TARGET" "$LOGD" "$BRANCH" <<'PYD' || die "receipt failed"
 import json, subprocess, sys, sqlite3, datetime, pathlib
-C, RB, T, LOGS = sys.argv[1:5]; uid = subprocess.check_output(["id", "-u"], text=True).strip()
+C, RB, T, LOGS, BRANCH = sys.argv[1:6]; uid = subprocess.check_output(["id", "-u"], text=True).strip()
 def pid(label):
     out = subprocess.run(["launchctl", "print", f"gui/{uid}/com.mortimer.{label}"], capture_output=True, text=True).stdout
     return next((int(l.split("=")[1]) for l in out.splitlines() if l.strip().startswith("pid =")), None)
@@ -677,7 +698,7 @@ problems = [f"{s} cwd is {v['working_directory']}" for s, v in procs.items() if 
 if not exe or not exe.startswith(f"{C}/macos/MortimerHost/.build/MortimerHost.app/"): problems.append(f"app executable is {exe}")
 r = {"status": "deployed" if not problems else "deployed-with-problems", "problems": problems,
      "deployed_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-     "main_revision": T, "production_head": subprocess.check_output(["git", "-C", C, "rev-parse", "HEAD"], text=True).strip(),
+     "source_branch": BRANCH, "main_revision": T, "production_head": subprocess.check_output(["git", "-C", C, "rev-parse", "HEAD"], text=True).strip(),
      "bundle_source_revision": subprocess.check_output(["/usr/libexec/PlistBuddy", "-c", "Print :MortimerSourceRevision",
                                 f"{C}/macos/MortimerHost/.build/MortimerHost.app/Contents/Info.plist"], text=True).strip(),
      "processes": procs, "database": db, "rollback": {"directory": RB, "script": f"{RB}/ROLLBACK.sh",
@@ -686,6 +707,8 @@ out = json.dumps(r, indent=1); pathlib.Path(RB, "deployment-receipt.json").write
 pathlib.Path(LOGS, f"deployment-receipt-{T[:7]}.json").write_text(out); print(out)
 sys.exit(1 if problems else 0)
 PYD
+  git -C "$C" diff --quiet "$PRIOR" "$TARGET" -- services/mortimer-speech \
+    || echo "NOTE: services/mortimer-speech changed. This script does not restart com.mortimer.speech; restart it to load the change."
   say "DONE -- $SHORT deployed. Receipt in $RB and $LOGD. Rollback: $RB/ROLLBACK.sh"
 }
 

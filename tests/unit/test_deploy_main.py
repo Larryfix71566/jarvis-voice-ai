@@ -532,3 +532,95 @@ def test_reuse_never_promotes_legacy_skipped_log(tmp_path):
                             capture_output=True, timeout=5)
     assert result.returncode == 2 and b"fresh verification" in result.stderr
     assert len(list(logs.iterdir())) == 1
+
+
+NO_RUNTIME = "STOPPED: production venv python missing"   # the first stop after the target step
+
+
+def _target_fixture(tmp_path: Path, installed: str) -> tuple[dict[str, str], dict[str, str], Path]:
+    """A real origin with main, next and an unmerged branch, plus a production clone."""
+    real = shutil.which("git")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "LANG": "C", "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+    def git(where: Path, *args: str) -> str:
+        return subprocess.run([real, "-C", str(where), *args], env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q", "-b", "main")
+    commits = {}
+    for name, branch, start in (("base", "main", None), ("old", "next", "main"), ("mid", "next", None),
+                                ("tip", "next", None), ("side", "side", "next"), ("main", "main", None)):
+        if start:
+            git(origin, "checkout", "-q", "-b", branch, start)
+        elif name != "base":
+            git(origin, "checkout", "-q", branch)
+        git(origin, "commit", "-q", "--allow-empty", "-m", name)
+        commits[name] = git(origin, "rev-parse", "HEAD")
+    checkout = tmp_path / "checkout"
+    production = home / "jarvis-voice-ai-clean"
+    for clone in (checkout, production):
+        git(tmp_path, "clone", "-q", str(origin), str(clone))
+    git(production, "checkout", "-q", "--detach", commits[installed])
+    (checkout / "scripts").mkdir()
+    script = checkout / "scripts" / "deploy_main.sh"
+    shutil.copyfile(SCRIPT, script)
+    # Real git, except for #80, a commit only this repository has.
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text(f'#!/bin/sh\ncase " $* " in *" 88b206f "*) exit 0;; esac\nexec {shlex.quote(real)} "$@"\n')
+    (fake / "git").chmod(0o700)
+    env["PATH"] = f"{fake}:/usr/bin:/bin"
+    return commits, env, script
+
+
+@pytest.mark.skipif(BASH is None, reason="bash is not installed")
+@pytest.mark.parametrize("installed,target,label,stop", [
+    ("old", "mid", "origin/next", NO_RUNTIME),       # not the tip: the pin holds when next moves
+    ("old", "tip", "origin/next", NO_RUNTIME),
+    ("mid", "mid", "origin/next", NO_RUNTIME),       # the installed build again
+    ("base", None, "origin/main", NO_RUNTIME),
+    ("old", "side", None, "is not on origin/next"),
+    ("base", "main", None, "is not on origin/next"),
+    ("old", "missing", None, "no such commit"),
+    ("mid", "old", "origin/next", "does not contain the installed build"),
+    ("mid", None, "origin/main", "does not contain the installed build"),
+])
+def test_target_step_accepts_only_a_commit_that_keeps_installed_work(
+        tmp_path, installed, target, label, stop):
+    commits, env, script = _target_fixture(tmp_path, installed)
+    commits["missing"] = "1" * 40
+    args = ["--next", commits[target]] if target else []
+    result = subprocess.run([BASH, str(script), *args], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1
+    assert stop in result.stdout, result.stdout + result.stderr
+    if label:
+        assert f"{label}: {commits[target or 'main'][:7]}" in result.stdout
+    head = subprocess.run(["git", "-C", str(tmp_path / "home/jarvis-voice-ai-clean"), "rev-parse", "HEAD"],
+                          env=env, capture_output=True, text=True).stdout.strip()
+    assert head == commits[installed]
+    assert not (tmp_path / "home/MortimerRollback/.held-deploy.lock").exists()
+
+
+@pytest.mark.skipif(BASH is None, reason="bash is not installed")
+@pytest.mark.parametrize("args", [
+    ("--next",),
+    ("--next", ""),
+    ("--next", "e4588686"),
+    ("--next", "next"),
+    ("--next", "A" * 40),
+    ("--next", "a" * 40, "--next", "a" * 40),
+    ("--next", "a" * 40, "--install-held", "--approval-receipt", "fixture"),
+    ("--next", "a" * 40, "--rollback-held", "fixture"),
+    ("--next", "a" * 40, "--restore-local", "fixture", "costs"),
+])
+def test_next_refuses_bad_arguments_before_any_effect(tmp_path, args):
+    result = subprocess.run([BASH, str(SCRIPT), *args], env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 2
+    assert list(tmp_path.iterdir()) == []
