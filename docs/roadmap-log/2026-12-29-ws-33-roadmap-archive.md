@@ -2,7 +2,7 @@
 date: 2026-12-29
 system: claude
 rows: [WS-33]
-prs: []
+prs: [608, 609]
 ---
 # 2026-12-29: WS-33 finished history moved out of ROADMAP.md, so the roadmap reader fits its limit again (Claude)
 
