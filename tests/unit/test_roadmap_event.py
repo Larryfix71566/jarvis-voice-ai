@@ -209,3 +209,25 @@ def test_display_payload_expands_compact_and_keeps_full_snapshot(source):
     oversize = copy.deepcopy(source)
     oversize['roadmap']['issues'] = ['x' * (1024 * 1024)]
     assert 'roadmap' not in display(json.dumps(oversize))
+
+
+def test_utf8_snapshot_at_console_limit_and_one_byte_over(source):
+    from mcp_servers.mcp_repo.logic import ROADMAP_SNAPSHOT_MAX_BYTES
+
+    # Keep the source and its hash intact. Fill a single diagnostic string
+    # to the exact wire budget using multibyte UTF-8 and an ASCII remainder.
+    source["roadmap"]["issues"].append("")
+    size = len(json.dumps(full(source), ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    count, remainder = divmod(ROADMAP_SNAPSHOT_MAX_BYTES - size, len("€".encode("utf-8")))
+    assert count > 0
+    source["roadmap"]["issues"][-1] = "€" * count + "x" * remainder
+    raw = json.dumps(source, ensure_ascii=False)
+    observed = _tool_result_observation("repo_read_file", {"path": "ROADMAP.md"}, raw)
+    assert json.loads(observed)["roadmap"] == full(source)
+    assert display(raw)["roadmap"] == full(source)
+
+    source["roadmap"]["issues"][-1] += "x"
+    raw = json.dumps(source, ensure_ascii=False)
+    refused = _tool_result_observation("repo_read_file", {"path": "ROADMAP.md"}, raw)
+    assert json.loads(refused)["error"] == "roadmap_display_unavailable"
+    assert "roadmap" not in display(raw)

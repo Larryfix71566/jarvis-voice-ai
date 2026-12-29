@@ -248,8 +248,14 @@ def _roadmap_cards(content: str) -> tuple[list[dict], list[str]]:
             issues.append(f"{identity}: missing summary, Status or Owner; see source details")
         if lifecycle == "unclassified":
             issues.append(f"{identity}: unclassified lifecycle; original status preserved")
+        # "fields" is a secondary index. The console reads owner directly
+        # and shows branch history verbatim in details. Do not serialize
+        # these long values again. Keep Status for the topic filter, along
+        # with Scope, Next step, author and any unrecognized fields.
+        owner = fields.pop("Owner", "")
+        fields.pop("Where", None)
         cards.append({"id": identity, "title": title, "status": status, "lifecycle": lifecycle,
-                      "owner": fields.get("Owner", ""), "fields": fields,
+                      "owner": owner, "fields": fields,
                       "details": details, "checklist": checklist})
     if current is not None:
         issues.append(f"{current[0]}: unclosed workstream section; source is malformed")
