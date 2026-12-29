@@ -304,3 +304,23 @@ def test_skipped_oversize_logs_still_count_toward_declared_total(tmp_path, monke
     result = logic.repo_read_file('ROADMAP.md')
     assert result['ok'] is False and 'total byte limit' in result['error']
     assert 'content' not in result and 'roadmap' not in result
+
+
+def test_secondary_index_preserves_full_source_and_console_filter_fields():
+    extra = """- **Where:** codex/東京 and claude/été
+- **Where:** historical branch
+- **Scope:** redesign
+- **Implemented by:** kimi
+- **Future label:** €"""
+    raw = card("WS-32", status="claimed today", owner="Larry and Codex", extra=extra)
+    cards, issues = logic._roadmap_cards(raw)
+    row, = cards
+    assert row["owner"] == "Larry and Codex"
+    assert row["details"] == raw.rstrip("\n")
+    assert "Owner" not in row["fields"] and "Where" not in row["fields"]
+    assert row["fields"]["Status"] == row["status"] == "claimed today"
+    assert row["fields"]["Scope"] == "redesign"
+    assert row["fields"]["Next step"] == "larry: review"
+    assert row["fields"]["Implemented by"] == "kimi"
+    assert row["fields"]["Future label"] == "€"
+    assert any("duplicate Where" in issue for issue in issues)
