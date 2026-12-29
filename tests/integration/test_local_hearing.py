@@ -144,14 +144,20 @@ async def test_mute_while_decoding_discards_late_final(hearing):
     hearing.refuse.assert_not_awaited()
 
 
-async def test_private_and_armed_never_emit_a_frame(hearing, caplog):
+async def test_private_question_never_emits_a_frame(hearing, caplog):
+    hearing.decoder.decode.return_value = "What's my checking account balance? PRIVATE_LOCAL_CANARY"
+    await hearing.finalize(0)
+    hearing.refuse.assert_awaited_once()
+    hearing.push_frame.assert_not_awaited()
+    assert "PRIVATE_LOCAL_CANARY" not in caplog.text
+
+
+async def test_private_words_reach_the_aggregator_which_masks_them(hearing, caplog):
+    """CX-50: the frame stays on this Mac; test_private_words covers the mask."""
     hearing.decoder.decode.return_value = "My account number is 000123456789 PRIVATE_LOCAL_CANARY"
     await hearing.finalize(0)
-    hearing.holder.credential_prompted = True
-    hearing.decoder.decode.return_value = "Hello, Mortimer!"
-    await hearing.finalize(0)
-    assert hearing.refuse.await_count == 2
-    hearing.push_frame.assert_not_awaited()
+    hearing.refuse.assert_not_awaited()
+    hearing.push_frame.assert_awaited()
     assert "PRIVATE_LOCAL_CANARY" not in caplog.text
 
 
@@ -294,7 +300,7 @@ async def test_native_timing_excludes_unowned_and_revoked_audio(hearing, capsys)
 
     await hearing.finalize(0)  # PTT
     assert hearing.timing.started is None
-    hearing.decoder.decode.return_value = "My account number is 000123456789 PRIVATE_LOCAL_CANARY"
+    hearing.decoder.decode.return_value = "What's my checking account balance? PRIVATE_LOCAL_CANARY"
     await hearing.finalize(0, vad_stopped_at=1)
     assert hearing.timing.started is None
     llm, tts = FrameProcessor(), FrameProcessor()

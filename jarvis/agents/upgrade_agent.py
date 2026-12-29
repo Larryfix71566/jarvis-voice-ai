@@ -63,6 +63,7 @@ import yaml
 
 from jarvis import effort, llm_client
 from jarvis.model_budget import TaskBudget, ModelBudgetUnavailable, begin_model_task_budget, remaining_seconds
+from jarvis.private_words import mask_messages
 from jarvis.model_execution import (
     ModelContextMessage,
     ModelExecutionRequest,
@@ -1337,7 +1338,8 @@ class UpgradeAgent:
                         self._routed_completion(call_request)
                     )
                 else:
-                    response = self._client.chat.completions.create(**call_request)
+                    response = self._client.chat.completions.create(
+                        **{**call_request, "messages": mask_messages(call_request.get("messages"))})
                     try:
                         record_completion(
                             rung=f"{self._council_workflow}_executor",

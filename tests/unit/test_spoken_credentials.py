@@ -77,8 +77,15 @@ def holder():
     current_sensitive_turn.reset(token)
 
 
-def test_flag_off_by_default(monkeypatch):
+def test_flag_on_by_default(monkeypatch):
+    """Larry, 2026-12-29 (CX-50): no login or password leaves the Mac."""
     monkeypatch.delenv(FLAG, raising=False)
+    assert spoken_guard_enabled()
+    assert "hunter2" not in redact_spoken_credentials("my password is hunter2")
+
+
+def test_explicit_false_turns_the_guard_off(monkeypatch):
+    monkeypatch.setenv(FLAG, "false")
     assert not spoken_guard_enabled()
     for text, _, _ in POSITIVES:
         assert find_spoken_credential_spans(text) == []
@@ -194,7 +201,9 @@ def test_prompt_lifecycle(on, holder):
     holder.clear()
     assert holder.credential_prompted  # outlives the turn boundary
     assert arm_user_turn("4729")
-    assert holder.kind == "credential" and holder.account_info
+    # Masked before any request, so it no longer stops the rest of the turn.
+    assert holder.kind == "credential" and not holder.account_info
+    assert holder.credential_answer
     assert not holder.credential_prompted
     holder.clear()
     assert not arm_user_turn("4729")  # expired after one turn
@@ -273,7 +282,7 @@ def test_observer_does_not_persist_spoken_password(tmp_path, monkeypatch):
         if flag:
             monkeypatch.setenv(FLAG, "1")
         else:
-            monkeypatch.delenv(FLAG, raising=False)
+            monkeypatch.setenv(FLAG, "false")
         with get_conn() as conn:
             conn.execute("DELETE FROM conversations")
         h = SensitiveTurn()

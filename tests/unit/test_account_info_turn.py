@@ -55,7 +55,9 @@ def test_credentials_are_only_checked_on_what_the_user_says(turn):
     assert not arm_from_text("password: hunter2x")
     assert not holds_account_info()
     assert arm_from_text("password: hunter2x", credentials=True)
-    assert holds_account_info() and turn.kind == "credential"
+    # His own words are masked before any request (CX-50), so the turn is kept
+    # out of transcripts without stopping its specialists.
+    assert is_sensitive() and turn.kind == "credential" and not holds_account_info()
 
 
 def test_unwired_context_fails_closed():

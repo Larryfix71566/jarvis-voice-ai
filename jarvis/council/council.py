@@ -32,6 +32,7 @@ from jarvis.council import config as council_config
 from jarvis.council.scoring import council_size_ok, mean_of, parse_scores, select_winner
 from jarvis.council.types import Proposal, RoundResult, Score
 from jarvis.db import get_conn, now_iso
+from jarvis.private_words import mask_messages
 from jarvis.model_execution import (
     ModelContextMessage,
     ModelExecutionRequest,
@@ -600,6 +601,7 @@ async def _call_profile(
         )
         if extra_body:
             request["extra_body"] = extra_body
+        request["messages"] = mask_messages(request["messages"])
         response = client.chat.completions.create(**request)
         try:
             record_completion(
