@@ -5,7 +5,6 @@ import asyncio
 import hashlib
 import json
 import struct
-from collections import deque
 from importlib.resources import files
 from pathlib import Path
 from time import perf_counter
@@ -130,7 +129,9 @@ class LocalHearing(FrameProcessor):
         self.epoch = self.sequence = self.queued = 0
         self.reason = "Starting local hearing"
         self.verifier = None
-        self._recent_finals = deque(maxlen=64)
+        # Timestamps are opaque source identities. Never evict an accepted
+        # identity while this hearing session can still receive its replay.
+        self._emitted_finals: set[str] = set()
         self.reset_audio()
 
     def reset_audio(self):
@@ -318,9 +319,11 @@ class LocalHearing(FrameProcessor):
     async def _emit_local(self, frame, vad_stopped_at=None):
         # A stop callback runs after the input hooks. Filter replays before
         # they can add words or mint a second request. Never compare text.
-        if not frame.finalized or not frame.timestamp or frame.timestamp in self._recent_finals:
+        stamp = frame.timestamp
+        if (not frame.finalized or not isinstance(stamp, str) or not stamp.strip()
+                or len(stamp) > 128 or stamp in self._emitted_finals):
             return
-        self._recent_finals.append(frame.timestamp)
+        self._emitted_finals.add(stamp)
         if vad_stopped_at is not None:
             self.timing.arm(frame.timestamp, vad_stopped_at)
         await self.push_frame(frame)
