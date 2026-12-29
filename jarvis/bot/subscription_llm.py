@@ -35,9 +35,10 @@ from jarvis.model_execution import (
 from jarvis.model_routing import ModelRouteError, ResolvedModelRoute, make_route_client
 from jarvis.prompts import VOICE_REQUEST_FAILED_SPOKEN
 from jarvis.privacy_policy import DataPolicy, assert_route_allowed, strictest
+from jarvis.private_words import mask_for_policy, mask_message, session_words
 from jarvis.sensitive import (
     asks_for_credential, detect_personal_account,
-    leaves_credential_pending, redact_account_details, redact_spoken_credentials,
+    leaves_credential_pending, redact_spoken_credentials,
 )
 from jarvis.subscription import SubscriptionCapabilityError, SubscriptionRuntimeError
 from jarvis.subscription_tools import voice_effort, voice_prestart_enabled
@@ -408,6 +409,7 @@ class SubscriptionVoiceLLMService(LLMService):
             else:
                 rewrite(message)
 
+        words = session_words()
         prev: tuple[str, str] | None = None
         financial = False
         for message in context.get_messages():
@@ -428,19 +430,20 @@ class SubscriptionVoiceLLMService(LLMService):
                 # altering the shape of ordinary messages.
                 cleaned = json.dumps(content, ensure_ascii=False)
             elif role == "tool":
-                cleaned = redact_account_details(content)
+                cleaned = mask_message("tool", content, store=words)
             elif role == "user":
                 pending = bool(before is not None and (
                     asks_for_credential(before[1]) if before[0] == "assistant"
                     else leaves_credential_pending(before[1])))
-                cleaned = redact_spoken_credentials(content, pending=pending)
+                cleaned = mask_message("user", redact_spoken_credentials(content, pending=pending),
+                                       store=words)
             else:
                 cleaned = content
 
             # A result may hold only an amount or date. The protected user
             # question supplies its meaning even when the tool omits a label.
             private = (role == "tool" and financial) or detect_personal_account(
-                cleaned, follow_up=financial)
+                mask_for_policy(cleaned, words) if role == "user" else cleaned, follow_up=financial)
             if private:
                 replace_content(message, ACCOUNT_DETAILS_WITHHELD)
             elif isinstance(content, str) and cleaned != content:

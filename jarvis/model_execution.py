@@ -51,6 +51,7 @@ from jarvis.privacy_policy import (
     bounded_tool_arguments,
 )
 
+from jarvis.private_words import mask_message, session_words
 from jarvis.storage_context import state_to_thread
 
 logger = logging.getLogger(__name__)
@@ -870,6 +871,33 @@ async def _collect_chat_stream(stream: Any,
     )
 
 
+def _mask_private_words(request: ModelExecutionRequest) -> ModelExecutionRequest:
+    """`request` with passwords, logins and account-like numbers masked (CX-50).
+
+    The last step on this Mac for every routed model call: voice, specialists,
+    planning, the council, the Edit tab and background maintenance.
+    """
+    if not isinstance(request.context, tuple):
+        return request  # refused by _validated_inputs
+    store = session_words()
+    context, changed = [], False
+    for item in request.context:
+        if isinstance(item, str):
+            cleaned = mask_message("user", item, store=store)
+            changed |= cleaned != item
+            context.append(cleaned)
+        elif isinstance(item, ModelContextMessage):
+            cleaned = mask_message(item.role, item.content, tool=item.name, store=store)
+            changed |= cleaned != item.content
+            context.append(item if cleaned == item.content else replace(item, content=cleaned))
+        else:
+            context.append(item)
+    instructions = mask_message("system", request.instructions, store=store)
+    if not changed and instructions == request.instructions:
+        return request
+    return replace(request, context=tuple(context), instructions=instructions)
+
+
 async def execute_chat(request: ModelExecutionRequest,
                        resolved: ResolvedModelRoute,
                        *,
@@ -898,7 +926,8 @@ async def execute_chat(request: ModelExecutionRequest,
     budget_started_at = time.time()
     if task_budget is not None and child_budget is not None:
         raise ModelBudgetUnavailable("budget_policy_mismatch")
-    request = _limited_output_request(request, resolved.limits.max_output_tokens_per_call)
+    request = _mask_private_words(
+        _limited_output_request(request, resolved.limits.max_output_tokens_per_call))
     messages, effective_policy, tools, tool_validators, seen_tool_call_ids = _validated_inputs(
         request, resolved
     )

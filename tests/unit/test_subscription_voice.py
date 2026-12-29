@@ -343,8 +343,10 @@ async def test_account_or_password_details_are_withheld_and_the_turn_still_runs(
     sent = repr(native.requests[0])
     for secret in ("000123456789", "hunter2-synthetic", "sk-ant-SYNTHETIC"):
         assert secret not in sent
-    assert voice.ACCOUNT_DETAILS_WITHHELD in sent
-    assert ctx.get_messages()[-1]["content"] == voice.ACCOUNT_DETAILS_WITHHELD
+    assert "kept on this Mac]" in sent
+    assert said.split()[-1] in sent, "the rest of the message still goes"
+    kept = ctx.get_messages()[-1]["content"]
+    assert "kept on this Mac]" in kept and "synthetic" not in kept.lower()
     await service._close_turn()
 
 
@@ -392,7 +394,7 @@ async def test_pending_pin_reply_is_redacted_when_guard_on(setup, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_spoken_password_sent_unchanged_when_guard_off(setup, monkeypatch):
-    monkeypatch.delenv("JARVIS_SPOKEN_CREDENTIAL_GUARD_ENABLED", raising=False)
+    monkeypatch.setenv("JARVIS_SPOKEN_CREDENTIAL_GUARD_ENABLED", "false")
     native = Native()
     service = setup(native)
     ctx = context()

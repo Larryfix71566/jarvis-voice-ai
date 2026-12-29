@@ -57,7 +57,8 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
 
 from jarvis.bot.ordinary_voice import (
-    CONNECT, HOST_PUBLIC, PRIVATE_REPLY, OrdinaryAggregators, loopback_speech_url, public_utterance,
+    CONNECT, HOST_PUBLIC, PRIVATE_REPLY, OrdinaryAggregators, host_reply, loopback_speech_url,
+    prepare_turn, public_utterance,
 )
 from jarvis import speaker
 from jarvis.agents.base import load_sub_agents
@@ -605,11 +606,12 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
     if not runtime.alive:
         return False
     runtime.sensitive_turn.clear()
-    policy = public_utterance(text, runtime.sensitive_turn)
+    # A tapped approval answers its own card, never a turn held for sending.
+    policy, review = prepare_turn(text, runtime.sensitive_turn, answers=tag.startswith("typed:"))
     arm_user_turn(text)  # before anything is logged or stored
-    if isinstance(aggregators, OrdinaryAggregators) and policy.level != "approved_external":
+    if isinstance(aggregators, OrdinaryAggregators) and review.action != "send":
         await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
-        await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
+        await pusher.push(TTSSpeakFrame(host_reply(review), append_to_context=False))
         return tag.startswith("typed:")  # An approval must remain pending.
     model_request = getattr(runtime, "model_request", None)
     if (tag.startswith("typed:") and model_request is not None
@@ -621,7 +623,8 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
     if not _voice_is_sensitive():
         _persist(runtime.session_id, "user", text)
     await runtime.foreground_requests.accept_typed(text, f"{time.time():.6f}", tag)
-    runtime.voice_sources.append(aggregators.user(), text, policy=policy)
+    runtime.voice_sources.append(
+        aggregators.user(), review.text if review.action == "send" else text, policy=policy)
     await aggregators.user().push_context_frame()
     return True
 
@@ -2276,8 +2279,8 @@ def build_pipeline(
         )
     else:
         turn_start_strategy = MinWordsUserTurnStartStrategy(min_words=2)
-    async def refuse_private_turn():
-        await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
+    async def refuse_private_turn(reply: str = PRIVATE_REPLY):
+        await pusher.push(TTSSpeakFrame(reply, append_to_context=False))
 
     async def model_changed():
         runtime.voice_routes = current_routes()

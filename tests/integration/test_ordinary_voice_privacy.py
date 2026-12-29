@@ -61,8 +61,11 @@ async def spoken(runtime, user, text):
 
 ACCOUNT_TURNS = [
     "What's my checking account balance?",
-    "My account number is 000123456789.",
     "How much do I have in my savings account?",
+]
+# Larry, 2026-12-29 (CX-50): the value is masked and the rest goes.
+MASKED_TURNS = [
+    "My account number is 000123456789.",
     "My card is 4111 1111 1111 1111, can you save it?",
     "My social security number is 123-45-6789.",
 ]
@@ -84,6 +87,11 @@ async def test_ordinary_requests_reach_the_model_and_account_details_do_not(sess
         await spoken(runtime, user, text)
         assert pusher.push.await_args.args[0].text == PRIVATE_REPLY
         assert len(native.requests) == before, text
+    for text in MASKED_TURNS:
+        before = len(native.requests)
+        await spoken(runtime, user, text)
+        assert len(native.requests) == before + 1, text
+        assert "kept on this Mac]" in repr(native.requests[-1][1]["messages"])
     # A kept-back turn leaves nothing behind and does not poison the session.
     await spoken(runtime, user, "What's the weather like?")
     assert native.requests[-1][1]["messages"][-1]["content"] == "What's the weather like?"
@@ -129,10 +137,12 @@ async def test_typed_turns_and_approvals_follow_the_same_rule(session, monkeypat
     persist = Mock()
     monkeypatch.setattr(bot, "_persist", persist)
     assert await bot.start_typed_turn(runtime, pusher, pair, "Draft a note to the plumber.", "typed:one")
-    assert await bot.start_typed_turn(runtime, pusher, pair, ACCOUNT_TURNS[1], "typed:two")
-    assert not await bot.start_typed_turn(runtime, pusher, pair, ACCOUNT_TURNS[1], "approval:three")
+    assert await bot.start_typed_turn(runtime, pusher, pair, ACCOUNT_TURNS[0], "typed:two")
+    assert not await bot.start_typed_turn(runtime, pusher, pair, ACCOUNT_TURNS[0], "approval:three")
     assert await bot.start_typed_turn(runtime, pusher, pair, "Approved. Go ahead.", "approval:four")
     assert len(native.requests) == 2
+    assert await bot.start_typed_turn(runtime, pusher, pair, MASKED_TURNS[0], "typed:five")
+    assert len(native.requests) == 3
     assert "000123456789" not in repr(native.requests) + repr(persist.call_args_list)
     await service.cleanup()
 

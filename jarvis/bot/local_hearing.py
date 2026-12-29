@@ -343,6 +343,7 @@ class LocalHearing(FrameProcessor):
         if self.stop_command(text):
             if self.playing and not self.interrupted:
                 await self.broadcast_interruption()
+        # Masking and any question for Larry happen at the aggregator.
         elif public_utterance(text, self.holder).level == "approved_external":
             frame = TranscriptionFrame(text, "local", time_now_iso8601(), finalized=True)
             await self._emit_local(frame, vad_stopped_at)

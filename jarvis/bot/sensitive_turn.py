@@ -32,6 +32,7 @@ from jarvis.sensitive import (
     asks_for_credential, detect_credential, detect_financial,
     detect_spoken_credential, leaves_credential_pending,
 )
+from jarvis.private_words import PrivateWords, looks_private
 
 # Redact recognizable account and credential details independently of the
 # whole-context routing check. Redaction does not lower the source policy.
@@ -46,7 +47,7 @@ class SensitiveTurn:
     """
 
     __slots__ = ("armed", "turn_id", "kind", "temporary_content_mode", "account_info",
-                 "credential_prompted")
+                 "credential_prompted", "credential_answer", "private_words")
 
     def __init__(self) -> None:
         self.armed: bool = False
@@ -62,16 +63,25 @@ class SensitiveTurn:
         # Set when a turn asks for (or leaves hanging) a credential, so the NEXT
         # user turn is read as the value. Outlives clear() by one user turn.
         self.credential_prompted: bool = False
+        # True while the current turn is the answer to such a prompt.
+        self.credential_answer: bool = False
+        # Masked and released values (CX-50). Memory only, for the session:
+        # clear() keeps it, so a later repeat of a password is masked too.
+        self.private_words = PrivateWords()
 
     def take_credential_prompt(self) -> bool:
         value, self.credential_prompted = self.credential_prompted, False
         return value
 
-    def arm(self, kind: str, turn_id: str | None = None) -> None:
-        """Mark the current turn sensitive. Idempotent within a turn."""
+    def arm(self, kind: str, turn_id: str | None = None, *, masked: bool = False) -> None:
+        """Mark the current turn sensitive. Idempotent within a turn.
+
+        `masked`: the values are replaced before any model request, so the
+        turn is kept out of transcripts but the rest of it may be answered.
+        """
         self.armed = True
         self.kind = kind
-        if kind in ACCOUNT_INFO_KINDS:
+        if kind in ACCOUNT_INFO_KINDS and not masked:
             self.account_info = True
         if self.turn_id is None:
             self.turn_id = turn_id or uuid.uuid4().hex[:8]
@@ -82,6 +92,7 @@ class SensitiveTurn:
         self.turn_id = None
         self.kind = None
         self.account_info = False
+        self.credential_answer = False
 
     def arm_temporary_content(self) -> None:
         """Pause memory persistence for the rest of this bot session."""
@@ -150,6 +161,10 @@ def arm_from_text(text: str, turn_id: str | None = None, *, credentials: bool = 
     if kind is None and credentials and detect_spoken_credential(
             text, pending=credential_pending):
         kind = "credential"
+    if kind is None and credentials and looks_private(
+            text, getattr(current_sensitive_turn.get(), "private_words", None),
+            pending=credential_pending):
+        kind = "private_words"
     if kind is None:
         return False
     holder = current_sensitive_turn.get()
@@ -165,7 +180,9 @@ def arm_from_text(text: str, turn_id: str | None = None, *, credentials: bool = 
             turn_id = get_run_id() or None
         except Exception:  # noqa: BLE001
             turn_id = None
-    holder.arm(kind, turn_id)
+    # What Larry says or types is masked at the aggregator and again at the
+    # model boundary (jarvis.private_words), so it no longer stops the turn.
+    holder.arm(kind, turn_id, masked=credentials)
     return True
 
 
@@ -186,6 +203,8 @@ def arm_user_turn(text: str, turn_id: str | None = None) -> bool:
     try:
         holder = current_sensitive_turn.get()
         pending = holder.take_credential_prompt() if holder is not None else False
+        if holder is not None:
+            holder.credential_answer = pending
         result = arm_from_text(text, turn_id, credentials=True, credential_pending=pending)
         if holder is not None and leaves_credential_pending(text):
             holder.credential_prompted = True

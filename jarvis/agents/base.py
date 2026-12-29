@@ -50,6 +50,7 @@ from jarvis.bot.sensitive_turn import (
     arm_from_text, current_sensitive_turn, holds_account_info, is_sensitive,
 )
 from jarvis.config import Settings
+from jarvis.private_words import mask_messages
 from jarvis.model_execution import (
     ModelContextMessage,
     ModelExecutionRequest,
@@ -1593,7 +1594,7 @@ class SubAgent:
             else:
                 response = await client.chat.completions.create(
                     model=model,
-                    messages=messages,
+                    messages=mask_messages(messages),
                     **tools_kwarg,
                     **extra_kwarg,
                 )

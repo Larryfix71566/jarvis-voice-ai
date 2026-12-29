@@ -41,6 +41,7 @@ from jarvis.bot.sensitive_turn import arm_from_text, holds_account_info, is_sens
 from jarvis.db import get_conn, now_iso
 from jarvis.memory import render_memory_context
 from jarvis.model_catalog import render_model_catalog
+from jarvis.private_words import mask_messages
 from jarvis.model_execution import (
     ModelExecutionRequest,
     ModelToolReference,
@@ -446,7 +447,7 @@ class Orchestrator:
             extra["temperature"] = self._temperature
         response = await self._client.chat.completions.create(
             model=self._settings.openai_model,
-            messages=self._messages(),
+            messages=mask_messages(self._messages()),
             **extra,
             **self._tools_kwarg(),
         )

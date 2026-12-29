@@ -10,6 +10,9 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 
 from jarvis.privacy_policy import DataPolicy
+from jarvis.private_words import (
+    ASK_REPLY, DROPPED_REPLY, PrivateWords, TurnReview, mask_for_policy, review_turn,
+)
 from jarvis.sensitive import detect_personal_account
 from jarvis.voice_sources import UNKNOWN
 
@@ -18,6 +21,8 @@ CONNECT = "[system] A listener just connected. Give a short greeting without usi
 # Says only what is true: with cloud hearing on, the audio has already gone to
 # the transcription service by the time there is text to check.
 PRIVATE_REPLY = "That sounds like account or financial details, so I didn’t send it to the model."
+
+
 def loopback_speech_url(url):
     try:
         endpoint = urlsplit(url)
@@ -41,20 +46,57 @@ def public_utterance(text, holder):
 
     Larry, 2026-12-22: "Right now only personal financial questions should be
     kept local. Meaning anything related to account numbers or the like". So a
-    turn is ordinary unless it holds or asks about his account details, or
-    answers Mortimer's own request for a credential. This replaces the closed
-    list of approved phrases that refused nearly every request.
+    turn is ordinary unless it asks about his account details. This replaces
+    the closed list of approved phrases that refused nearly every request.
+
+    Passwords, logins and account-like numbers no longer refuse the turn
+    (Larry, 2026-12-29, CX-50): `prepare_turn` masks them, so the question
+    here is what is left once they are gone.
     """
     if type(text) is not str or not text.strip() or holder is None:
         return UNKNOWN
     session = _sessions.get(id(holder))
     private = detect_personal_account(
-        text, follow_up=session is not None and session.financial_follow_up)
+        mask_for_policy(text, _words(holder), pending=_pending(holder)), follow_up=session is not None and session.financial_follow_up)
     if session is not None:
         session.financial_follow_up = private
-    if holder.credential_prompted or getattr(holder, "account_info", False) or private:
+    if getattr(holder, "account_info", False) or private:
         return UNKNOWN
     return HOST_PUBLIC
+
+
+def _words(holder):
+    words = getattr(holder, "private_words", None)
+    return words if words is not None else PrivateWords()
+
+
+def _pending(holder):
+    return bool(getattr(holder, "credential_prompted", False)
+                or getattr(holder, "credential_answer", False))
+
+
+def prepare_turn(text, holder, *, answers=True):
+    """(policy, review) for one finished turn: what may be sent, if anything.
+
+    review.action "send" with an approved policy means send review.text.
+    "ask" holds the turn for Larry's approval and "drop" discards it.
+    """
+    policy = public_utterance(text, holder)
+    if policy.level != "approved_external":
+        if answers:
+            _words(holder).held = None
+        return policy, TurnReview("refuse", "")
+    review = review_turn(text, _words(holder), pending=_pending(holder), answers=answers)
+    if review.action == "send" and review.text != text:
+        # A released turn brings back earlier words: they get the same check.
+        policy = public_utterance(review.text, holder)
+        if policy.level != "approved_external":
+            return policy, TurnReview("refuse", "")
+    return policy, review
+
+
+def host_reply(review):
+    return {"ask": ASK_REPLY, "drop": DROPPED_REPLY}.get(review.action, PRIVATE_REPLY)
 
 
 class OrdinaryUserAggregator(LLMUserAggregator):
@@ -74,8 +116,8 @@ class OrdinaryUserAggregator(LLMUserAggregator):
         owner = self._requests
         if not text:
             return await super().push_aggregation()
-        policy = public_utterance(text, self._holder)
-        ordinary = policy.level == "approved_external"
+        policy, review = prepare_turn(text, self._holder)
+        ordinary = review.action == "send"
         # Text that does not match its transcription source is still an
         # ordinary turn, but keeps the unknown label: only the Claude
         # subscription may carry it.
@@ -88,7 +130,7 @@ class OrdinaryUserAggregator(LLMUserAggregator):
             owner.input_identity = None
             await owner.cancel(owner.current)
         elif ordinary:
-            message = {"role": self.role, "content": text}
+            message = {"role": self.role, "content": review.text}
             self.context.sources.bind(message, policy)
             self.context.add_message(message)
             await self.push_context_frame()
@@ -96,7 +138,7 @@ class OrdinaryUserAggregator(LLMUserAggregator):
             owner.parts.clear()
             owner.input_identity = None
             await owner.cancel(owner.current)
-            await self._refuse()
+            await self._refuse(host_reply(review))
         # Preserve the SDK turn-completion event in either case.
         await self._call_event_handler(
             "on_user_turn_message_added",

@@ -382,8 +382,9 @@ def redact_account_details(text: str) -> str:
 # PIN or code SPOKEN in a sentence ("my password is hunter2") cannot be told
 # apart from talk about passwords by `detect_credential` above, so this is a
 # separate, flag-gated detector. It returns SPANS of the VALUE only (never the
-# matched text); redaction replaces just those spans. OFF by default: with the
-# flag unset nothing here finds, redacts or arms anything.
+# matched text); redaction replaces just those spans. ON by default since
+# 2026-12-29 (Larry, CX-50): no login or password leaves the Mac. An explicit
+# false value turns it off.
 # --------------------------------------------------------------------------
 
 SPOKEN_CREDENTIAL_GUARD_ENV = "JARVIS_SPOKEN_CREDENTIAL_GUARD_ENABLED"
@@ -395,9 +396,9 @@ _FALSE_VALUES = ("0", "false", "no", "off")
 
 
 def spoken_guard_enabled() -> bool:
-    """True only on an explicit truthy flag AND the master guard being on."""
+    """True unless the flag is an explicit false value or the master guard is off."""
     raw = os.environ.get(SPOKEN_CREDENTIAL_GUARD_ENV, "").strip().lower()
-    return raw in ("1", "true", "yes", "on") and guard_enabled()
+    return raw not in _FALSE_VALUES and guard_enabled()
 
 
 def _word_values_enabled() -> bool:
