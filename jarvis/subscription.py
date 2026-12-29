@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import pwd
 import shutil
@@ -26,9 +27,13 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+_logger = logging.getLogger(__name__)
 
 
 class SubscriptionRuntimeError(RuntimeError):
@@ -688,12 +693,20 @@ async def _terminate_async(process: asyncio.subprocess.Process) -> None:
 async def _run_async(argv: Sequence[str], prompt: str, timeout: float, *, provider: str,
                      catalog: dict[str, Any] | None = None,
                      materialize: Callable[[Sequence[str], str], list[str]] | None = None,
-                     extra_env: dict[str, str] | None = None) -> str:
+                     extra_env: dict[str, str] | None = None,
+                     prestart: ClaudeTextPrestart | None = None) -> str:
     prompt_bytes = _encoded_prompt(prompt)
     if os.name != "posix":
         raise SubscriptionCapabilityError(
             f"{provider} subscription runtime requires verified process-group cancellation on this platform"
         )
+    if prestart is not None:
+        _assert_text_owner()
+        waiting = await prestart.claim(list(argv), prompt_bytes)
+        if waiting is not None:
+            with waiting.workdir:
+                return await _finish_async(waiting.process, prompt_bytes[len(_PRESTART_BYTES):],
+                                           timeout, provider=provider)
     with _temp_cwd() as workdir:
         # This runs after a Codex capability-receipt worker returns, rather
         # than treating its earlier preflight as permission to start a child.
@@ -714,60 +727,179 @@ async def _run_async(argv: Sequence[str], prompt: str, timeout: float, *, provid
             raise SubscriptionRuntimeError(
                 f"{provider} subscription runtime could not start", category="runtime_unavailable") from exc
 
-        communication = asyncio.create_task(
-            process.communicate(None if argv_prompt else prompt_bytes))
+        return await _finish_async(process, None if argv_prompt else prompt_bytes, timeout,
+                                   provider=provider)
+
+
+async def _finish_async(process: asyncio.subprocess.Process, stdin: bytes | None,
+                        timeout: float, *, provider: str) -> str:
+    """Send the rest of the input to a started CLI and return its output."""
+    communication = asyncio.create_task(process.communicate(stdin))
+    try:
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout)
+    except asyncio.TimeoutError as exc:
+        await _terminate_async(process)
         try:
-            stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout)
-        except asyncio.TimeoutError as exc:
-            await _terminate_async(process)
-            try:
-                await asyncio.wait_for(asyncio.shield(communication), timeout=2)
-            except asyncio.TimeoutError:
-                communication.cancel()
-                await asyncio.gather(communication, return_exceptions=True)
-            raise SubscriptionRuntimeError(
-                f"{provider} subscription runtime timed out", category="timeout") from exc
+            await asyncio.wait_for(asyncio.shield(communication), timeout=2)
+        except asyncio.TimeoutError:
+            communication.cancel()
+            await asyncio.gather(communication, return_exceptions=True)
+        raise SubscriptionRuntimeError(
+            f"{provider} subscription runtime timed out", category="timeout") from exc
+    except asyncio.CancelledError:
+        cleanup = asyncio.create_task(_terminate_async(process))
+        try:
+            await asyncio.shield(cleanup)
         except asyncio.CancelledError:
-            cleanup = asyncio.create_task(_terminate_async(process))
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                await asyncio.shield(cleanup)
-            try:
-                await asyncio.wait_for(asyncio.shield(communication), timeout=2)
-            except asyncio.TimeoutError:
-                communication.cancel()
-                await asyncio.gather(communication, return_exceptions=True)
-            raise
-        except Exception as exc:
-            await _terminate_async(process)
-            if not communication.done():
-                communication.cancel()
+            await asyncio.shield(cleanup)
+        try:
+            await asyncio.wait_for(asyncio.shield(communication), timeout=2)
+        except asyncio.TimeoutError:
+            communication.cancel()
             await asyncio.gather(communication, return_exceptions=True)
-            raise SubscriptionRuntimeError(
-                f"{provider} subscription runtime failed", category="provider_failure") from exc
-        except BaseException:
-            await _terminate_async(process)
-            if not communication.done():
-                communication.cancel()
-            await asyncio.gather(communication, return_exceptions=True)
-            raise
-        if process.returncode != 0:
-            raise SubscriptionRuntimeError(
-                f"{provider} subscription runtime failed",
-                category=_failure_category(stderr.decode("utf-8", errors="replace")
-                                           or stdout.decode("utf-8", errors="replace")))
-        return stdout.decode("utf-8", errors="replace")
+        raise
+    except Exception as exc:
+        await _terminate_async(process)
+        if not communication.done():
+            communication.cancel()
+        await asyncio.gather(communication, return_exceptions=True)
+        raise SubscriptionRuntimeError(
+            f"{provider} subscription runtime failed", category="provider_failure") from exc
+    except BaseException:
+        await _terminate_async(process)
+        if not communication.done():
+            communication.cancel()
+        await asyncio.gather(communication, return_exceptions=True)
+        raise
+    if process.returncode != 0:
+        raise SubscriptionRuntimeError(
+            f"{provider} subscription runtime failed",
+            category=_failure_category(stderr.decode("utf-8", errors="replace")
+                                       or stdout.decode("utf-8", errors="replace")))
+    return stdout.decode("utf-8", errors="replace")
 
 
 async def _run_claude_async(model: str, messages: list[dict[str, Any]], timeout: float) -> str:
     return (await _run_claude_response_async(model, messages, timeout)).choices[0].message.content
 
 
-async def _run_claude_response_async(model: str, messages: list[dict[str, Any]], timeout: float) -> Any:
+async def _run_claude_response_async(model: str, messages: list[dict[str, Any]], timeout: float,
+                                     **options: Any) -> Any:
     stdout = await _run_async(_claude_argv(model), _prompt(messages), timeout,
-                              provider="Claude")
+                              provider="Claude", **options)
     return _claude_response(stdout)
+
+
+# 2026-12-27 (WS-42, closure plan 10.9 package 3). The CLI gives up after 3
+# seconds of silent stdin and starts work when stdin closes. These first bytes
+# of every system-led prompt (see _prompt) keep it waiting. They are all it
+# holds, so if Mortimer dies and the pipe closes, nothing of his is sent.
+_PRESTART_BYTES = b"SYSTEM: "
+# A waiting CLI may have read the sign-in and the date when it started.
+PRESTART_MAX_AGE_S = 1800.0
+
+
+@dataclass(frozen=True)
+class _WaitingCli:
+    process: asyncio.subprocess.Process
+    workdir: tempfile.TemporaryDirectory[str]
+    argv: list[str]
+    started: float
+    day: date
+
+
+class ClaudeTextPrestart:
+    """At most one started Claude text CLI, waiting for one request.
+
+    It runs the exact arguments a cold request would, and serves one request.
+    Anything unexpected about it means a cold start, never a failed request.
+    """
+
+    def __init__(self) -> None:
+        self._waiting: _WaitingCli | None = None
+        self._starting: asyncio.Task[None] | None = None
+        self._stopping: set[asyncio.Task[None]] = set()
+        self._renewal: asyncio.TimerHandle | None = None
+        self._closed = False
+
+    def schedule(self, model: str) -> None:
+        """Have a CLI for `model` waiting soon. Returns at once."""
+        if self._closed or os.name != "posix" or (self._starting and not self._starting.done()):
+            return
+        self._starting = asyncio.create_task(self._start(model))
+
+    async def _start(self, model: str) -> None:
+        argv = _claude_argv(model)
+        if self._waiting is not None and self._usable(self._waiting, argv):
+            return
+        self._discard(self._take())
+        try:
+            workdir = _temp_cwd()
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, cwd=workdir.name,
+                    env=_subscription_env(workdir.name), start_new_session=True)
+            except BaseException:
+                workdir.cleanup()
+                raise
+            self._waiting = _WaitingCli(process, workdir, argv, time.monotonic(), date.today())
+            process.stdin.write(_PRESTART_BYTES)
+            await process.stdin.drain()
+            self._renewal = asyncio.get_running_loop().call_later(
+                PRESTART_MAX_AGE_S, self.schedule, model)
+        except Exception as exc:  # noqa: BLE001 — the request starts its own CLI instead
+            self._discard(self._take())
+            _logger.info("text_prestart_unavailable error=%s", type(exc).__name__)
+
+    @staticmethod
+    def _usable(waiting: _WaitingCli, argv: list[str]) -> bool:
+        return (waiting.process.returncode is None and waiting.argv == argv
+                and time.monotonic() - waiting.started < PRESTART_MAX_AGE_S
+                and waiting.day == date.today())
+
+    def _take(self) -> _WaitingCli | None:
+        waiting, self._waiting = self._waiting, None
+        if self._renewal is not None:
+            self._renewal.cancel()
+            self._renewal = None
+        return waiting
+
+    async def claim(self, argv: list[str], prompt: bytes) -> _WaitingCli | None:
+        """The waiting CLI, now the caller's to finish and stop, or None."""
+        if self._starting is not None:
+            await asyncio.shield(self._starting)
+        waiting = self._take()
+        if waiting is not None and self._usable(waiting, argv) and prompt.startswith(_PRESTART_BYTES):
+            return waiting
+        self._discard(waiting)
+        return None
+
+    def _discard(self, waiting: _WaitingCli | None) -> None:
+        if waiting is not None:
+            task = asyncio.create_task(self._stop(waiting))
+            self._stopping.add(task)
+            task.add_done_callback(self._stopping.discard)
+
+    async def _stop(self, waiting: _WaitingCli) -> None:
+        try:
+            # Signalled before its stdin closes, so it never starts a request.
+            await _terminate_async(waiting.process)
+            await asyncio.wait_for(waiting.process.communicate(), timeout=2)
+        except Exception as exc:  # noqa: BLE001 — start no more if one may still be running
+            self._closed = True
+            _logger.warning("text_prestart_cleanup_failed error=%s", type(exc).__name__)
+        finally:
+            waiting.workdir.cleanup()
+
+    async def aclose(self) -> None:
+        """Stop the waiting CLI. A request already using one keeps it."""
+        self._closed = True
+        if self._starting is not None:
+            await asyncio.shield(self._starting)
+        self._discard(self._take())
+        if self._stopping:
+            await asyncio.gather(*self._stopping)
 
 
 async def _run_codex_async(model: str, messages: list[dict[str, Any]], timeout: float) -> str:
@@ -1041,13 +1173,16 @@ class _Completions:
 
 
 class _AsyncCompletions(_Completions):
+    prestart: ClaudeTextPrestart | None = None  # Set by a caller that keeps one waiting.
+
     async def create(self, **kwargs: Any) -> Any:
         if kwargs.get("tools"):
             raise SubscriptionRuntimeError("subscription text adapter does not support Mortimer tools")
         _assert_text_capabilities(kwargs)
+        options = {} if self.prestart is None else {"prestart": self.prestart}
         with _text_owner_scope(self):
             return await _run_claude_response_async(str(kwargs.get("model") or self.model),
-                                           list(kwargs.get("messages") or []), self.timeout)
+                                           list(kwargs.get("messages") or []), self.timeout, **options)
 
 
 class SubscriptionTextClient:

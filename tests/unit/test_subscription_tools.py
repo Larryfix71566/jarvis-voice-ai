@@ -805,3 +805,111 @@ async def test_closing_cancels_a_waiting_call():
     waiting, = s.deferred
     await s.close()
     assert waiting.result.cancelled()
+
+
+# --- 2026-12-27: an advertised tool called without its gateway prefix ---
+# Event shapes are those of the pinned CLI (2.1.290 and 2.1.291).
+
+def _no_such_tool(call_id, name="fixture", is_error=True):
+    return (json.dumps({"type": "user", "message": {"role": "user", "content": [{
+        "type": "tool_result", "tool_use_id": call_id, "is_error": is_error,
+        "content": f"<tool_use_error>Error: No such tool available: {name}</tool_use_error>"}]}})
+        + "\n").encode()
+
+
+def _success(text="done"):
+    return (json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text})
+            + "\n").encode()
+
+
+async def test_bare_tool_name_is_left_to_the_cli_and_the_retry_is_published(caplog):
+    """Larry's 2026-12-24 12:28:13 turn: Opus wrote ``delegate_task`` and lost the answer."""
+    s = _fixture_session("fixture", "other")
+    try:
+        with caplog.at_level("WARNING", logger=T.__name__):
+            await _run_stdout(
+                s, _assistant_event("msg_1", _tool_use("bare", "fixture")), _no_such_tool("bare"),
+                _assistant_event("msg_2", _tool_use("good")))
+        response = await s.queue.get()
+        assert [c.id for c in response.choices[0].message.tool_calls] == ["good"]
+        assert list(s.pending) == ["good"] and [c["id"] for c in s.published_assistant["tool_calls"]] == ["good"]
+        assert s.call_count == 2 and not s.misnamed
+        assert "native_tool_misnamed tool=fixture" in caplog.text
+        assert "native_tool_refused" not in caplog.text
+    finally:
+        await s.close()
+
+
+async def test_bare_name_alone_never_becomes_a_tool_call():
+    s = _fixture_session("fixture")
+    try:
+        await _run_stdout(s, _assistant_event("msg_1", _tool_use("bare", "fixture")),
+                          _no_such_tool("bare"), _success("I could not do that."))
+        message = (await s.queue.get()).choices[0].message
+        assert message.tool_calls == [] and message.content == "I could not do that."
+        assert not s.pending and not s.completed and s.published_assistant is None
+    finally:
+        await s.close()
+
+
+@pytest.mark.parametrize("bare_first", [True, False])
+async def test_bare_name_beside_a_good_call_does_not_disturb_it(bare_first):
+    s = _fixture_session("fixture", "other")
+    bare = (_assistant_event("msg_1", _tool_use("bare", "fixture")), _no_such_tool("bare"))
+    good = (_assistant_event("msg_1", _tool_use("good", "mcp__mortimer__other")),)
+    try:
+        await _run_stdout(s, *(bare + good if bare_first else good + bare))
+        response = await s.queue.get()
+        assert [c.id for c in response.choices[0].message.tool_calls] == ["good"]
+        assert list(s.pending) == ["good"]
+    finally:
+        await s.close()
+
+
+@pytest.mark.parametrize("events", [
+    (_no_such_tool("bare", is_error=False),),   # something answered the call
+    (_no_such_tool("bare", is_error=None),),
+    (_success(),),                              # the CLI never reported the error
+    (_no_such_tool("someone-else"), _success()),
+])
+async def test_bare_name_fails_the_turn_unless_the_cli_refused_it(events):
+    s = _fixture_session("fixture")
+    try:
+        await _run_stdout(s, _assistant_event("msg_1", _tool_use("bare", "fixture")), *events)
+        assert isinstance(await s.queue.get(), BaseException)
+        assert not s.pending and s.published_assistant is None
+    finally:
+        await s.close()
+
+
+@pytest.mark.parametrize("name", ["Bash", "nope", "mcp__other__fixture", "mortimer__fixture", "Fixture", ""])
+async def test_only_an_exact_advertised_bare_name_is_tolerated(name, caplog):
+    s = _fixture_session("fixture")
+    try:
+        with caplog.at_level("WARNING", logger=T.__name__):
+            await _run_stdout(s, _assistant_event("msg_1", _tool_use("c1", name)), _no_such_tool("c1", name))
+        assert isinstance(await s.queue.get(), SubscriptionCapabilityError)
+        assert "native_tool_refused condition=unknown_tool tool=" in caplog.text
+        assert "native_tool_misnamed" not in caplog.text
+    finally:
+        await s.close()
+
+
+@pytest.mark.parametrize("ids,cap,condition", [
+    (["a", "b", "c"], 32, "unknown_tool"),   # tolerated twice, then refused as before
+    (["a", "a"], 32, "repeated_id"),
+    ([""], 32, "bad_id"),
+    (["a", "b"], 1, "call_cap"),
+])
+async def test_bare_names_are_bounded(ids, cap, condition, caplog):
+    s = _fixture_session("fixture")
+    s.max_tool_calls = cap
+    events = [event for index, call_id in enumerate(ids) for event in (
+        _assistant_event(f"msg_{index}", _tool_use(call_id, "fixture")), _no_such_tool(call_id))]
+    try:
+        with caplog.at_level("WARNING", logger=T.__name__):
+            await _run_stdout(s, *events)
+        assert isinstance(await s.queue.get(), SubscriptionCapabilityError)
+        assert f"native_tool_refused condition={condition}" in caplog.text
+    finally:
+        await s.close()
