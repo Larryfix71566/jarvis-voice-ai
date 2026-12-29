@@ -982,3 +982,76 @@ def test_the_audit_connection_itself_refuses_a_write(tmp_path, monkeypatch):
     monkeypatch.setattr(audit.sqlite3, "connect", lambda *a, **k: Spy(real(*a, **k)))
     audit.spoken_violations(db, "2026-01-01")
     assert len(refused) == 1 and "readonly" in refused[0]
+
+
+# -- lines to read by hand ----------------------------------------------------
+
+EVENT = "2026-09-26 09:01:00,000 INFO x: reply_guard action=logged kind=refusal"
+OLD_EVENT = "2026-09-20 09:01:00,000 INFO x: reply_guard action=logged kind=refusal"
+PLAIN = "2026-09-26 09:01:00,000 INFO x: something else"
+
+
+def _byte_log(tmp_path: Path, *lines: str) -> Path:
+    return _write_bytes_log(tmp_path, "only.log", "".join(f"{x}\n" for x in lines).encode())
+
+
+@pytest.mark.parametrize("joint", ["\r", " "])
+def test_a_second_record_on_one_line_is_located(fx, capsys, joint):
+    log = _byte_log(fx, EVENT + joint + EVENT, EVENT)
+    out = _run(capsys, fx, "--reconcile", logs=(log.name,))
+    assert "  note: read these lines in the log: only.log:1. " in out
+    assert "  all lines containing reply_guard: 2 " in out      # still grep's count
+    data = json.loads(_run(capsys, fx, "--json", logs=(log.name,)))
+    assert data["reconciliation"]["check_by_hand"] == ["only.log:1"]
+
+
+def test_opposite_differences_that_cancel_in_the_tallies_are_located(tmp_path):
+    # Line 1 hides a new event behind an old date; line 2 gives an old event
+    # a new date. The two readings then agree on the total, so the
+    # comparison of tallies says nothing.
+    log = _byte_log(tmp_path, OLD_EVENT + "\r" + EVENT, PLAIN + "\r" + OLD_EVENT)
+    rec = audit.reconciliation(audit.scan_logs([log], SINCE))
+    assert rec["default_tallies_match_events"] is True
+    assert rec["check_by_hand"] == ["only.log:1", "only.log:2"]
+
+
+def test_ordinary_and_crlf_lines_are_not_listed(fx, capsys):
+    assert "read these lines" not in _run(capsys, fx, "--events")
+    log = _write_bytes_log(fx, "crlf.log", LOG_B.replace("\n", "\r\n").encode())
+    data = json.loads(_run(capsys, fx, "--json", logs=("a.log", log.name)))
+    assert data["reconciliation"]["check_by_hand"] == []
+
+
+# -- inputs that cannot be read -----------------------------------------------
+
+def _refused(capsys, argv: list[str]) -> str:
+    assert audit.main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("voice_guard_audit: ") and captured.err.count("\n") == 1
+    return captured.err
+
+
+@pytest.mark.parametrize("extra", [(), ("--events",), ("--json",)])
+def test_a_missing_database_is_one_line_and_exit_2(fx, capsys, extra):
+    (fx / "t.db").unlink()
+    before = sorted(p.name for p in fx.iterdir())
+    assert "no database at " in _refused(capsys, _argv(fx, *extra))
+    assert sorted(p.name for p in fx.iterdir()) == before
+
+
+@pytest.mark.parametrize("flag", ["--db", "--logs", "--gaps"])
+def test_a_directory_in_place_of_a_file_is_one_line_and_exit_2(fx, capsys, flag):
+    folder = fx / "folder"
+    folder.mkdir()
+    argv = _argv(fx)
+    argv[argv.index(flag) + 1] = str(folder)
+    assert f"{folder} is not a file" in _refused(capsys, argv)
+
+
+def test_a_file_that_is_not_the_bots_database_is_one_line_and_exit_2(fx, capsys):
+    (fx / "t.db").write_text("not a database, but long enough to be read as one " * 20)
+    assert "cannot read the database" in _refused(capsys, _argv(fx))
+    (fx / "t.db").unlink()
+    sqlite3.connect(fx / "t.db").close()
+    assert "no such table: conversations" in _refused(capsys, _argv(fx))

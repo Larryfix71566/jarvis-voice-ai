@@ -47,7 +47,15 @@ known-values rule: they print every action= kind= pair as they always
 have, and they read a bare carriage return as a line end, as Python's
 text mode does. The listing, the reconciliation and the JSON end a line
 only at a newline, as grep does, so their line numbers are grep's. When
-the two disagree the reconciliation says so.
+the two disagree the reconciliation says so. Each line is put in one
+bucket by its first match and dated by its start. A line that holds
+"reply_guard" more than once, or a carriage return before its end, can
+therefore hide or misdate a record; the reconciliation lists those lines
+by file and line, whatever their date.
+
+A database that is missing or cannot be read, or a --db, --logs or --gaps
+path that is not a file, ends in one line on stderr and exit code 2. A log
+or gaps file that does not exist is skipped.
 
 --logs takes file paths (default: logs/bot.launchd.log*, sorted by name).
 Files are read in the order given; the announced mode is tracked per file.
@@ -271,6 +279,7 @@ def scan_logs(log_paths: list[Path], since: str) -> dict:
     startup: list[dict] = []
     other: list[dict] = []
     files: list[dict] = []
+    by_hand: list[str] = []                 # file:line, counted or before `since`
     startup_rows: list[list[dict]] = []     # per file: counted and kept rows, by line
     for path, label in zip(log_paths, _labels(log_paths)):
         if not path.exists():
@@ -286,10 +295,13 @@ def scan_logs(log_paths: list[Path], since: str) -> dict:
         rows: list[dict] = []
         with path.open(errors="replace", newline="\n") as fh:
             for number, line in enumerate(fh, 1):
-                for piece in _default_pieces(line):
+                pieces = _default_pieces(line)
+                for piece in pieces:
                     _tally_default(piece, since, guard, hooks)
                 if GUARD_SUBSTRING not in line:
                     continue
+                if len(pieces) > 1 or line.count(GUARD_SUBSTRING) > 1:
+                    by_hand.append(f"{label}:{number}")
                 found = _classify(line)
                 ts = TS_RE.match(line)
                 if ts and ts.group(1) < since:
@@ -327,7 +339,8 @@ def scan_logs(log_paths: list[Path], since: str) -> dict:
         files.append(entry)
         startup_rows.append(sorted(rows, key=lambda r: r["line"]))
     return {"guard": guard, "hooks": hooks, "events": events, "startup": startup,
-            "other": other, "files": files, "startup_rows": startup_rows}
+            "other": other, "files": files, "startup_rows": startup_rows,
+            "by_hand": by_hand}
 
 
 def log_counts(log_paths: list[Path], since: str) -> tuple[Counter, Counter]:
@@ -350,6 +363,7 @@ def reconciliation(scan: dict) -> dict:
     out["excluded_before_since"] = sum(f["excluded_before_since"] for f in present)
     out["all_reply_guard_lines"] = out["sum"] + out["excluded_before_since"]
     out["other_locations"] = [f"{o['file']}:{o['line']}" for o in scan["other"]]
+    out["check_by_hand"] = list(scan["by_hand"])
     out["mode_conflicts"] = sum(e["mode_conflict"] for e in scan["events"])
     out["default_tally_total"] = sum(scan["guard"].values())
     out["default_tallies_match_events"] = scan["guard"] == event_tallies(scan)
@@ -423,6 +437,10 @@ def render_reconciliation(scan: dict, since: str) -> list[str]:
                      f"{rec['default_tally_total']} and differ from (a): they count every "
                      f"action/kind pair, known or not, and read a bare carriage return as "
                      f"a line end, as they always have.")
+    if rec["check_by_hand"]:
+        lines.append(f"  note: read these lines in the log: {', '.join(rec['check_by_hand'])}. "
+                     f"Each holds reply_guard more than once or a carriage return before "
+                     f"its end, and only its first match and first date are used.")
     lines.append(ONLY_EVENTS_SENTENCE)
     return lines
 
@@ -460,6 +478,17 @@ def first_audio_p50(log: Path, after: int) -> tuple[int, float | None]:
     return len(values), (statistics.median(values) if values else None)
 
 
+def input_error(db: Path, logs: list[Path], gaps: Path) -> str | None:
+    """Why the inputs cannot be read, or None. A missing log or gaps file is
+    not an error: both have always been skipped."""
+    if not db.exists():
+        return f"no database at {db}; name it with --db"
+    for path in (db, *logs, gaps):
+        if path.exists() and not path.is_file():
+            return f"{path} is not a file"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=HELP_NOTES,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -485,7 +514,15 @@ def main(argv: list[str] | None = None) -> int:
         if not args.json:
             builtins.print(*values)
 
-    total, hits = spoken_violations(args.db, args.since)
+    problem = input_error(args.db, args.logs, args.gaps)
+    if problem is None:
+        try:
+            total, hits = spoken_violations(args.db, args.since)
+        except sqlite3.Error as exc:
+            problem = f"cannot read the database {args.db}: {exc}"
+    if problem is not None:
+        builtins.print(f"voice_guard_audit: {problem}", file=sys.stderr)
+        return 2
     rate = (len(hits) / total * 100) if total else 0.0
     print(f"Assistant turns since {args.since}: {total}")
     print(f"  spoken refusal/hand-off: {len(hits)} ({rate:.1f} per 100; "
