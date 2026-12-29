@@ -30,7 +30,8 @@ from typing import Any
 
 from jarvis.sensitive import (
     ACCOUNT_DETAIL_PLACEHOLDER, SPOKEN_CREDENTIAL_PLACEHOLDER, _CREDENTIAL_RES, _SSN_RE,
-    _luhn_ok, detect_financial, find_spoken_credential_spans, guard_enabled, spoken_guard_enabled,
+    _luhn_ok, detect_financial, detect_personal_account, find_spoken_credential_spans,
+    guard_enabled, spoken_guard_enabled,
 )
 
 SECRET, ACCOUNT, NUMBER = "secret", "account", "number"
@@ -552,6 +553,13 @@ _GIVEN = re.compile(
 _ACCOUNT_NOUN = re.compile(
     r"(?i)\b(?:accounts?|acct|cards?|visa|mastercard|amex|routing|iban|checking|savings|social|ssn|"
     r"ira|401\s?k|brokerage|mortgage|loan)\b")
+#: The same without words that are often not about money ("library card").
+_MONEY_ACCOUNT = re.compile(
+    r"(?i)\b(?:accounts?|acct|visa|mastercard|amex|(?:credit|debit|bank)\s+cards?|checking|savings|"
+    r"ira|401\s?k|brokerage|mortgage|loan)\b")
+_NOTE = re.compile(
+    r"(?i)^\W*(?:(?:please|mortimer|hey|can\s+you|could\s+you)\b[\s,]*)*"
+    r"(?:remind\s+me|remember|make\s+a\s+note|note|write\s+down|save|add)\b")
 _MONEY_QUESTION = re.compile(
     r"(?i)\b(?:balances?|statements?|transactions?|activity|pay|paid|payments?|pay\s?checks?|deposit(?:s|ed)?|"
     r"withdraw(?:n|als?)?|spen[dt]|spending|owe[ds]?|worth|how\s+much|transfer(?:s|red)?)\b|\$\s?\d")
@@ -596,9 +604,11 @@ def review_turn(text: str, store: PrivateWords, *, pending: bool = False,
 def mask_for_policy(text: str, store: PrivateWords | None, *, pending: bool = False) -> str:
     """What `text` still asks once its values are gone.
 
-    Only a statement that gives the value ("my account number is ...") is set
-    aside with it. "How much is in my checking account 000123456789?" is a
-    question about his money with or without the number, so its words stay.
+    Hiding an account number must not let out a turn that was refused with it
+    showing, however it is worded: "close my account 000123456789" says what
+    it is about only through that number. So the check runs with the number in
+    place, and only a turn that gives the number ("my account number is ...")
+    or asks for a note or reminder is judged without it.
     """
     if not guard_enabled() or not isinstance(text, str) or not text:
         return text
@@ -607,12 +617,18 @@ def mask_for_policy(text: str, store: PrivateWords | None, *, pending: bool = Fa
     if store is not None and store.released:
         # Larry already said these may go, so they decide nothing here.
         spans += [Span(a, b, NUMBER) for a, b, digits, _ in _numbers(text) if digits in store.released]
-    text = _apply(text, spans, None)
-    if _NUMBER_HIDDEN.search(text) and _ACCOUNT_NOUN.search(text) and _MONEY_QUESTION.search(text):
-        return "my account balance"   # refused like the question without a number
-    text = _GIVEN.sub("[private]", text)
-    text = _ASSIGNED.sub(" [private]", text)   # else "password: [secret" reads as a value
-    return re.sub(r"\s+([?.!,])", r"\1", _MASKED.sub("", text))
+    hidden = _apply(text, spans, None)
+    rest = _ASSIGNED.sub(" [private]", _GIVEN.sub("[private]", hidden))
+    rest = re.sub(r"\s+([?.!,])", r"\1", _MASKED.sub("", rest))   # "password: [secret" reads as a value
+    if not _NUMBER_HIDDEN.search(hidden):
+        return rest
+    shown = _apply(text, [span for span in spans if span.kind != ACCOUNT], None)
+    if _GIVEN.search(hidden) or _NOTE.search(text):
+        refuse = bool(_MONEY_QUESTION.search(rest)) or detect_personal_account(rest, follow_up=True)
+    else:
+        refuse = detect_personal_account(shown) or bool(
+            _MONEY_ACCOUNT.search(hidden) and _MONEY_QUESTION.search(hidden))
+    return "my account balance" if refuse else rest
 
 
 def gives_account(text: str, store: PrivateWords | None = None) -> bool:

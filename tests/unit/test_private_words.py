@@ -309,6 +309,14 @@ MONEY_QUESTIONS = [
     "what's the balance of account 220045110045", "transfer $500 from my account 220045110045",
     "my credit card number 4111 1111 1111 1111 payments due", "Is 000123456789 my account number?",
     "pay account 220045110045 now",
+    # Second round: no word list was written for these.
+    "move 200 dollars out of account 330078120099", "am I overdrawn on account 330078120099",
+    "list the last five charges on card 4242 4242 4242 4242", "close my account 330078120099",
+    "did the refund land in my account 330078120099", "is account 330078120099 frozen",
+    "is there enough in my account 330078120099 for rent", "freeze card 5555 5555 5555 4444",
+    "who else is on my account 330078120099", "any fees on 330078120099, my checking account",
+    "my account number is 330078120099, how much is in it?",
+    "remind me to check the balance on account 330078120099",
 ]
 
 
@@ -325,6 +333,7 @@ def test_a_money_question_is_refused_with_its_number_too(text):
 
 @pytest.mark.parametrize("text", [
     "My account number is 000123456789.", "My account number is 000123456789, remind me to call the bank",
+    "remind me to call the bank about account 330078120099", "my card is 5555 5555 5555 4444, book the hotel",
 ])
 def test_giving_a_number_is_masked_not_refused(text):
     assert allowed(text, SensitiveTurn()) == "send"
@@ -610,5 +619,21 @@ async def test_a_password_learned_from_a_tool_does_not_break_the_turn(setup):
         await service._process_context(ctx)
         assert len(native.requests) == 2
         assert "copperkettle" not in native.requests[1][1]["messages"][-1]["content"]
+    finally:
+        current_sensitive_turn.reset(token)
+
+
+@pytest.mark.parametrize("said", ["close my account 330078120099", "am I overdrawn on account 330078120099"])
+async def test_the_model_call_withholds_an_account_request_whole(setup, said):
+    """The second check, just before the call, for a turn that skipped the first."""
+    native = subscription.Native()
+    service = setup(native)
+    ctx = subscription.context()
+    ctx.get_messages()[-1]["content"] = said
+    token = current_sensitive_turn.set(SensitiveTurn())
+    try:
+        await service._process_context(ctx)
+        assert said.split()[0] + " " + said.split()[1] not in repr(native.requests[0][1]["messages"])
+        assert "330078120099" not in repr(native.requests)
     finally:
         current_sensitive_turn.reset(token)

@@ -425,6 +425,7 @@ class SubscriptionVoiceLLMService(LLMService):
             if role in ("user", "assistant") and isinstance(content, str):
                 prev = (role, content)
 
+            asked = ""
             if not isinstance(content, str):
                 # Inspect structured tool results and multipart text without
                 # altering the shape of ordinary messages.
@@ -435,12 +436,14 @@ class SubscriptionVoiceLLMService(LLMService):
                         replace_content(message, json.loads(cleaned))
                     except ValueError:   # a bare number was masked
                         replace_content(message, cleaned)
+                asked = mask_for_policy(raw, words) if role == "user" else ""
             elif role == "tool":
                 cleaned = mask_message("tool", content, store=words)
             elif role == "user":
                 pending = bool(before is not None and (
                     asks_for_credential(before[1]) if before[0] == "assistant"
                     else leaves_credential_pending(before[1])))
+                asked = mask_for_policy(content, words, pending=pending)
                 cleaned = mask_message("user", redact_spoken_credentials(content, pending=pending),
                                        store=words)
             else:
@@ -449,7 +452,7 @@ class SubscriptionVoiceLLMService(LLMService):
             # A result may hold only an amount or date. The protected user
             # question supplies its meaning even when the tool omits a label.
             private = (role == "tool" and financial) or detect_personal_account(
-                mask_for_policy(cleaned, words) if role == "user" else cleaned,
+                asked if role == "user" else cleaned,
                 follow_up=financial or (given and role == "user"))
             if private:
                 replace_content(message, ACCOUNT_DETAILS_WITHHELD)
