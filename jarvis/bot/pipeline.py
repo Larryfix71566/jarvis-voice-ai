@@ -622,9 +622,9 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
     _log_transcript("USER:", text)
     if not _voice_is_sensitive():
         _persist(runtime.session_id, "user", text)
-    await runtime.foreground_requests.accept_typed(text, f"{time.time():.6f}", tag)
-    runtime.voice_sources.append(
-        aggregators.user(), review.text if review.action == "send" else text, policy=policy)
+    sent = review.text if review.action == "send" else text
+    await runtime.foreground_requests.accept_typed(sent, f"{time.time():.6f}", tag)
+    runtime.voice_sources.append(aggregators.user(), sent, policy=policy)
     await aggregators.user().push_context_frame()
     return True
 

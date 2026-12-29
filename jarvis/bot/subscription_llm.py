@@ -35,7 +35,7 @@ from jarvis.model_execution import (
 from jarvis.model_routing import ModelRouteError, ResolvedModelRoute, make_route_client
 from jarvis.prompts import VOICE_REQUEST_FAILED_SPOKEN
 from jarvis.privacy_policy import DataPolicy, assert_route_allowed, strictest
-from jarvis.private_words import mask_for_policy, mask_message, session_words
+from jarvis.private_words import gives_account, mask_for_policy, mask_message, session_words
 from jarvis.sensitive import (
     asks_for_credential, detect_personal_account,
     leaves_credential_pending, redact_spoken_credentials,
@@ -411,7 +411,7 @@ class SubscriptionVoiceLLMService(LLMService):
 
         words = session_words()
         prev: tuple[str, str] | None = None
-        financial = False
+        financial = given = False
         for message in context.get_messages():
             if type(message) is not dict:
                 continue
@@ -428,7 +428,13 @@ class SubscriptionVoiceLLMService(LLMService):
             if not isinstance(content, str):
                 # Inspect structured tool results and multipart text without
                 # altering the shape of ordinary messages.
-                cleaned = json.dumps(content, ensure_ascii=False)
+                raw = json.dumps(content, ensure_ascii=False)
+                cleaned = mask_message(role, raw, store=words)
+                if cleaned != raw:
+                    try:
+                        replace_content(message, json.loads(cleaned))
+                    except ValueError:   # a bare number was masked
+                        replace_content(message, cleaned)
             elif role == "tool":
                 cleaned = mask_message("tool", content, store=words)
             elif role == "user":
@@ -443,14 +449,18 @@ class SubscriptionVoiceLLMService(LLMService):
             # A result may hold only an amount or date. The protected user
             # question supplies its meaning even when the tool omits a label.
             private = (role == "tool" and financial) or detect_personal_account(
-                mask_for_policy(cleaned, words) if role == "user" else cleaned, follow_up=financial)
+                mask_for_policy(cleaned, words) if role == "user" else cleaned,
+                follow_up=financial or (given and role == "user"))
             if private:
                 replace_content(message, ACCOUNT_DETAILS_WITHHELD)
             elif isinstance(content, str) and cleaned != content:
                 replace_content(message, cleaned)
             # A neutral assistant reply must not clear a protected antecedent.
             if role == "user" or private:
+                # Giving an account number does not make this turn's tool
+                # results private, but the next "how much?" is about it.
                 financial = private
+                given = role == "user" and not private and isinstance(cleaned, str) and gives_account(cleaned, words)
 
     async def _process_context(self, context):
         if self._cleanup_failed:

@@ -11,7 +11,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 
 from jarvis.privacy_policy import DataPolicy
 from jarvis.private_words import (
-    ASK_REPLY, DROPPED_REPLY, PrivateWords, TurnReview, mask_for_policy, review_turn,
+    ASK_REPLY, DROPPED_REPLY, PrivateWords, TurnReview, gives_account, mask_for_policy, review_turn,
 )
 from jarvis.sensitive import detect_personal_account
 from jarvis.voice_sources import UNKNOWN
@@ -56,10 +56,14 @@ def public_utterance(text, holder):
     if type(text) is not str or not text.strip() or holder is None:
         return UNKNOWN
     session = _sessions.get(id(holder))
+    words = _words(holder)
     private = detect_personal_account(
-        mask_for_policy(text, _words(holder), pending=_pending(holder)), follow_up=session is not None and session.financial_follow_up)
+        mask_for_policy(text, words, pending=_pending(holder)),
+        follow_up=session is not None and session.financial_follow_up)
     if session is not None:
-        session.financial_follow_up = private
+        # A turn that only gives an account number goes, masked, but "how much
+        # is in it?" after it is still a question about his money.
+        session.financial_follow_up = private or gives_account(text, words)
     if getattr(holder, "account_info", False) or private:
         return UNKNOWN
     return HOST_PUBLIC
@@ -86,7 +90,12 @@ def prepare_turn(text, holder, *, answers=True):
         if answers:
             _words(holder).held = None
         return policy, TurnReview("refuse", "")
+    held = answers and _words(holder).held is not None
     review = review_turn(text, _words(holder), pending=_pending(holder), answers=answers)
+    if held and review.action == "send" and review.text != text and hasattr(holder, "arm"):
+        # "Send as is" approves one request, not a transcript that later
+        # memory jobs would read: keep this turn and its reply out of it.
+        holder.arm("private_words", masked=True)
     if review.action == "send" and review.text != text:
         # A released turn brings back earlier words: they get the same check.
         policy = public_utterance(review.text, holder)
@@ -130,6 +139,9 @@ class OrdinaryUserAggregator(LLMUserAggregator):
             owner.input_identity = None
             await owner.cancel(owner.current)
         elif ordinary:
+            if review.text != text and policy is not UNKNOWN:
+                # The request is matched to its input by exact text.
+                owner.parts[:] = [review.text]
             message = {"role": self.role, "content": review.text}
             self.context.sources.bind(message, policy)
             self.context.add_message(message)

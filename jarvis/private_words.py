@@ -329,12 +329,26 @@ _SOFT = (re.compile(
                rf"\b(?:{_PASS}|log\s?-?in|sign[- ]in)\b"),
     re.compile(r"(?i)([^,;.]+),?\s*(?:that['’]?s|that\s+is|is)\s+(?:the|my)\s+(?:security|secret)\s+(?:answer|word)\b"),
 )
+#: Common places with a login. A list like this is never complete.
+_SERVICE = (r"(?:bank|paypal|venmo|netflix|hulu|hbo|disney|amazon|gmail|google|apple|icloud|yahoo|"
+            r"outlook|microsoft|facebook|instagram|spotify|chase|email|router|wi-?\s?fi)")
 #: Shapes that raise the question with no cue word at all.
 _NO_CUE = (
     # Letters, digits and a symbol run together: "Otter!41".
     re.compile(r"(?<![\w/.@-])((?=\S{0,64}\d)(?=\S{0,64}[A-Za-z])[A-Za-z0-9_]{1,64}[!@#$%^&*][A-Za-z0-9!@#$%^&*_]{0,64})(?=[.,;:?]*(?:\s|$))"),
     re.compile(r"(?i)\b(?:door|gate|garage|alarm|keypad|safe|locker|lockbox)\s+(?:is|was)\s+(\d{3,8})\b"),
     re.compile(r"(?i)(?<!zip )(?<!area )(?<!error )(?<!status )(?<!exit )\bcode\s+(?:is\s+|to\s+)?(\d{3,8})\b"),
+    # The next five name no secret, only a place one usually goes, so they ask.
+    re.compile(r"(?i)\b(?:door|gate|garage|alarm|keypad|safe|locker|lockbox)\s+(?:is|was)\s+"
+               rf"((?:(?:{'|'.join(w for w in _DIGIT_WORDS if w != 'o')})\b[\s,-]*){{3,8}})"),
+    re.compile(r"(?i)\b(?:one|mine|ours|hers|his|theirs|it)\s+(?:is|was)\s+(?:now\s+)?([a-z]{4,}\d{1,4})(?![\w.-])"),
+    re.compile(r"(?i)\bchanged\s+(?:it|mine|that\s+one)\s+((?:from\s+\S+\s+)?to\s+[a-z]{4,}\d{1,4})(?![\w.-])"),
+    re.compile(rf"(?i),\s*(?!(?:maybe|about|around|under|over|then|only|just|almost|exactly)\b)([a-z]{{4,}}\s+(?:{_SPOKEN_WORD})(?:\s+(?:{_SPOKEN_WORD}))*)\s*,[^.!?;]{{0,30}}"
+               r"\b(?:site|website|login|account|portal|app)\b"),
+    re.compile(rf"(?i)\bfor\s+(?:my\s+|the\s+)?{_SERVICE}\s+(?:i|we)\s+use\s+{_TALK}([^.,;!?]+)"),
+    re.compile(rf"(?i)\b(?:{_PASS})\s+(?:is|was)\s+(?:my|the|our)\s+[^.,;!?]{{0,40}}?\bname\s*,\s*([^\s,.;!?]+)"),
+    re.compile(rf"(?i)^\s*(?:(?:my|our|the)\s+)?{_SERVICE}\s+{_LOGIN}\s+"
+               rf"(?!(?:bug|issue|redesign|error|problem|failure|info|details|form|help)\b){_TALK}([^\s,.;!?]+)[.!?]*\s*$"),
     re.compile(r"(?i)\bauthenticator\b[^.!?;]*?(\d{3}\s?\d{3})\b"),
 )
 _LETTERS = r"(?:[a-z](?![\w'’])|" + "|".join(_DIGIT_WORDS) + r"|\d|capital|dash|dot|underscore)"
@@ -528,10 +542,19 @@ DROPPED_REPLY = "Okay, I didn’t send it."
 
 # Whole-turn answers only. A bare "yes" is not one: it could be the answer to
 # a different question that is also waiting.
-_ASSIGNED = re.compile(rf"\s*[:=]\s*(?:{re.escape(SPOKEN_CREDENTIAL_PLACEHOLDER)}|{re.escape(ACCOUNT_DETAIL_PLACEHOLDER)})")
-_INTRODUCED = re.compile(
+_HIDDEN = rf"(?:{re.escape(SPOKEN_CREDENTIAL_PLACEHOLDER)}|{re.escape(ACCOUNT_DETAIL_PLACEHOLDER)})"
+_MASKED = re.compile(_HIDDEN)
+_NUMBER_HIDDEN = re.compile(re.escape(ACCOUNT_DETAIL_PLACEHOLDER))
+_ASSIGNED = re.compile(rf"\s*[:=]\s*{_HIDDEN}")
+_GIVEN = re.compile(
     r"(?i)\b(?:my|our)\s+(?:[\w'’-]+\s+){0,4}?(?:numbers?|ssn|iban|account|savings|checking|card|social)\s*"
-    rf"(?:is|are|was|=|:|,)?\s*(?:{re.escape(SPOKEN_CREDENTIAL_PLACEHOLDER)}|{re.escape(ACCOUNT_DETAIL_PLACEHOLDER)})")
+    rf"(?:is|are|was|=|:|['’]s)\s*{_HIDDEN}")
+_ACCOUNT_NOUN = re.compile(
+    r"(?i)\b(?:accounts?|acct|cards?|visa|mastercard|amex|routing|iban|checking|savings|social|ssn|"
+    r"ira|401\s?k|brokerage|mortgage|loan)\b")
+_MONEY_QUESTION = re.compile(
+    r"(?i)\b(?:balances?|statements?|transactions?|activity|pay|paid|payments?|pay\s?checks?|deposit(?:s|ed)?|"
+    r"withdraw(?:n|als?)?|spen[dt]|spending|owe[ds]?|worth|how\s+much|transfer(?:s|red)?)\b|\$\s?\d")
 _LEAD = r"^\W*(?:(?:yes|yeah|yep|ok|okay|sure|no|please|mortimer|just)\b[\s,.]*)*"
 _SEND = re.compile(_LEAD + r"(?:send\s+(?:it|that)(?:\s+as\s+(?:it\s+)?is|\s+anyway)?|send\s+as\s+(?:it\s+)?is|"
                    r"(?:it['’]s|that['’]s)\s+(?:okay|ok|fine)\s+to\s+send)(?:\s+please)?\W*$", re.I)
@@ -571,10 +594,11 @@ def review_turn(text: str, store: PrivateWords, *, pending: bool = False,
 
 
 def mask_for_policy(text: str, store: PrivateWords | None, *, pending: bool = False) -> str:
-    """`text` without its values or the words that only introduce them.
+    """What `text` still asks once its values are gone.
 
-    "My account number is 000123456789, remind me to call the bank" is a
-    reminder once the number is gone, not a question about an account.
+    Only a statement that gives the value ("my account number is ...") is set
+    aside with it. "How much is in my checking account 000123456789?" is a
+    question about his money with or without the number, so its words stay.
     """
     if not guard_enabled() or not isinstance(text, str) or not text:
         return text
@@ -583,8 +607,23 @@ def mask_for_policy(text: str, store: PrivateWords | None, *, pending: bool = Fa
     if store is not None and store.released:
         # Larry already said these may go, so they decide nothing here.
         spans += [Span(a, b, NUMBER) for a, b, digits, _ in _numbers(text) if digits in store.released]
-    text = _INTRODUCED.sub("[private]", _apply(text, spans, None))
-    return _ASSIGNED.sub(" [private]", text)   # else "password: [secret" reads as a value
+    text = _apply(text, spans, None)
+    if _NUMBER_HIDDEN.search(text) and _ACCOUNT_NOUN.search(text) and _MONEY_QUESTION.search(text):
+        return "my account balance"   # refused like the question without a number
+    text = _GIVEN.sub("[private]", text)
+    text = _ASSIGNED.sub(" [private]", text)   # else "password: [secret" reads as a value
+    return re.sub(r"\s+([?.!,])", r"\1", _MASKED.sub("", text))
+
+
+def gives_account(text: str, store: PrivateWords | None = None) -> bool:
+    """True when a turn gives an account, card or Social Security number:
+    "how much is in it?" next is then about his money."""
+    if not guard_enabled() or not isinstance(text, str) or not text:
+        return False
+    if not _NUMBER_HIDDEN.search(text):
+        clear, unsure, _ = clear_spans(text, store, own_words=True)
+        text = _apply(text, clear + unsure, None)
+    return bool(_NUMBER_HIDDEN.search(text) and _ACCOUNT_NOUN.search(text))
 
 
 def looks_private(text: str, store: PrivateWords | None = None, *, pending: bool = False) -> bool:

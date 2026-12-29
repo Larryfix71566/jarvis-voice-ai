@@ -343,9 +343,14 @@ async def test_account_or_password_details_are_withheld_and_the_turn_still_runs(
     sent = repr(native.requests[0])
     for secret in ("000123456789", "hunter2-synthetic", "sk-ant-SYNTHETIC"):
         assert secret not in sent
+    kept = ctx.get_messages()[-1]["content"]
+    if "account" in said:   # moving his money stays here whole, not just the number
+        assert voice.ACCOUNT_DETAILS_WITHHELD in sent
+        assert kept == voice.ACCOUNT_DETAILS_WITHHELD
+        await service._close_turn()
+        return
     assert "kept on this Mac]" in sent
     assert said.split()[-1] in sent, "the rest of the message still goes"
-    kept = ctx.get_messages()[-1]["content"]
     assert "kept on this Mac]" in kept and "synthetic" not in kept.lower()
     await service._close_turn()
 

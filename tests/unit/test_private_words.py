@@ -9,7 +9,10 @@ from jarvis.bot.sensitive_turn import SensitiveTurn, current_sensitive_turn
 from jarvis.private_words import PrivateWords, mask_message, mask_messages, review_turn
 from tests.integration import test_ordinary_voice_privacy as voice
 
+from tests.unit import test_subscription_voice as subscription
+
 runtime = voice.runtime
+setup = subscription.setup
 fakes = voice.fakes
 session = voice.session
 
@@ -243,16 +246,6 @@ ORDINARY = ['call me at (404) 555-1234',
  "it's 72 degrees",
  "chess at 7pm @ Bob's"]
 
-#: Known misses: nothing in the sentence says a secret is coming.
-KNOWN_MISSES = {
-    "the hbo one is Falcon22",
-    "save this for later, falcon twenty two, it's for the bank site",
-    "the alarm is nine zero three one",
-    "I changed it from walnut3 to walnut4",
-    "bank login walnutuser",
-    "for paypal I use walnut river",
-    "my apple password is my dog's name, Biscuit",
-}
 #: Ordinary numbers that still look like an account number, or raise a question.
 KNOWN_FALSE_ALARMS = {
     "dial into 834 5567 1200 passcode 220145",
@@ -269,7 +262,80 @@ KNOWN_FALSE_ALARMS = {
 def test_private_wording_is_masked_or_asked_about(text, secrets):
     review = review_turn(text, PrivateWords())
     leaked = review.action == "send" and any(secret in review.text for secret in secrets)
-    assert leaked is (text in KNOWN_MISSES)
+    assert not leaked
+
+
+#: Still sent: nothing says a secret is meant, and holding every such sentence
+#: would hold ordinary ones ("for coffee I use oat milk").
+AMBIGUOUS = ["for the gym I use otter kettle", "the new one is copperkettle", "it's otter then forty one"]
+
+
+@pytest.mark.parametrize("text", AMBIGUOUS)
+def test_the_limit_is_recorded(text):
+    assert review_turn(text, PrivateWords()).text == text
+
+
+@pytest.mark.parametrize("text", [
+    "the gym one is copper7", "I changed it to otter41", "for spotify I use otter kettle",
+    "my wifi password is my cat's name, Pepper", "the garage is six six one four", "email login otteruser",
+    "remember this, kettle forty one, for the netflix account",
+    # The price: harmless names that end in a number are asked about too.
+    "the first one is version2", "the last one was iphone15",
+])
+def test_wording_like_the_first_misses_is_asked_about(text):
+    assert review_turn(text, PrivateWords()).action == "ask"
+
+
+@pytest.mark.parametrize("text", [
+    "the alarm is set for seven thirty", "the gate is one of three", "changed it to Tuesday",
+    "I changed it from blue to green", "for coffee I use oat milk", "for email I use the web app",
+    "the bank login page is down", "fix the bank login redesign", "my password is the same",
+    "buy apples, maybe twenty, for the site visit", "call Erin, then thirty minutes later, open the app",
+])
+def test_similar_harmless_wording_goes(text):
+    assert review_turn(text, PrivateWords()).text == text
+
+
+def test_masking_a_changed_password_hides_the_old_one_too():
+    store = PrivateWords()
+    review_turn("I changed it from walnut3 to walnut4", store)
+    out = review_turn("mask it", store).text
+    assert "walnut3" not in out and "walnut4" not in out
+
+
+MONEY_QUESTIONS = [
+    "What's my savings account 220045110045 balance?", "How much is in my checking account 220045110045?",
+    "Show my bank account 220045110045 transactions", "Did my paycheck hit account 220045110045?",
+    "what's the balance of account 220045110045", "transfer $500 from my account 220045110045",
+    "my credit card number 4111 1111 1111 1111 payments due", "Is 000123456789 my account number?",
+    "pay account 220045110045 now",
+]
+
+
+def allowed(text, holder):
+    from jarvis.bot.ordinary_voice import prepare_turn
+    return prepare_turn(text, holder)[1].action
+
+
+@pytest.mark.parametrize("text", MONEY_QUESTIONS)
+def test_a_money_question_is_refused_with_its_number_too(text):
+    """The number used to refuse these; hiding it must not let the question out."""
+    assert allowed(text, SensitiveTurn()) == "refuse"
+
+
+@pytest.mark.parametrize("text", [
+    "My account number is 000123456789.", "My account number is 000123456789, remind me to call the bank",
+])
+def test_giving_a_number_is_masked_not_refused(text):
+    assert allowed(text, SensitiveTurn()) == "send"
+
+
+@pytest.mark.parametrize("text", [
+    "my wifi password is Falcon22, how much is a gift card",
+    "my order number is 220045110045, how much is a sim card",
+])
+def test_a_price_question_beside_a_password_or_order_number_goes(text):
+    assert allowed(text, SensitiveTurn()) == "send"
 
 
 @pytest.mark.parametrize("text", ORDINARY)
@@ -467,3 +533,82 @@ async def test_mask_ask_and_approve_through_the_voice_pipeline(session, monkeypa
         assert "bluefish42" not in repr(native.requests) + repr(persist.call_args_list)
     finally:
         await service.cleanup()
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "spoken"])
+async def test_a_masked_number_has_no_other_way_out(session, monkeypatch, typed, capsys, caplog):
+    """Earlier turns, tool data, the request record, transcripts and logs."""
+    from pipecat.frames.frames import InterruptionFrame
+    from jarvis.bot import pipeline
+    from jarvis.bot.sensitive_turn import is_sensitive
+
+    runtime, service, pair, pusher, native = session
+    runtime.alive = True
+    persist = Mock()
+    monkeypatch.setattr(pipeline, "_persist", persist)
+    caplog.set_level("DEBUG")
+
+    async def confirm(frame):
+        if isinstance(frame, InterruptionFrame):
+            runtime.interruption_passed._waiting[frame.id].set_result(True)
+
+    pusher.push = AsyncMock(side_effect=confirm)
+    count = iter(range(100))
+
+    async def say(text):
+        if typed:
+            await pipeline.start_typed_turn(runtime, pusher, pair, text, f"typed:{next(count)}")
+        else:
+            await voice.spoken(runtime, pair.user(), text)
+
+    context = pair.user().context
+    try:
+        await say("My account number is 220045110045, remind me to call the bank")
+        request = runtime.foreground_requests.current
+        assert request is not None, "a masked turn still gets its own request"
+        context.add_message({"role": "tool", "tool_call_id": "t1", "content": "Call bank about 220045110045"})
+        context.add_message({"role": "tool", "tool_call_id": "t2",
+                             "content": {"memo": "acct 220045110045", "password": "Sample-Pass-9"}})
+        service._withhold_account_details(context)
+        assert "220045110045" not in repr(context.get_messages())
+        assert "Sample-Pass-9" not in repr(context.get_messages())
+        # These two stand-ins have no matching call, which the voice route refuses.
+        context.set_messages([m for m in context.get_messages() if m.get("role") != "tool"])
+        assert "220045110045" not in repr(native.requests)
+        sent = len(native.requests)
+        await say("How much is in it?")
+        assert len(native.requests) == sent and pusher.push.await_args.args[0].text == PRIVATE_REPLY
+        assert "220045110045" not in repr(persist.call_args_list) + capsys.readouterr().out + caplog.text
+
+        await say("Put Marigold88 in the password field")
+        runtime.sensitive_turn.clear()
+        await say("send as is")
+        assert "Marigold88" in native.requests[-1][1]["messages"][-1]["content"]
+        assert runtime.foreground_requests.current is not request
+        assert is_sensitive() or typed, "the reply stays out of the transcript"
+        assert "Marigold88" not in repr(persist.call_args_list)
+    finally:
+        await service.cleanup()
+
+
+async def test_a_password_learned_from_a_tool_does_not_break_the_turn(setup):
+    """The second tool result names a word the first message already held."""
+    import copy
+    native = subscription.Native(tool=True)
+    service = setup(native)
+    ctx = subscription.context()
+    ctx.get_messages()[-1]["content"] = "What is copperkettle?"
+    token = current_sensitive_turn.set(SensitiveTurn())
+    try:
+        await service._process_context(ctx)
+        assistant = copy.deepcopy(service._pending_assistant)
+        for call in assistant["tool_calls"]:
+            call.pop("mortimer_parent_id"), call.pop("mortimer_task_id")
+        ctx.add_message(assistant)
+        ctx.add_message({"role": "tool", "tool_call_id": "fixture-call",
+                         "content": "the wifi password is copperkettle"})
+        await service._process_context(ctx)
+        assert len(native.requests) == 2
+        assert "copperkettle" not in native.requests[1][1]["messages"][-1]["content"]
+    finally:
+        current_sensitive_turn.reset(token)
