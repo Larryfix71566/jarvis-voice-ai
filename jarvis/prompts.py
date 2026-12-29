@@ -284,7 +284,8 @@ ORCHESTRATOR_PROMPT = (
     "(1 to 2000 characters). Optional per step: model_profile, only when the user named a "
     "model in their own words, using the exact profile name from the model list; "
     "continuation (true only when the user is handing back what that specialist asked "
-    "for); findings_path (only a path that appears verbatim in the input).\n"
+    "for; copy what it needs from the PASTED line into the task, the relevant part only "
+    "when it is long); findings_path (only a path that appears verbatim in the input).\n"
     "- ask_user: null, or one short question (under 300 characters) when the request is "
     "missing something that exists only in the user's head. Then steps is an empty list.\n"
     "- Exactly one of: at least one step, or ask_user. Never both, never neither.\n"
@@ -763,6 +764,18 @@ HANDOFF_ADDENDUM = """Handing work to Larry is the last resort; assume he does n
 When Larry gives you that output, delegate again with continuation set to true and the output included in the task, plus findings_path if the specialist gave you one. That is a continuation, not a retry, and the specialist resumes with its budget reset rather than starting over. If a specialist asked for something, do not answer for it and do not drop the thread — relay the request, then relay the answer back."""
 
 
+# WS-42: with hand_off and no delegate_task, the voice model has no
+# continuation argument and writes no task. The router reads the pasted output
+# itself. The fast path keeps delegate_task and so keeps the text above.
+HANDOFF_ADDENDUM_ROUTED = _swap(
+    HANDOFF_ADDENDUM,
+    "When Larry gives you that output, delegate again with continuation set to true and "
+    "the output included in the task, plus findings_path if the specialist gave you one.",
+    "When Larry gives you that output, call hand_off again: the router reads what he "
+    "pasted and passes it on. Never copy it into the note. Put the findings path in the "
+    "note if the specialist gave you one.",
+)
+
 # 2026-09-05 (MORTIMER_EVAL_CONFIG_PARITY_PLAN.md item A) — this module's
 # docstring calls itself the single source of truth for prompts, but the
 # ASSEMBLY lived in jarvis/bot/pipeline.py while jarvis/agents/supervisor.py
@@ -860,7 +873,8 @@ def build_supervisor_prompt(
         (ui_control, UI_CONTROL_ADDENDUM),
         (status, STATUS_ADDENDUM),
         (screen, SCREEN_VISION_ADDENDUM),
-        (clipboard, HANDOFF_ADDENDUM),
+        (clipboard, HANDOFF_ADDENDUM_ROUTED if orchestrator and not fast_path
+         else HANDOFF_ADDENDUM),
         (progress, PROGRESS_ADDENDUM),
         (follow_up, FOLLOW_UP_ADDENDUM),
         (weather, WEATHER_ADDENDUM),

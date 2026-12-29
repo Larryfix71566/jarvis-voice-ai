@@ -156,6 +156,13 @@ def graph_image(name: str, fmt: str, focus: str = "", depth: int | None = None,
                 edge_types: str = "", since: str = "", w: int = 0, h: int = 0):
     if fmt not in ("png", "svg"):
         return srv.Response(status_code=404)
+    if name == "bitcoin":
+        # WS-27: one private chart at its own fixed size, not a graph. Its card
+        # carries the same figures as text, so a 404 loses nothing.
+        from jarvis.bitcoin.delivery import chart_png
+        chart = chart_png() if fmt == "png" else None
+        return (srv.Response(status_code=404) if chart is None else srv.Response(
+            content=chart, media_type="image/png", headers={"Cache-Control": "no-store"}))
     width = srv.gcfg.GRAPH_IMAGE_W if w <= 0 else max(srv.gcfg.GRAPH_IMAGE_MIN_PX, min(srv.gcfg.GRAPH_IMAGE_MAX_PX, w))
     height = srv.gcfg.GRAPH_IMAGE_H if h <= 0 else max(srv.gcfg.GRAPH_IMAGE_MIN_PX, min(srv.gcfg.GRAPH_IMAGE_MAX_PX, h))
     srv.run_migrations()

@@ -165,6 +165,7 @@ struct TopBarView: View {
         default: break
         }
         return CommandPalette.commands(connected: connected, connecting: connecting,
+                                       micEnabled: client.micEnabled,
                                        wakeWordAvailable: client.wakeWordAvailable,
                                        wakeWordOn: client.wakeWordOn, soundsOn: soundsOn,
                                        inspectOpen: drawer.isOpen,
@@ -181,6 +182,7 @@ struct TopBarView: View {
         case .openDisplay: drawer.placementRef?.openDisplay()
         case .connect: Task { await client.connect() }
         case .disconnect: Task { await client.disconnect() }
+        case .toggleMicrophone: client.setMicEnabled(!client.micEnabled)
         case .toggleWakeWord: Task { await client.setWakeWord(!client.wakeWordOn) }
         case .toggleSounds: toggleSounds()
         case .toggleExpandVoice: compactConversation.toggle()

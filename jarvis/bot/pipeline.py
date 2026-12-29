@@ -76,7 +76,10 @@ from jarvis.bot.voice_guidance import (
     rtvi_observer_params,
     is_real_user_message,
 )
-from jarvis.agents.orchestration import build_hand_off_tool, fast_path_enabled, orchestrator_enabled
+from jarvis.agents.orchestration import (
+    DecisionPrestart, build_hand_off_tool, fast_path_enabled, orchestrator_enabled,
+    prestart_enabled,
+)
 from jarvis.bot.sensitive_turn import is_sensitive as _voice_is_sensitive
 from jarvis.voice_workflows import wrap_delegate_handler
 from jarvis.bot.follow_up import (
@@ -95,6 +98,7 @@ from jarvis.bot.weather_intent import (WeatherIntent, accepted_weather_intent, a
     current_weather_intent)
 from jarvis.bot.device_location import DeviceLocation, resolve_location, summarize_location
 from jarvis import ambient_weather
+from jarvis.bitcoin import delivery as bitcoin
 from jarvis.bot.console_actions import build_console_action_tool, _disclosed_inventory
 from jarvis.bot.console_protocol import (
     ALLOWED_ACTIONS,
@@ -354,6 +358,22 @@ class ForegroundRequests:
         self.input_overflow = False
         self.input_identity = (timestamp, user_id)
 
+    async def begin_host_answer(self, identity: tuple[str, str] | None) -> ForegroundRequest | None:
+        """The request for a turn the host answers without a model.
+
+        No context frame follows such a turn, so ``before_push`` never makes
+        one, and the app would file the answer's card instead of opening it.
+        ``identity`` is a typed turn's; a spoken turn's is already here.
+        """
+        identity = identity or self.input_identity
+        if identity is None:
+            return None
+        self.sequence += 1
+        request = ForegroundRequest(str(uuid.uuid4()), self.sequence, *identity)
+        self.current = request
+        await self.announce(request, "started")
+        return request
+
     async def before_push(self, source, frame) -> None:
         if isinstance(frame, UserStartedSpeakingFrame):
             if source is self.user_aggregator:
@@ -592,7 +612,8 @@ async def start_typed_turn(runtime: Runtime, pusher: FramePusher, aggregators: A
         await pusher.push(TTSSpeakFrame(PRIVATE_REPLY, append_to_context=False))
         return tag.startswith("typed:")  # An approval must remain pending.
     model_request = getattr(runtime, "model_request", None)
-    if tag.startswith("typed:") and model_request is not None and await model_request(text):
+    if (tag.startswith("typed:") and model_request is not None
+            and await model_request(text, (f"{time.time():.6f}", tag))):
         _log_transcript("USER:", text)
         await runtime.foreground_requests.cancel(runtime.foreground_requests.current)
         return True
@@ -883,7 +904,9 @@ class Runtime:
     weather_context: Any = field(default_factory=WeatherContextMinimizer)
     voice_sources: Any = field(default_factory=VoiceSources)
     # Awaited with a finished user turn; True when the host answered it as a
-    # request to change or name the voice model (jarvis/bot/voice_model.py).
+    # request to change or name the voice model (jarvis/bot/voice_model.py) or
+    # for the Bitcoin chart (jarvis/bitcoin/delivery.py). A typed turn also
+    # passes its input identity.
     model_request: Any = None
     foreground_requests: Any = None
     # Where hearing, thinking and voice run for this session (the app's
@@ -1662,7 +1685,8 @@ def build_pipeline(
     brief_session: dict[str, Any] = {"peer": None, "open": False}
     brief_jobs = BriefJobs()
     runtime.brief_jobs = brief_jobs
-    if brief_on and client_messages is not None:
+    # The Bitcoin chart goes by the same facts, with or without the brief.
+    if (brief_on or bitcoin.snapshot_dir() is not None) and client_messages is not None:
         @transport.event_handler("on_client_connected")
         async def _brief_on_connected(_transport: Any, websocket: Any) -> None:
             client = getattr(websocket, "client", None)
@@ -1940,6 +1964,8 @@ def build_pipeline(
             agent_catalog=agent_catalog,
             model_catalog=render_model_catalog(),
         )
+        # One routing CLI waits per session; the session's teardown stops it.
+        runtime.decision_prestart = DecisionPrestart() if prestart_enabled() else None
         hand_off_schema, _raw_hand_off_handler = build_hand_off_tool(
             raw_delegate_handler,
             agent_names=list(sub_agents),
@@ -1950,6 +1976,7 @@ def build_pipeline(
             context_policy=lambda: runtime.voice_sources.policy_for_context(
                 runtime.voice_sources.context),
             session_id=runtime.session_id,
+            prestart=runtime.decision_prestart,
         )
         hand_off_handler = wrap_delegate_handler(
             _raw_hand_off_handler,
@@ -2268,8 +2295,19 @@ def build_pipeline(
     model_switcher = VoiceModelSwitcher(
         llm, context=lambda: runtime.voice_sources.context, changed=model_changed)
 
-    async def answer_model_request(text: str) -> bool:
+    async def answer_model_request(text: str, identity: tuple[str, str] | None = None) -> bool:
+        async def send_bitcoin(payload: dict) -> None:
+            request = await runtime.foreground_requests.begin_host_answer(identity)
+            token = _foreground_request.set(request)
+            try:
+                await _brief_send(payload)
+            finally:
+                _foreground_request.reset(token)
+
         reply = await model_switcher.answer(text)
+        if reply is None:
+            # The brief's rule: this Mac's own app, while it is connected.
+            reply = await bitcoin.answer(text, eligible=_brief_eligible, send=send_bitcoin)
         if reply is None:
             return False
         await pusher.push(TTSSpeakFrame(reply, append_to_context=False))
@@ -3430,6 +3468,8 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                                   handle_location, handle_turn_typed,
                                   handle_approval_decide)
 
+        if getattr(runtime, "decision_prestart", None) is not None:
+            runtime.decision_prestart.start()  # Stopped in the finally below.
         runner = PipelineRunner()
         try:
             await runner.run(task)
@@ -3581,6 +3621,12 @@ async def run_session(transport: Any, webrtc_connection: Any = None,
                 await brief_jobs.aclose()
             except Exception as exc:  # noqa: BLE001
                 _logger.warning("brief_jobs_close_failed type=%s", type(exc).__name__)
+        decision_prestart = getattr(runtime, "decision_prestart", None)
+        if decision_prestart is not None:
+            try:
+                await decision_prestart.aclose()
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning("decision_prestart_close_failed type=%s", type(exc).__name__)
         if getattr(runtime, "skill_creator_dispatch_registered", False):
             from jarvis.bot.skill_creator_dispatch import unregister_session
 

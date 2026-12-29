@@ -118,3 +118,28 @@ def test_personality_formal_still_applies_to_handoff_template(flag):
     assert "Tone: the user has asked you to be sarcastic" not in formal
     playful = P.build_supervisor_prompt(**_KW, orchestrator=flag)
     assert P.PERSONA_PLAYFUL in playful
+
+
+def test_the_clipboard_addendum_names_only_what_hand_off_accepts():
+    """hand_off has no continuation or findings_path argument and no task."""
+    routed = P.build_supervisor_prompt(**_KW, clipboard=True, orchestrator=True)
+    assert routed.endswith("\n" + P.HANDOFF_ADDENDUM_ROUTED)
+    assert P.HANDOFF_ADDENDUM not in routed
+    assert "continuation set to true" not in routed
+    assert "call hand_off again: the router reads what he pasted" in routed
+    # Every other sentence of the addendum is unchanged.
+    was, now = P.HANDOFF_ADDENDUM.split(". "), P.HANDOFF_ADDENDUM_ROUTED.split(". ")
+    assert [s for s in was if s not in now] == [s for s in was if "continuation set to true" in s]
+
+
+@pytest.mark.parametrize("flags", [{}, {"fast_path": True}, {"orchestrator": True, "fast_path": True}])
+def test_the_clipboard_addendum_is_unchanged_while_delegate_task_exists(flags):
+    prompt = P.build_supervisor_prompt(**_KW, clipboard=True, **flags)
+    assert prompt.endswith("\n" + P.HANDOFF_ADDENDUM)
+
+
+def test_the_router_is_told_what_a_pasted_line_is_for():
+    from jarvis.agents import orchestration as O
+
+    assert "copy what it needs from the PASTED line into the task" in P.ORCHESTRATOR_PROMPT
+    assert "PASTED" in O.build_input("words", "", "")

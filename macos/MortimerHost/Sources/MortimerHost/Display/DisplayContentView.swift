@@ -2,6 +2,28 @@ import SwiftUI
 import Charts
 import JarvisKit
 
+/// WS-27 (contract §1.9 rule 2): the only image a protected result may show,
+/// the sidecar's own Bitcoin chart. Every field is matched exactly, so no other
+/// protected result and no other address can use it. The image is fetched only
+/// by `GraphImageView`, which signs the request and refuses any other origin.
+enum ProtectedBitcoinChart {
+    static let tool = "bitcoin_chart"
+    static let path = "/api/graph/bitcoin/image.png"
+
+    static func url(_ payload: DisplayPayload) -> URL? {
+        guard payload.dataPolicy == "local_only", payload.tool == tool,
+              payload.kind == "image", payload.layout == nil,
+              (payload.basemapImages ?? []).isEmpty,
+              let images = payload.images, images.count == 1,
+              let parts = URLComponents(string: images[0]),
+              parts.scheme == "http", parts.host == "127.0.0.1", parts.port != nil,
+              parts.percentEncodedPath == path,
+              parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil else { return nil }
+        return parts.url
+    }
+}
+
 /// APP plan §3 P14 — the ONE shared renderer for display payloads
 /// (DisplayContent.tsx's native form), used by the Output tab, the
 /// console overlay, and the display window. Renders markdown / images
@@ -46,6 +68,14 @@ struct DisplayContentView: View {
     private var standardBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                // WS-27: the one image a protected result may show. The text
+                // below holds the same figures, so a failed load loses nothing.
+                if let chart = ProtectedBitcoinChart.url(payload) {
+                    GraphImageView(baseURL: chart, viewport: viewport, isResizing: isResizing)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Bitcoin daily chart. The figures are in the text below.")
+                }
                 if let body = payload.body, !body.isEmpty {
                     if payload.isProtectedLocal {
                         Text(verbatim: body)
@@ -59,7 +89,8 @@ struct DisplayContentView: View {
                 // A protected result is a local-only body. Ancillary payload
                 // fields can launch network requests, browsers, or clipboard
                 // writes (commands/content/links), so never render them on this
-                // path even if a producer accidentally includes them.
+                // path even if a producer accidentally includes them. The one
+                // exception is ProtectedBitcoinChart above.
                 if !payload.isProtectedLocal {
                     if let images = payload.images, !images.isEmpty {
                         imagesStack(images: images, basemaps: payload.basemapImages)

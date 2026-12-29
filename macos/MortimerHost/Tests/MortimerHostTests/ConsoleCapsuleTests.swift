@@ -13,8 +13,10 @@ final class ConsoleCapsuleTests: XCTestCase {
             wakeWordURL: URL(string: "ws://127.0.0.1:7862/ws")!, token: "synthetic"))
     }
 
-    private func commands(connected: Bool = true, connecting: Bool = false, wake: Bool = true) -> [CommandPalette.Command] {
-        CommandPalette.commands(connected: connected, connecting: connecting, wakeWordAvailable: wake,
+    private func commands(connected: Bool = true, connecting: Bool = false, mic: Bool = true,
+                          wake: Bool = true) -> [CommandPalette.Command] {
+        CommandPalette.commands(connected: connected, connecting: connecting, micEnabled: mic,
+                                wakeWordAvailable: wake,
                                 wakeWordOn: false, soundsOn: true, inspectOpen: false,
                                 compactConversation: true)
     }
@@ -47,6 +49,43 @@ final class ConsoleCapsuleTests: XCTestCase {
         XCTAssertNil(commands(connected: false, connecting: true).first(where: { $0.id == "connect" }))
         XCTAssertNil(commands(wake: false).first(where: { $0.id == "wake" }))
         XCTAssertNotNil(commands(wake: true).first(where: { $0.id == "wake" }))
+    }
+
+    /// Plan §5.3, "the mute control is reachable by keyboard". The command
+    /// menu is that route for every user; see `KeyboardMuteTests` for the
+    /// keys themselves.
+    func testMicrophoneCommandExistsOnlyWhileConnectedAndIsNamedByState() {
+        let on = commands(connected: true, mic: true).first(where: { $0.id == "microphone" })
+        XCTAssertEqual(on?.title, "Mute microphone")
+        XCTAssertEqual(on?.action, .toggleMicrophone)
+        let off = commands(connected: true, mic: false).first(where: { $0.id == "microphone" })
+        XCTAssertEqual(off?.title, "Unmute microphone")
+        XCTAssertEqual(off?.action, .toggleMicrophone)
+        XCTAssertNotEqual(on?.icon, off?.icon, "the symbol changes with the state, not only the words")
+        for mic in [true, false] {
+            XCTAssertNil(commands(connected: false, mic: mic).first(where: { $0.id == "microphone" }),
+                         "not connected: no microphone to mute")
+            XCTAssertNil(commands(connected: false, connecting: true, mic: mic).first(where: { $0.id == "microphone" }))
+            // The command and the button beside the orb share one rule.
+            XCTAssertEqual(commands(connected: true, mic: mic).first(where: { $0.id == "microphone" })?.title,
+                           OrbMuteButton.presentation(connected: true, micEnabled: mic)?.accessibilityLabel)
+        }
+    }
+
+    /// "Sounds off" carries the keyword "mute". The microphone must still be
+    /// what "mute" finds first, in both states.
+    func testTypingMuteFindsTheMicrophoneBeforeTheSounds() {
+        for mic in [true, false] {
+            for query in ["mute", "Mute", "mic", "microphone"] {
+                XCTAssertEqual(CommandPalette.filter(commands(mic: mic), query: query).first?.action,
+                               .toggleMicrophone, "query \(query), mic \(mic)")
+            }
+            XCTAssertEqual(CommandPalette.filter(commands(mic: mic), query: "sounds").first?.action, .toggleSounds)
+            let muteIDs = CommandPalette.filter(commands(mic: mic), query: "mute").map { $0.id }
+            XCTAssertEqual(muteIDs, ["microphone", "sounds"], "mic \(mic)")
+        }
+        XCTAssertNotEqual(CommandPalette.filter(commands(connected: false), query: "mute").first?.action,
+                          .toggleMicrophone, "not connected: the microphone command is not offered")
     }
 
     // MARK: Overflow rules
