@@ -11,6 +11,7 @@ enum CommandPalette {
         case openDisplay
         case connect
         case disconnect
+        case toggleMicrophone
         case toggleWakeWord
         case toggleSounds
         case toggleExpandVoice
@@ -27,7 +28,13 @@ enum CommandPalette {
     /// Fixed order: navigation first, then inspection, then connection and
     /// preferences. Wake word is offered only when the listener exists, and
     /// Connect only while not connected (the palette is not "the screen").
-    static func commands(connected: Bool, connecting: Bool, wakeWordAvailable: Bool,
+    /// The microphone command is the mute control's keyboard route: the Mute
+    /// button beside the orb is a Tab stop only when macOS's "Keyboard
+    /// navigation" setting is on, and this menu needs no setting. It uses
+    /// that button's own rule and wording (`OrbMuteButton.presentation`), so
+    /// the two cannot disagree, and like the button it is absent while not
+    /// connected.
+    static func commands(connected: Bool, connecting: Bool, micEnabled: Bool, wakeWordAvailable: Bool,
                          wakeWordOn: Bool, soundsOn: Bool, inspectOpen: Bool,
                          compactConversation: Bool) -> [Command] {
         var list: [Command] = [
@@ -50,6 +57,10 @@ enum CommandPalette {
             Command(id: "display", title: "Open display", icon: "rectangle.on.rectangle",
                     keywords: ["window", "monitor", "screen"], action: .openDisplay)
         ]
+        if let mic = OrbMuteButton.presentation(connected: connected, micEnabled: micEnabled) {
+            list.append(Command(id: "microphone", title: mic.accessibilityLabel, icon: mic.symbol,
+                                keywords: ["mic", "silence"], action: .toggleMicrophone))
+        }
         if connected {
             list.append(Command(id: "disconnect", title: "Disconnect", icon: "bolt.slash",
                                 keywords: ["hang up", "stop"], action: .disconnect))

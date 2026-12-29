@@ -234,6 +234,27 @@ enum ConversationThread {
         contentHeight - visibleMaxY <= bottomTolerance
     }
 
+    /// The row at the top of the reader's view, and how far down that row the
+    /// view starts (0 at its top edge, 1 at its bottom edge). A fraction, not
+    /// points: the row is a different height after the thread changes width.
+    static func readingAnchor(frames: [String: CGRect], offset: CGFloat,
+                              height: CGFloat) -> (id: String, fraction: Double)? {
+        guard height > 0,
+              let top = frames.filter({ $0.value.maxY > offset && $0.value.minY < offset + height })
+                .min(by: { ($0.value.minY, $0.key) < ($1.value.minY, $1.key) }) else { return nil }
+        let rowHeight = top.value.height
+        guard rowHeight > 0 else { return (top.key, 0) }
+        return (top.key, min(1, max(0, Double((offset - top.value.minY) / rowHeight))))
+    }
+
+    /// Where to scroll so `anchor` sits where the reader had it, never past
+    /// either end of the content.
+    static func readingOffset(anchor: CGRect, fraction: Double,
+                              contentHeight: CGFloat, viewportHeight: CGFloat) -> CGFloat {
+        let wanted = anchor.minY + CGFloat(min(1, max(0, fraction))) * anchor.height
+        return min(max(0, wanted), max(0, contentHeight - viewportHeight))
+    }
+
     /// The thread follows new turns only while Larry is at the bottom. When
     /// he has scrolled up to read, new turns are counted for a "New" button
     /// instead of moving the text under him.
@@ -257,6 +278,49 @@ enum ConversationThread {
             following = true
             unseen = 0
         }
+    }
+}
+
+/// The reader's place in the thread, held by the stage so it outlives one
+/// ConversationThreadView. The stage puts the thread in a different branch of
+/// its body when the orb moves between the side rail and the bottom strip,
+/// when the first result arrives beside it, and when voice is expanded. Each
+/// is a new thread view whose own state starts at the newest turn, so a
+/// reader who had scrolled up was taken there, with no "new" count (measured
+/// on the Mac, 12-27). The thread on screen records the place here; the one
+/// that replaces it starts from it.
+///
+/// Not observable on purpose: nothing draws from it, and writing it on every
+/// scroll must not invalidate the stage.
+@MainActor
+final class ThreadReadingPlace {
+    struct Saved: Equatable {
+        /// Never following: a reader at the newest turn has no place to keep.
+        var follow: ConversationThread.Follow
+        var anchorID: String
+        var fraction: Double
+        /// The thread's items when this was recorded, so turns that arrive
+        /// while the thread is rebuilt are still counted.
+        var itemIDs: [String]
+    }
+
+    private(set) var saved: Saved?
+    private var writer: UUID?
+
+    /// The thread view now on screen. One that is being removed can no
+    /// longer write over the place its replacement started from.
+    func claim(_ id: UUID) { writer = id }
+
+    func record(_ place: Saved?, by id: UUID) {
+        guard writer == id else { return }
+        saved = place
+    }
+
+    /// The thread left the stage (Skills, the graph, a comparison). Coming
+    /// back opens at the newest turn, as it did before this existed.
+    func clear() {
+        saved = nil
+        writer = nil
     }
 }
 
@@ -292,7 +356,14 @@ struct ConversationThreadView: View {
     @Environment(ApprovalStore.self) private var approvals: ApprovalStore?
     @Environment(AgentRunStore.self) private var agentRuns: AgentRunStore?
     @Environment(\.mortimerReduceMotion) private var reduceMotion
-    @State private var follow = ConversationThread.Follow()
+    /// The stage's record of the reader's place. Nil for a thread hosted
+    /// alone (previews, tests), which then keeps no place across a rebuild.
+    let place: ThreadReadingPlace?
+    @State private var follow: ConversationThread.Follow
+    /// The place this view was built to start from, until it has scrolled there.
+    @State private var pendingPlace: ThreadReadingPlace.Saved?
+    @State private var placeWriter = UUID()
+    @State private var contentHeight: CGFloat = 0
     @Namespace private var contentSpace
     @State private var readingPosition = ScrollPosition(idType: String.self)
     @State private var previousRowFrames: [String: CGRect] = [:]
@@ -301,10 +372,17 @@ struct ConversationThreadView: View {
     @State private var readerRestoreTarget: CGFloat?
     private static let endID = "conversation-thread-end"
 
-    init(coordinator: ConsoleActionCoordinator? = nil, thinking: Bool = false, offline: Bool = false) {
+    init(coordinator: ConsoleActionCoordinator? = nil, thinking: Bool = false, offline: Bool = false,
+         place: ThreadReadingPlace? = nil) {
         self.coordinator = coordinator
         self.thinking = thinking
         self.offline = offline
+        self.place = place
+        // Used only when SwiftUI builds this view anew; an existing thread
+        // keeps its own state.
+        let saved = place?.saved
+        _follow = State(initialValue: saved?.follow ?? ConversationThread.Follow())
+        _pendingPlace = State(initialValue: saved)
     }
 
     /// The empty thread's one prompt. Nil while not connected: never direct
@@ -322,6 +400,7 @@ struct ConversationThreadView: View {
                                              approvalNotes: approvals?.notes ?? [])
         let activity = ConversationThread.activity(runs: agentRuns?.runs ?? [], thinking: thinking)
         let speakerStarts = ConversationThread.speakerRunStarts(items)
+        let itemIDs = items.map(\.id)
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 ScrollView {
@@ -394,14 +473,33 @@ struct ConversationThreadView: View {
                 } action: { _, viewport in
                     viewportOffset = viewport.offset
                     viewportHeight = viewport.height
+                    contentHeight = viewport.contentHeight
+                    if pendingPlace != nil {
+                        // A rebuilt thread opens at its newest turn. That is
+                        // where it was put, not the reader choosing to follow.
+                        restorePlace(frames: previousRowFrames, itemIDs: itemIDs, offset: viewport.offset,
+                                     viewportHeight: viewport.height, contentHeight: viewport.contentHeight)
+                        return
+                    }
+                    var current = follow
+                    var readingOffset = viewport.offset
                     if let target = readerRestoreTarget {
                         // AppKit can briefly report its former bottom anchor
                         // while applying a content-size change. That movement
                         // is our restoration, not a reader choosing to follow.
-                        if abs(viewport.offset - target) <= 1 { readerRestoreTarget = nil }
+                        // A target past the end is reached at the end.
+                        let reachable = min(target, max(0, viewport.contentHeight - viewport.height))
+                        if abs(viewport.offset - reachable) <= 1 {
+                            readerRestoreTarget = nil
+                        } else {
+                            readingOffset = target
+                        }
                     } else {
-                        follow.scrolled(atBottom: viewport.atBottom)
+                        current.scrolled(atBottom: viewport.atBottom)
+                        follow = current
                     }
+                    recordPlace(follow: current, frames: previousRowFrames, itemIDs: itemIDs,
+                                offset: readingOffset, height: viewport.height)
                 }
                 .onScrollPhaseChange { _, phase in
                     switch phase {
@@ -413,14 +511,38 @@ struct ConversationThreadView: View {
                     }
                 }
                 .onPreferenceChange(ThreadRowFrames.self) { frames in
+                    let restoring = pendingPlace != nil
+                    let current = follow
+                    if restoring {
+                        restorePlace(frames: frames, itemIDs: itemIDs, offset: viewportOffset,
+                                     viewportHeight: viewportHeight, contentHeight: contentHeight)
+                    }
                     preserveRetainedReader(in: frames)
+                    if !restoring {
+                        recordPlace(follow: current, frames: frames, itemIDs: itemIDs,
+                                    offset: readerRestoreTarget ?? viewportOffset, height: viewportHeight)
+                    }
                 }
-                .onChange(of: items.map(\.id)) { old, new in
+                .onChange(of: itemIDs) { old, new in
                     // A card that joins the end of the thread counts as a new
                     // turn: followed at the bottom, counted when scrolled up.
                     let added = ConversationThread.newTurns(from: old, to: new)
                     guard added > 0 else { return }
-                    if follow.rowsChanged(added: added) { scrollToEnd(proxy) }
+                    var current = follow
+                    let toEnd = current.rowsChanged(added: added)
+                    follow = current
+                    if toEnd { scrollToEnd(proxy) }
+                    // While a place is still to be restored, these turns are
+                    // counted there, from the items it was recorded with.
+                    if pendingPlace == nil {
+                        recordPlace(follow: current, frames: previousRowFrames, itemIDs: new,
+                                    offset: readerRestoreTarget ?? viewportOffset, height: viewportHeight)
+                    }
+                }
+                .onAppear {
+                    place?.claim(placeWriter)
+                    // Nothing to return to: the row the reader was on is gone.
+                    if let saved = pendingPlace, !itemIDs.contains(saved.anchorID) { abandonPlace() }
                 }
                 .onChange(of: activity != nil) { _, shown in
                     // The activity row appearing under the request is kept
@@ -474,6 +596,61 @@ struct ConversationThreadView: View {
                 readerRestoreTarget = target
                 readingPosition.scrollTo(y: target)
             }
+        }
+    }
+
+    /// Keeps the stage's record current while this is the thread on screen.
+    /// `follow` and `offset` are passed in: the caller has just changed them.
+    private func recordPlace(follow: ConversationThread.Follow, frames: [String: CGRect],
+                             itemIDs: [String], offset: CGFloat, height: CGFloat) {
+        guard let place else { return }
+        guard !follow.following else {
+            place.record(nil, by: placeWriter)
+            return
+        }
+        guard let anchor = ConversationThread.readingAnchor(frames: frames, offset: offset,
+                                                            height: height) else { return }
+        place.record(ThreadReadingPlace.Saved(follow: follow, anchorID: anchor.id,
+                                              fraction: anchor.fraction, itemIDs: itemIDs), by: placeWriter)
+    }
+
+    /// The saved place cannot be used here: start at the newest turn, following.
+    private func abandonPlace() {
+        pendingPlace = nil
+        follow = ConversationThread.Follow()
+        place?.claim(placeWriter)
+        place?.record(nil, by: placeWriter)
+    }
+
+    /// Scrolls a newly built thread to the place the reader had in the one
+    /// it replaced. Called until the rows and the scroll view are measured.
+    private func restorePlace(frames: [String: CGRect], itemIDs: [String], offset: CGFloat,
+                              viewportHeight: CGFloat, contentHeight: CGFloat) {
+        guard let saved = pendingPlace else { return }
+        guard let anchor = frames[saved.anchorID] else {
+            // Rows not measured yet: wait. Measured without it: it is gone.
+            if !frames.isEmpty || !itemIDs.contains(saved.anchorID) { abandonPlace() }
+            return
+        }
+        guard viewportHeight > 0, contentHeight > 0 else { return }
+        let target = ConversationThread.readingOffset(anchor: anchor, fraction: saved.fraction,
+            contentHeight: contentHeight, viewportHeight: viewportHeight)
+        if ConversationThread.isAtBottom(contentHeight: Double(contentHeight),
+                                         visibleMaxY: Double(target + viewportHeight)) {
+            // In this layout that place is the newest turn: nothing to hold.
+            abandonPlace()
+            return
+        }
+        var restored = saved.follow
+        _ = restored.rowsChanged(added: ConversationThread.newTurns(from: saved.itemIDs, to: itemIDs))
+        pendingPlace = nil
+        follow = restored
+        place?.claim(placeWriter)
+        place?.record(ThreadReadingPlace.Saved(follow: restored, anchorID: saved.anchorID,
+                                               fraction: saved.fraction, itemIDs: itemIDs), by: placeWriter)
+        if abs(target - offset) > 1 {
+            readerRestoreTarget = target
+            readingPosition.scrollTo(y: target)
         }
     }
 

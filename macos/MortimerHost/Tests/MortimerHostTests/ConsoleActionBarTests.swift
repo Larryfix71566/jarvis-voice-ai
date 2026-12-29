@@ -5,9 +5,12 @@ import JarvisKit
 @testable import MortimerHost
 
 /// WS-17 (Larry, 2026-09-30): "all buttons on the console line, none below."
-/// The Command Console has one control row (`ConsoleActionBar`); the stage,
-/// the results view and the result pane draw no buttons of their own in
-/// layout 2, and keep them in the other layouts.
+/// Since interface cleanup Phase 2 (plan §5.1) that line is the top capsule:
+/// `TopBarView` hosts the one control row (`ConsoleActionBar(embedded: true)`)
+/// beside Glance, the command menu, Inspect and More. The rendered tests
+/// below mount the capsule the way the console does, above the stage, so
+/// they fail if a second control row or a second Connect comes back. The
+/// stage, the results view and the result pane draw no buttons of their own.
 @MainActor
 final class ConsoleActionBarTests: XCTestCase {
     private func result(_ title: String) throws -> WorkspaceResult {
@@ -99,10 +102,16 @@ final class ConsoleActionBarTests: XCTestCase {
         workspace.select(first.id)                       // the results view, a result shown
         let client = JarvisClient(config: JarvisConfig(botURL: URL(string: "http://127.0.0.1:7860")!,
             adminURL: URL(string: "http://127.0.0.1:7861")!, wakeWordURL: URL(string: "ws://127.0.0.1:7862/ws")!, token: "synthetic"))
-        let view = NSHostingView(rootView: VStack(spacing: 0) {
-                if withBar { ConsoleActionBar(coordinator: nil) }
+        // The capsule spans the console window, which is never narrower than
+        // 900 (ConsoleView); the stage below it is narrower when the drawer
+        // is open. `width` is the stage's width.
+        let windowWidth = max(width, 900)
+        let view = NSHostingView(rootView: VStack(alignment: .leading, spacing: 0) {
+                if withBar { TopBarView() }
                 AdaptiveStageView(voiceState: .offline, wideWindow: width >= 1000)
+                    .frame(width: width)
             }
+            .frame(width: windowWidth, alignment: .leading)
             .defaultAppStorage(defaults)
             .environment(workspace).environmentObject(client)
             .environment(AgentRunStore()).environment(DrawerState()).environment(DisplayResultStore())
@@ -110,25 +119,36 @@ final class ConsoleActionBarTests: XCTestCase {
             .environment(DisplayWindowStore()).environment(ShareCoordinator())
             .environment(\.mortimerReduceMotion, true)
             .preferredColorScheme(.dark))
-        view.frame = NSRect(x: 0, y: 0, width: width, height: 640)
+        view.frame = NSRect(x: 0, y: 0, width: windowWidth, height: 640)
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.contentView = view; window.orderFrontRegardless()
         defer { closeRenderingFixtureWindow(window) }
         window.layoutIfNeeded(); view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         var found: [String] = []
+        var seen = Set<ObjectIdentifier>()
         func visit(_ value: Any) {
-            guard let object = value as? NSObject else { return }
+            // Each element once, so a label's count is a count of controls.
+            guard let object = value as? NSObject, seen.insert(ObjectIdentifier(object)).inserted else { return }
             // A plain SwiftUI Menu is an AXMenuButton whose name is its
             // AXTitle, returned as an NSAttributedString (probe on the Mac,
             // 09-30: title "Knowledge" for every Menu form, label empty).
             // Collect label, title (string or attributed) and identifier.
+            var names = Set<String>()
             for selector in ["accessibilityLabel", "accessibilityTitle"] {
                 let sel = NSSelectorFromString(selector)
                 guard object.responds(to: sel), let raw = object.perform(sel)?.takeUnretainedValue() else { continue }
                 let text = (raw as? String) ?? (raw as? NSAttributedString)?.string ?? ""
-                if !text.isEmpty { found.append(text) }
+                if !text.isEmpty, names.insert(text).inserted { found.append(text) }
             }
+            // A static text reports its string as its value. Kept apart from
+            // the names so that body text never reads as a control.
+            let value = NSSelectorFromString("accessibilityValue")
+            if object.responds(to: value), let text = object.perform(value)?.takeUnretainedValue() as? String,
+               !text.isEmpty { found.append("value:" + text) }
+            // One marker for each control that offers to connect, whatever
+            // of label and title it reports.
+            if !names.isDisjoint(with: ["Connect", "Connect to Mortimer"]) { found.append("control:connect") }
             let ident = NSSelectorFromString("accessibilityIdentifier")
             if object.responds(to: ident), let text = object.perform(ident)?.takeUnretainedValue() as? String,
                !text.isEmpty { found.append("id:" + text) }
@@ -146,15 +166,26 @@ final class ConsoleActionBarTests: XCTestCase {
                                    "Pin", "Compare", "Display", "Copy selected result", "Share selected result",
                                    "Export…", "Close Weather — Folly Beach"]
 
-    func testLayoutTwoHasOneControlRowAtEveryWidth() throws {
-        for width: CGFloat in [520, 1000, 1600] {
+    func testTheCapsuleIsTheOneControlRowAtEveryWidth() throws {
+        for width: CGFloat in [520, 1000, 1600, 2560] {
             let found = try labels(layoutVersion: 2, width: width, withBar: true)
             for label in formerSecondRow {
-                XCTAssertFalse(found.contains(label), "layout 2 at \(width): \(label) is drawn below the console row: \(found)")
+                XCTAssertFalse(found.contains(label), "layout 2 at \(width): \(label) is drawn below the capsule: \(found)")
             }
             for id in ["conversation", "results", "knowledge", "tools", "actions"] {
-                XCTAssertTrue(found.contains("id:console.\(id)"), "layout 2 at \(width): console.\(id) missing from the console row: \(found)")
+                XCTAssertEqual(found.filter { $0 == "id:console.\(id)" }.count, 1,
+                               "layout 2 at \(width): console.\(id) must be in the capsule exactly once: \(found)")
             }
+            // What the capsule carries beside the control row (plan §5.1).
+            for name in ["value:MORTIMER", "Glance", "Command menu", "Inspect", "More"] {
+                XCTAssertTrue(found.contains(where: { $0 == name || $0.hasPrefix(name + ":") }),
+                              "layout 2 at \(width): the capsule has no \(name): \(found)")
+            }
+            // "One Connect" (plan §5.3): the one beside the orb, none in the capsule.
+            XCTAssertEqual(found.filter { $0 == "control:connect" }.count, 1,
+                           "layout 2 at \(width): exactly one Connect while offline: \(found)")
+            XCTAssertEqual(found.filter { $0 == "id:orb.connect" }.count, 1,
+                           "layout 2 at \(width): the one Connect is the one beside the orb: \(found)")
             for name in ["Conversation", "Knowledge", "Tools", "Actions", "Results · 2"] {
                 XCTAssertTrue(found.contains(name), "layout 2 at \(width): no accessible name \(name) in the console row: \(found)")
             }

@@ -38,6 +38,9 @@ struct AdaptiveStageView: View {
     @AppStorage("mortimer.interface.compactConversation") private var compactConversation = true
     /// This stage's identity for `WorkspaceStore.setQuietArrivals(_:owner:)`.
     @State private var arrivalOwner = UUID()
+    /// The reader's place in the thread. Each layout below builds its own
+    /// thread view; this is what lets the next one start where the last was.
+    @State private var readingPlace = ThreadReadingPlace()
     @EnvironmentObject private var client: JarvisClient
     @Environment(WorkspaceStore.self) private var workspace
     @Environment(ConversationStore.self) private var conversation
@@ -317,6 +320,11 @@ struct AdaptiveStageView: View {
         // C5 always keeps transcript arrivals quiet unless the router has
         // attested the still-active request. Stage ownership remains paired.
         .onAppear { workspace.setQuietArrivals(true, owner: arrivalOwner) }
+        // A full view took the thread's place. Returning opens at the newest
+        // turn, as before; the place is kept only across the stage's layouts.
+        .onChange(of: showsOtherSurface) { _, shown in
+            if shown { readingPlace.clear() }
+        }
         .onDisappear { workspace.releaseQuietArrivals(owner: arrivalOwner) }
     }
 
@@ -348,15 +356,22 @@ struct AdaptiveStageView: View {
             || workspace.showsAtlas || workspace.comparisonResult != nil
     }
 
+    /// One call for the three places the thread can stand. Each is still its
+    /// own view to SwiftUI, so each starts from `readingPlace`.
+    private var thread: ConversationThreadView {
+        ConversationThreadView(coordinator: coordinator, thinking: client.botIsThinking, offline: notConnected,
+                               place: readingPlace)
+    }
+
     @ViewBuilder
     private var conversationAndResults: some View {
         if ResultCarouselView.cards(in: workspace, display: display).isEmpty && !workspace.showsAllResults {
-            ConversationThreadView(coordinator: coordinator, thinking: client.botIsThinking, offline: notConnected)
+            thread
         } else {
             GeometryReader { geometry in
                 if geometry.size.width >= 900 {
                     HStack(spacing: 12) {
-                        ConversationThreadView(coordinator: coordinator, thinking: client.botIsThinking, offline: notConnected)
+                        thread
                             .frame(minWidth: 280, maxWidth: .infinity)
                         Divider()
                         ResultCarouselView(coordinator: coordinator, showsActions: false,
@@ -365,7 +380,7 @@ struct AdaptiveStageView: View {
                     }
                 } else {
                     VStack(spacing: 8) {
-                        ConversationThreadView(coordinator: coordinator, thinking: client.botIsThinking, offline: notConnected)
+                        thread
                             .frame(maxHeight: max(120, geometry.size.height * 0.32))
                         Divider()
                         ResultCarouselView(coordinator: coordinator, showsActions: false,

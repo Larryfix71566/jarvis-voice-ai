@@ -151,20 +151,25 @@ final class CompactConversationTests: XCTestCase {
         for compact in [true, false] {
             defaults.set(compact, forKey: "mortimer.interface.compactConversation")
             defaults.set(2, forKey: "mortimer.interface.layoutVersion")
-            // WS-17: in layout 2 the mode toggle and the view controls live in
-            // the console's single row, so the fixture renders that row above
-            // the stage, as CommandConsoleView does.
-            let view = NSHostingView(rootView: VStack(spacing: 0) {
-                    ConsoleActionBar(coordinator: nil)
+            // WS-17, then interface cleanup Phase 2 (plan §5.1): the mode
+            // toggle and the view controls live in the top capsule, so the
+            // fixture renders the capsule above the stage, as ConsoleView does.
+            // The capsule spans the console window, never narrower than 900
+            // (ConsoleView); `width` is the stage's width under it.
+            let windowWidth = max(width, 900)
+            let view = NSHostingView(rootView: VStack(alignment: .leading, spacing: 0) {
+                    TopBarView()
                     AdaptiveStageView(voiceState: .offline, wideWindow: width == 1000)
+                        .frame(width: CGFloat(width))
                 }
+                .frame(width: CGFloat(windowWidth), alignment: .leading)
                 .environment(DisplayWindowStore()).environment(ShareCoordinator())
                 .defaultAppStorage(defaults).environment(workspace).environmentObject(client)
                 .environment(AgentRunStore()).environment(DrawerState()).environment(DisplayResultStore())
                 .environment(conversation).environment(ConsoleNoticeState())
                 .environment(\.mortimerReduceMotion, true)
                 .foregroundStyle(AppTheme.text).background(AppTheme.bg).preferredColorScheme(.dark))
-            view.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: 600)
+            view.frame = NSRect(x: 0, y: 0, width: CGFloat(windowWidth), height: 600)
             let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false; window.contentView = view; window.orderFrontRegardless()
             defer { closeRenderingFixtureWindow(window) }
