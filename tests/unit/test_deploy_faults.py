@@ -1,6 +1,6 @@
 """Fault injection for scripts/deploy_main.sh.
 
-Each test runs the whole installer on Linux against throwaway repositories, with
+Each test runs the whole installer, on Linux or a Mac, against throwaway repositories, with
 stand-ins for every Mac command. It shows what the script decides. It is not
 evidence about macOS bash 3.2, real services, a real app or a real rollback.
 DEPLOY_CANDIDATE=<file> runs the same faults against another version.
@@ -58,7 +58,7 @@ FAKES = {
     "lsof": 'echo "n$PROD"',
     "launchctl": 'P="$FAULTS/../pid-${2##*/}"; case "$1" in kickstart) echo "$3" >> "$FAULTS/../restarted"; echo $((RANDOM + 100)) > "$FAULTS/../pid-${3##*/}";;'
                  ' print) echo "pid = $(cat "$P" 2>/dev/null || echo 42)";; esac',
-    "PlistBuddy": 'sed -n "s/.*<key>MortimerSourceRevision<.key><string>\\(.*\\)<.string>.*/\\1/p; t; /^[0-9a-z]*$/p" "$3"',
+    "PlistBuddy": 'sed -n -e "s/.*<key>MortimerSourceRevision<.key><string>\\(.*\\)<.string>.*/\\1/p" -e t -e "/^[0-9a-z]*$/p" "$3"',
     "codesign": "true", "security": "exit 1",
 }
 
@@ -204,6 +204,21 @@ class Mac:
         assert not self.unfinished.exists()
 
 
+def set_tag(path: Path) -> None:
+    """Give the file the attribute user.tag=mine. macOS Python has no os.setxattr; its xattr command does the same."""
+    if hasattr(os, "setxattr"):
+        os.setxattr(path, "user.tag", b"mine")
+    else:
+        subprocess.run(["xattr", "-w", "user.tag", "mine", str(path)], check=True)
+
+
+def tag(path: Path) -> bytes:
+    """The value of user.tag. A file without it is an error, never an empty answer."""
+    if hasattr(os, "getxattr"):
+        return os.getxattr(path, "user.tag")
+    return subprocess.run(["xattr", "-p", "user.tag", str(path)], check=True, capture_output=True).stdout.removesuffix(b"\n")
+
+
 @pytest.fixture
 def mac(tmp_path):
     return Mac(tmp_path)
@@ -332,7 +347,7 @@ def test_backup_that_would_lose_an_own_file_or_attribute_stops_the_install(mac, 
     else:
         if name == "notes.local":
             mac.write(mac.prod, {name: "mine\n"})
-        os.setxattr(mac.prod / name, "user.tag", b"mine")
+        set_tag(mac.prod / name)
         # tar keeps core.py's, but git writes that file again
         mac.fault("tar", KEEP if name == "jarvis/core.py" else UNPACKED.format(LOSE.format(name)))
     done = mac.install()
@@ -344,14 +359,14 @@ def test_attributes_that_come_back_do_not_stop_the_install(mac):
     mac.write(mac.prod, {"docs/note.md": "mine\n", "notes.local": "mine\n"})
     names = ("docs/note.md", "notes.local", "jarvis/same.py")
     for name in names:
-        os.setxattr(mac.prod / name, "user.tag", b"mine")
+        set_tag(mac.prod / name)
     mac.fault("tar", KEEP)
     done = mac.install()
     assert mac.rc == 0 and "compared what a rollback restores" in done, done
     (mac.prod / "docs/note.md").unlink()
     (mac.prod / "notes.local").unlink()
     assert "creation times" in mac.rollback() and mac.rc == 0
-    assert [os.getxattr(mac.prod / name, "user.tag") for name in names] == [b"mine"] * 3
+    assert [tag(mac.prod / name) for name in names] == [b"mine"] * 3
 
 
 @pytest.mark.parametrize("kept", [True, False], ids=["kept by tar", "left out by tar"])
@@ -399,7 +414,8 @@ def test_permissions_git_would_not_put_back_stop_the_install(mac):
 
 LATE_CHANGE = {
     "edit": ("jarvis/core.py", 'echo mine > "$PROD/jarvis/core.py"'),
-    "attribute": ("jarvis/core.py", 'python3 -c "import os;os.setxattr(\'$PROD/jarvis/core.py\',\'user.tag\',b\'mine\')"'),
+    "attribute": ("jarvis/core.py", 'python3 -c "import os;os.setxattr(\'$PROD/jarvis/core.py\',\'user.tag\',b\'mine\')"'
+                  if hasattr(os, "setxattr") else 'xattr -w user.tag mine "$PROD/jarvis/core.py"'),
     "permissions": ("jarvis/core.py", 'chmod 600 "$PROD/jarvis/core.py"'),
     "own note": ("docs/note.md", 'echo mine > "$PROD/docs/note.md"'),
     "new swift file": (f"{SWIFT}/New.swift", EDIT.format(f"{SWIFT}/New.swift")),
@@ -421,7 +437,7 @@ def test_change_during_or_after_the_comparison_stops_the_install(mac, what, when
     assert mac.head == (mac.other if what == "commit" else mac.old)
     path = mac.prod / name
     if what == "attribute":
-        assert os.getxattr(path, "user.tag") == b"mine"
+        assert tag(path) == b"mine"
     elif what == "permissions":
         assert path.stat().st_mode & 0o777 == 0o600
     else:
