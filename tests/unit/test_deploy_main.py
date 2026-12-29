@@ -221,6 +221,12 @@ def _generated_legacy_rollback(tmp_path: Path) -> tuple[Path, Path, Path]:
         f"C={shlex.quote(str(checkout))}\n"
         f"RB={shlex.quote(str(rollback_dir))}\n"
         "PRIOR=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+        # test_deploy_faults.py runs the real ones
+        'restore_files() { printf "%s\\n" "restore_files $*" >> "$CALL_LOG"; }\nswap_names() { :; }\n'
+        'restart_services() { echo restart_services >> "$CALL_LOG"; }\ninventory() { :; }\n'
+        'take_lease() { echo take_lease >> "$CALL_LOG"; }\nARCSUM=arc\nAPPID=app\n'
+        f"RBROOT={shlex.quote(str(home / 'MortimerRollback'))}\n"
+        f"UNFINISHED={shlex.quote(str(rollback_dir / 'unfinished-install'))}\n"
         'SERVICES="bot admin"\nUIDN=4242\nSHORT=fixture\nTS=fixture\n'
         f"cat > {shlex.quote(str(rollback_script))} <<RBEOF\n"
         f"{template}\nRBEOF\n"
@@ -300,17 +306,16 @@ def test_generated_legacy_rollback_preserves_no_argument_code_app_path(tmp_path:
     assert result.returncode == 0
     assert result.stderr == ""
     assert call_log.read_text().splitlines() == [
+        "take_lease",
         "osascript -e tell application id \"com.mortimer.host\" to quit",
         "sleep 3",
         "pkill -x MortimerHost",
-        "git -C " + str(checkout) + " checkout -q -f --detach aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "tar -C " + str(checkout) + " -xzf " + str(rollback_dir) + "/code.tgz",
-        "rm -rf " + str(checkout) + "/macos/MortimerHost/.build/MortimerHost.app",
-        "ditto " + str(rollback_dir) + "/MortimerHost.app " + str(checkout) + "/macos/MortimerHost/.build/MortimerHost.app",
-        "launchctl kickstart -k gui/4242/com.mortimer.bot",
-        "launchctl kickstart -k gui/4242/com.mortimer.admin",
+        f"restore_files {checkout} {rollback_dir} " + "a" * 40 + " arc app",
+        "restart_services",
         "sleep 8",
         "open " + str(checkout) + "/macos/MortimerHost/.build/MortimerHost.app",
+        f"rm -f {rollback_dir}/unfinished-install",   # last: only a finished rollback clears it
+        f"rm -f {tmp_path}/home/MortimerRollback/.held-deploy.lock/owner.json",
     ]
 
 

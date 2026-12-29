@@ -1,6 +1,6 @@
 """Actual protected deployer payload, synthetic HOME/processes only; no live ops."""
 from __future__ import annotations
-import io
+import io, os
 from pathlib import Path
 import plistlib
 import shutil
@@ -214,6 +214,143 @@ def test_rollback_restores_code_app_but_not_settings_databases_or_service_state(
     assert x.m.read_json(x.rb/'rollback-held.json')['settings_restored'] is False
 
 
+def test_rollback_refuses_to_discard_edits(held):
+    x=held;x.installed();x.sys.dirty=True;before=x.m.tree_digest(x.app)
+    with pytest.raises(x.m.HeldError,match='holds edits'):x.h.rollback(x.rb)
+    assert x.sys.head==TARGET and x.m.tree_digest(x.app)==before
+
+
+@pytest.mark.parametrize('there',[True,False])
+def test_rollback_adds_only_files_that_are_missing(held,there):
+    x=held;x.installed();old=x.c/'old.txt'   # the backup's archive holds this file
+    old.unlink(missing_ok=True)
+    if there:old.write_text('written later')
+    x.h.rollback(x.rb);assert (old.read_text()=='written later')==there
+
+
+DOUBLE=bytes.fromhex('0005160700020000')+b'Mac OS X        '+bytes(139)   # as macOS tar stores attributes, 163 bytes
+
+def archive(rb,entries,headers=None):
+    with tarfile.open(rb/'code.tgz','w:gz',format=tarfile.PAX_FORMAT) as out:
+        for name,data in entries:
+            item=tarfile.TarInfo(name);item.pax_headers=dict(headers or {})
+            if data is None:item.type=tarfile.DIRTYPE;item.mode=0o755
+            elif isinstance(data,str):item.type=tarfile.SYMTYPE;item.linkname=data
+            else:item.size=len(data);item.mode=0o644
+            out.addfile(item,io.BytesIO(data) if isinstance(data,bytes) else None)
+
+def everything(root):return {str(p.relative_to(root)):(p.lstat().st_mode,p.lstat().st_mtime_ns,p.read_bytes() if p.is_file() else None) for p in root.rglob('*')}
+
+UNSURE={'attributes of a file':([('./._sample',DOUBLE),('./sample',b'sample')],None),
+        'attributes of the top folder':([('./._.',DOUBLE),('./',None)],None),
+        'own file beside its pair':([('./sample',b'sample'),('./._sample',b'my notes')],None),
+        'empty file beside its pair':([('./sample',b'sample'),('./._sample',b'')],None),
+        'attribute format without a pair':([('./._alone',DOUBLE)],None),
+        'attributes in a header':([('./sample',b'sample')],{'LIBARCHIVE.xattr.com.apple.provenance':'AQ=='}),
+        'flags in a header':([('./sample',b'sample')],{'SCHILY.fflags':'hidden'})}
+
+
+@pytest.mark.parametrize('entries,headers',UNSURE.values(),ids=UNSURE)
+def test_backup_with_entries_it_cannot_restore_exactly_stops_the_install(held,entries,headers):
+    x=held;archive(x.rb,[('./first',b'first'),*entries],headers);c,rb=everything(x.c),everything(x.rb);x.sys.calls.clear()
+    with pytest.raises(x.m.HeldError,match='cannot restore exactly.*archive kept'):x.snapshot()
+    assert everything(x.c)==c and everything(x.rb)==rb   # so no ROLLBACK.sh and no policy either
+    assert not any(a[0]=='osascript' or a[0]=='launchctl' and a[1] in ('disable','enable','bootout','bootstrap') for a in x.sys.calls)
+
+
+@pytest.mark.parametrize('entries,headers',UNSURE.values(),ids=UNSURE)
+def test_rollback_refuses_the_whole_archive_before_any_change(held,entries,headers):
+    x=held;x.installed();x.h.restore(x.rb,['costs','vault']);archive(x.rb,[('./first',b'first'),*entries],headers)
+    policy=x.m.read_json(x.rb/'held-policy.json');policy['archive_sha256']=x.m.digest(x.rb/'code.tgz');x.m.private_json(x.rb/'held-policy.json',policy)
+    c,rb,jobs=everything(x.c),everything(x.rb),dict(x.sys.jobs);x.sys.calls.clear()
+    with pytest.raises(x.m.HeldError,match='cannot restore exactly.*archive kept'):x.h.rollback(x.rb)
+    assert everything(x.c)==c and everything(x.rb)==rb and x.sys.jobs==jobs and x.sys.head==TARGET and x.sys.calls==[]
+    assert not (x.rb/'rollback-held.json').exists()
+
+
+def test_refused_rollback_command_fails_and_never_says_it_worked(held):
+    x=held;x.installed();archive(x.rb,UNSURE['attributes of a file'][0])
+    policy=x.m.read_json(x.rb/'held-policy.json');policy['archive_sha256']=x.m.digest(x.rb/'code.tgz');x.m.private_json(x.rb/'held-policy.json',policy)
+    c,rb=everything(x.c),everything(x.rb)
+    result=subprocess.run(['bash',str(x.rb/'ROLLBACK.sh')],env={'HOME':str(x.home),'PATH':'/usr/bin:/bin'},capture_output=True,text=True,timeout=20)
+    assert result.returncode==1 and 'cannot restore exactly' in result.stderr and "'./._sample'" in result.stderr and 'rolled back' not in result.stdout
+    assert everything(x.c)==c and everything(x.rb)==rb
+
+
+def test_rollback_restores_everything_else_exactly(held):
+    x=held;real={'sample':b'sample','notes/deep.md':b'deep','._text':b'my notes','._empty':b'','._short':b'\x00\x05','._folder/inside':b'kept'}
+    archive(x.rb,[('./',None),('./notes',None),('./folder',b'pair'),('./._folder',None),*(('./'+n,d) for n,d in real.items())],{'mtime':'1700000000.5','LIBARCHIVE.creationtime':'1700000000'})
+    x.installed();x.h.rollback(x.rb)
+    assert {n:(x.c/n).read_bytes() for n in real}==real and x.m.read_json(x.rb/'rollback-held.json')['status']=='rollback-held'
+    assert {p.name for p in x.c.rglob('._*')}=={'._text','._empty','._short','._folder'}
+
+
+@pytest.mark.parametrize('name,data',[('../._sample',DOUBLE),('/._sample',DOUBLE),('./a/../../._sample',DOUBLE),('./._sample','/tmp')])
+def test_attribute_like_names_get_no_way_around_the_path_and_link_checks(held,name,data):
+    x=held;archive(x.rb,[('./sample',b'sample'),(name,data)])
+    with pytest.raises(x.m.HeldError,match='unsafe code archive'):x.installed()
+    assert not (x.c/'sample').exists() and not (x.home/'._sample').exists()
+
+
+@pytest.mark.parametrize('change,said',[('same',None),('own file left out','./._note (would be missing)'),('extra','./extra (would be added)'),
+    ('content','./note (content)'),('executable','./note (permissions 755, would be 644)'),('attribute','./note (attribute user.tag)'),('stored attributes','cannot restore exactly')])
+def test_backup_is_compared_with_production_the_way_it_will_be_restored(held,capsys,change,said):
+    x=held;(x.c/'note').write_bytes(b'note');(x.c/'note').chmod(0o755 if change=='executable' else 0o644);entries=[('./note',b'other' if change=='content' else b'note')]
+    if change=='own file left out':(x.c/'._note').write_bytes(DOUBLE)
+    if change=='extra':entries.append(('./extra',b''))
+    if change=='attribute':os.setxattr(x.c/'note','user.tag',b'mine')
+    if change=='stored attributes':entries.append(('./._note',DOUBLE))
+    for p in x.c.rglob('*'):
+        n='./'+str(p.relative_to(x.c))
+        if p.is_dir() and '.venv' not in n and '.build' not in n:entries.insert(0,(n,None))
+    archive(x.rb,sorted(entries));before=everything(x.c);x.sys.calls.clear()
+    if said is None:x.h.compare(x.rb,'1',x.c,PRIOR,TARGET);out=capsys.readouterr().out;assert 'compared what a rollback restores' in out and 'creation times' in out and x.m.read_json(x.rb/'restore-differences.json')['stops_the_install']==[]
+    else:
+        with pytest.raises(x.m.HeldError) as refused:x.h.compare(x.rb,'1',x.c,PRIOR,TARGET)
+        assert said in str(refused.value) and 'compared' not in capsys.readouterr().out
+    assert everything(x.c)==before and not (x.rb/'planned').exists() and all(a[0]=='git' and 'diff' in a for a in x.sys.calls)
+
+
+def test_attributes_are_read_through_the_mac_calls(held,monkeypatch):
+    stored={b'com.apple.provenance':b'\x01\x00\x02',b'user.empty':b''}
+    def give(data,buf,size):
+        if buf is not None:assert size==len(data);buf.raw=data+b'\0'
+        return len(data)
+    def listxattr(path,buf,size,options):assert options==1;return give(b''.join(n+b'\0' for n in stored),buf,size)
+    def getxattr(path,name,buf,size,position,options):assert (position,options)==(0,1);return give(stored[name],buf,size)
+    monkeypatch.delattr(os,'listxattr');monkeypatch.setattr(held.m.ctypes,'CDLL',lambda _:types.SimpleNamespace(listxattr=listxattr,getxattr=getxattr))
+    assert held.m.attributes('/x')=={'com.apple.provenance':b'\x01\x00\x02','user.empty':b''}
+    monkeypatch.setattr(held.m.ctypes,'CDLL',lambda _:types.SimpleNamespace(listxattr=lambda *a:-1,getxattr=getxattr))
+    with pytest.raises(held.m.HeldError,match='cannot read'):held.m.attributes('/x')
+
+
+@pytest.mark.parametrize('change',['archive','app'])
+def test_rollback_checks_the_backup_before_and_after_services_stop(held,change,monkeypatch):
+    x=held;x.installed();real=x.h.quarantine
+    def damage():(x.rb/('code.tgz' if change=='archive' else 'MortimerHost.app/Contents/Info.plist')).write_bytes(b'changed')
+    def later():real();damage()
+    monkeypatch.setattr(x.h,'quarantine',later);x.sys.calls.clear()
+    with pytest.raises(x.m.HeldError,match='archive/app changed'):x.h.rollback(x.rb)
+    assert x.sys.head==TARGET;x.sys.calls.clear()
+    with pytest.raises(x.m.HeldError,match='archive/app changed'):x.h.rollback(x.rb)
+    assert x.sys.calls==[]
+
+
+def test_rollback_without_one_step_replacement_changes_nothing(held,monkeypatch):
+    x=held;x.installed();before=x.m.tree_digest(x.app)
+    def refused(one,two):raise x.m.HeldError('one-step app replacement unavailable')
+    monkeypatch.setattr(x.h,'swap_names',refused)
+    with pytest.raises(x.m.HeldError):x.h.rollback(x.rb)
+    assert x.sys.head==TARGET and x.m.tree_digest(x.app)==before
+
+
+@pytest.mark.parametrize('own',[True,False])
+def test_rollback_clears_only_its_own_marker(held,own):
+    x=held;x.installed();marker=x.home/'MortimerRollback/unfinished-install'
+    marker.write_text((str(x.rb.resolve()) if own else '/another/backup')+' (held: use its ROLLBACK.sh)\n');x.h.rollback(x.rb)
+    assert marker.exists()==(not own)
+
+
 def test_quarantine_failure_never_restores_old_code(held):
     x=held;x.installed();label=x.m.LABELS['bot'];x.sys.jobs[label]=90000111;x.sys.flags[label]='enabled';x.sys.fail_bootout=label
     with pytest.raises(x.m.HeldError):x.h.rollback(x.rb)
@@ -278,6 +415,7 @@ elif name=='pgrep':sys.exit(1)
 elif name=='ps':pass
 elif name=='git':
  if 'checkout' in a:pathlib.Path(os.environ['FAKE_HEAD']).write_text(a[-1])
+ elif 'diff' in a:pass
  elif 'rev-parse' in a:print(pathlib.Path(os.environ['FAKE_HEAD']).read_text())
  else:sys.exit(98)
 elif name=='ditto':shutil.copytree(a[0],a[1],dirs_exist_ok=True)

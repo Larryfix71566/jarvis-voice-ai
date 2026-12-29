@@ -59,8 +59,11 @@ else
   fi
 fi
 BIN="$HERE/.build/$CONFIG/MortimerHost"
-APP="$HERE/.build/MortimerHost.app"
-rm -rf "$APP"
+# Assemble, sign and verify the new app beside the current one, and only then
+# swap them, so that a failed or interrupted bundle leaves the current app.
+INSTALLED_APP="$HERE/.build/MortimerHost.app"
+APP="$HERE/.build/bundling/MortimerHost.app"
+rm -rf "$HERE/.build/bundling"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MortimerHost"
 # Resource bundles SPM produced (e.g. JarvisKit_JarvisKit.bundle) sit beside
@@ -127,6 +130,24 @@ for framework in "$APP/Contents/MacOS"/*.framework; do
 done
 codesign --force --sign "$SIGN" "$APP"
 codesign --verify --deep --strict "$APP"
+if [ -e "$INSTALLED_APP" ]; then
+  # Exchange the two names in one step. Two moves could leave no app, so if
+  # this fails, stop.
+  /usr/bin/python3 -I -S -c '
+import ctypes, os, sys
+a, b = map(os.fsencode, sys.argv[1:3])
+c = ctypes.CDLL(None)
+r = c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)
+sys.exit(0 if r == 0 else 1)
+' "$APP" "$INSTALLED_APP" || {
+    echo "The new app could not replace $INSTALLED_APP in one step. The current app is untouched; the new one is $APP" >&2
+    exit 1
+  }
+else
+  mv "$APP" "$INSTALLED_APP"
+fi
+rm -rf "$HERE/.build/bundling"
+APP="$INSTALLED_APP"
 echo "bundled: $APP"
 if [ "${MORTIMER_BUNDLE_LAUNCH:-1}" != "0" ]; then
   open "$APP"
