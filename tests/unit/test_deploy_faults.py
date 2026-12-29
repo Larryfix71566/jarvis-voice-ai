@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import pytest
@@ -219,9 +220,72 @@ def tag(path: Path) -> bytes:
     return subprocess.run(["xattr", "-p", "user.tag", str(path)], check=True, capture_output=True).stdout.removesuffix(b"\n")
 
 
+# The cases mostly wait for other processes, so this file runs them in up to four
+# pytest processes at once. Every case still passes or fails under its own name.
+# A few selected cases, or FAULTS_WORKER=1, run right here.
+WORKERS = min(4, os.cpu_count() or 1)
+
+
+def run_beside(names: list[str], where: Path) -> dict[str, str | None]:
+    """Run these cases and return what went wrong with each, None for a pass. A case without a result is not in it."""
+    started, results = [], {}
+    try:
+        for n in range(WORKERS):
+            out = open(where / f"{n}.txt", "w")
+            started.append(subprocess.Popen(
+                [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", f"--rootdir={ROOT}",
+                 f"--basetemp={where / str(n)}", f"--junitxml={where / f'{n}.xml'}", *(f"{__file__}::{name}" for name in names[n::WORKERS])],
+                cwd=ROOT, env={**os.environ, "FAULTS_WORKER": "1"}, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT))
+            out.close()
+        end = time.monotonic() + 600
+        for p in started:
+            p.wait(timeout=max(1, end - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass   # what is missing then fails
+    finally:
+        for p in started:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)   # lets a case stop what it started
+        for p in started:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+    for report in where.glob("*.xml"):
+        for case in ElementTree.parse(report).iter("testcase"):
+            bad = "\n".join(f"{part.tag}: {part.get('message')}\n{part.text}" for part in case if part.tag in ("failure", "error", "skipped"))
+            results[case.get("name")] = "\n".join(filter(None, (results.get(case.get("name")), bad))) or None
+    return results
+
+
+@pytest.fixture(scope="module")
+def beside(request, tmp_path_factory):
+    names = [item.name for item in request.session.items if item.path == Path(__file__)]
+    if os.environ.get("FAULTS_WORKER") or WORKERS < 2 or len(names) < 2 * WORKERS:
+        return None
+    where = tmp_path_factory.mktemp("beside")
+    return where, run_beside(names, where)
+
+
+@pytest.fixture(autouse=True)
+def result_from_beside(request, beside):
+    if beside is None:
+        return
+    where, results = beside
+    name = request.node.name
+
+    def report(**_):
+        if name not in results:
+            pytest.fail("this case has no result\n" + "\n".join(f.read_text()[-2000:] for f in sorted(where.glob("*.txt"))), pytrace=False)
+        if results[name] is not None:
+            pytest.fail(results[name], pytrace=False)
+    request.node.obj = report
+
+
 @pytest.fixture
-def mac(tmp_path):
-    return Mac(tmp_path)
+def mac(tmp_path, beside):
+    return Mac(tmp_path) if beside is None else None
 
 
 EDIT = 'echo mine > "$PROD/{}"'
@@ -698,6 +762,41 @@ def test_closed_output_does_not_stop_an_install_halfway(mac):
     mac.rc, mac.out = p.returncode, log.read_text()
     assert (mac.head, mac.app) in ((mac.new, mac.new), (mac.old, mac.old)), mac.out   # whole, one way or the other
     assert ("=== DONE" in mac.out) == (mac.app == mac.new) and not mac.unfinished.exists()
+
+
+def test_output_closed_while_an_install_is_undone_does_not_spoil_the_restore(mac):
+    """bash 3.2 keeps what it could not write and adds it to what it reads next, such as a checksum."""
+    mac.write(mac.prod, {"docs/note.md": "earlier\n"})
+    mac.fault("build-fails", "")
+    mac.fault("build", f'echo later > "$PROD/docs/note.md"; touch "{mac.tmp}/waiting"; /bin/sleep 1')   # makes the restore say something
+    p = mac.start(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in p.stdout:
+        if "building app" in line:
+            break
+    p.stdout.close()
+    mac.rc, mac.out = p.wait(timeout=60), "closed"
+    assert (mac.tmp / "waiting").exists() and mac.read("docs/note.md") == "later\n"
+    mac.assert_untouched()
+
+
+@pytest.mark.parametrize("restarts", [True, False])
+def test_rollback_with_its_output_closed_tells_the_truth(mac, restarts):
+    mac.write(mac.prod, {"docs/note.md": "earlier\n"})
+    mac.install()
+    assert mac.rc == 0, mac.out
+    mac.write(mac.prod, {"docs/note.md": "later\n"})   # makes the rollback say something before it checks the app
+    mac.clear()
+    if not restarts:   # accepted, but no process comes up
+        mac.fault("launchctl", '[ "$1" != print ] || exit 1')
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        mac.rc = subprocess.run(["bash", str(mac.backup / "ROLLBACK.sh")], env=mac.env, stdout=write, stderr=write, timeout=60).returncode
+    finally:
+        os.close(write)
+    assert (mac.head, mac.app, mac.restarted) == (mac.old, mac.old, True)
+    assert mac.unfinished.exists() == (not restarts)   # cleared only by a finished rollback
+    assert mac.rc == 1   # when it did finish, because its last line could not be written
 
 
 # ------------------------------------------------------------ speech reporting
