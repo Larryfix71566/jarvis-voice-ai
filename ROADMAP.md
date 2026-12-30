@@ -1271,14 +1271,15 @@ Source: [native-audio plan, WS-18 progress](docs/plans/MORTIMER_NATIVE_AUDIO_TRA
 
 **Workstream:** Larry, 09-30: Mortimer crashed at 18:09:08 after switching from AirPods to the Mac speaker mid-answer. Log: the engine rebuilt (`audio engine rebuilt after configuration change`), Voice Processing then reported `failed to run downlink DSP (state fault)`, and `AVAudioPlayerNode.play()` raised `player did not see an IO cycle` five seconds later (uncaught Objective-C exception, SIGABRT).
 
-- **Owner:** `claude`
+- **Owner:** `claude`. The accepted output-switch work is closed; Claude also holds the bounded shutdown-order follow-up below (CX-51, 2026-12-30).
 - **Status:** accepted 10-17 for the WS-18 mid-speech output-switch gate on installed `575cc7b`; implementation landed via PR #144 (`c2f0f49`). Separate echo/wake/device and broader audio acceptance remain under their original gates.
 - **Implemented by:** Claude (Cowork)
 - **Remaining work / acceptance:** None for this bounded output-switch criterion. Preserve the separate native-audio and WS-11 requirements; this is not blanket audio acceptance.
 - **Model version:** not recorded; do not infer from system name.
-- **Where:** main (PR #144, `c2f0f49`)
+- **Where:** main (PR #144, `c2f0f49`). Shutdown order: `claude/ws18-teardown-order-20261230` into `next` (CX-51).
 - **Plan:** `docs/plans/MORTIMER_NATIVE_AUDIO_TRANSPORT_PLAN.md` (progress entry 2026-09-30)
 - **Scope:** `macos/JarvisKit/Sources/JarvisKit/AudioEngineIO.swift`, `macos/JarvisKit/Sources/JarvisKitObjC/`, `macos/JarvisKit/Package.swift` (new ObjC target), `JarvisFlags.outputIOWatchEnabled` in `JarvisConfig.swift`, `AudioEngineIOTests.swift`
+  - Shutdown order (CX-51, claimed on merge, 2026-12-30): in `macos/JarvisKit/Sources/JarvisKit/NativeAudioTransport.swift`, only the order of steps in `teardown`, so a failed `connect` is reported after the audio engine has stopped. In `macos/JarvisKit/Tests/JarvisKitTests/NativeAudioTransportTests.swift`, a new regression test and the stand-in engine support it needs; existing tests unchanged. Not touched: hearing selection, capture continuity, timeouts, socket handling, `AudioEngineIO.swift`.
 - **Next step:** codex: preserve the published exact-artifact receipt; larry/acceptance owners: continue the separate echo, wake/device and combined-load checks. The existing rollback flag remains available.
 - **Updated:** 10-17 (Larry physical acceptance; Codex evidence recording; implementation owner/scope unchanged)
 
@@ -1595,6 +1596,7 @@ Open means not yet resolved. Each entry names who resolves it.
 
 | ID | Conflict | Resolves | State |
 |---|---|---|---|
+| CX-51 | WS-18 shutdown order. `NativeAudioTransport.teardown` reports a failed connection before it stops the audio engine, so a JarvisKit test fails now and then on unrelated pull requests (seen on #608). No row names this file; Codex's merged WS-44 hearing work (12-16) also changed it. | Larry, 2026-12-29, answering whether to fix it in a new pull request into `next`: "Yes, fix the shutdown order". On merge, Claude holds only the slice named in WS-18's Scope, on `claude/ws18-teardown-order-20261230` into `next`. It starts from `origin/next` and refreshes from it, for the reason in CX-42. Codex keeps the hearing work. | Effective on merge. No deployment. |
 | CX-50 | WS-01 private-word masking. The rule from CX-43 names account numbers only, and nothing masks logins, passwords spoken in a sentence, or bare account-like numbers. The repair touches files used by CX-47 (financial questions), WS-40 (`jarvis/model_execution.py`) and WS-43/44 (voice). | Larry, 2026-12-29: "let's roll with the masking, with my approval when unsure", "included anything that looks like an account number as well", and "if I specifically identify a number as something other than an account number then it would ok to send". On merge, Claude holds only the CX-50 slice named in WS-01's Scope, on `claude/project-thread-6yohws` into `next`. It starts from `origin/next` and refreshes from it, for the reason in CX-42. Codex keeps the financial-question patterns; every other owner keeps the rest of those files. | Effective on merge. No deployment. |
 | CX-49 | WS-17 installer. `scripts/deploy_main.sh` targets only `origin/main`, so installs of `next` used a hand-edited copy, and nothing stops a run on `main` from removing an installed `next` build. The file is in Codex's existing WS-17 scope. | Larry, 2026-12-29, approved the two installer PRs. On merge, Claude holds only the slice named in WS-17's Scope, on `claude/project-thread-lris2p` into `next`. It starts from `origin/next` and refreshes from it. Codex keeps the rest of the script. | Effective on merge. No deployment. |
 | CX-48 | WS-32 snapshot size regression on `next` after the CX-47 merges. | Larry dispatched the three follow-ups on 2026-12-29. This claim assigns the bounded reader fix to Codex upon merge. Kimi and Claude retain their other scopes. WS-01 and WS-44 continue under CX-47. | No change to limits or acceptance status. |
