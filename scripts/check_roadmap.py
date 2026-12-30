@@ -20,8 +20,11 @@ when it goes stale instead of at the next full reconciliation:
               every log file has its front matter (date, system, rows,
               prs; `prs: []` allowed) and names existing rows
   ids         WS ids are unique; every WS id mentioned is defined
+  size        the roadmap reader's snapshot is close to its limit (or over it).
+              Always a warning: test_roadmap_reader.py enforces the limit
 
-Standard library only. Prints one finding per line, `WS-xx: problem
+Standard library only, except that `size` runs the reader itself, which needs
+PyYAML; without it the check says so instead of guessing. Prints one finding per line, `WS-xx: problem
 (evidence)`, plus GitHub annotations under Actions. Exit 1 when an error is
 found, unless --warn-only (the first week in CI, Larry 10-02).
 
@@ -63,6 +66,8 @@ WS_RE = re.compile(r"\bWS-(\d{2})\b")
 LOG_DIR = "docs/roadmap-log"
 # B1 puts this marker in §8 when the entries move out; the §8 checks start then.
 LOG_MARKER = "<!-- changelog: docs/roadmap-log/ -->"
+# Warn while about three daily batches still fit: 12-30's took 35 KB.
+SNAPSHOT_WARN_ROOM = 100 * 1024
 
 
 @dataclass
@@ -318,6 +323,32 @@ def check_ids(text: str, blocks: list[Block]) -> list[Finding]:
     return out
 
 
+def check_size(text: str, root: Path) -> list[Finding]:
+    """Measured with the reader's own code, so the two cannot disagree."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from mcp_servers.mcp_repo import logic
+
+    try:
+        source = logic._roadmap_snapshot(root, text)
+    except ModuleNotFoundError as exc:
+        return [Finding("warning", "size", f"not checked: the roadmap reader needs {exc.name}")]
+    except logic.RepoPathError as exc:
+        return [Finding("warning", "size", f"the roadmap reader refuses this roadmap: {exc}")]
+    limit = logic.ROADMAP_SNAPSHOT_MAX_BYTES
+    size = len(json.dumps(logic.expand_roadmap_snapshot(text, source)).encode())
+    room = limit - size
+    if room >= SNAPSHOT_WARN_ROOM:
+        return []
+    state = f"{room:,} bytes left" if room > 0 else f"{-room:,} bytes over"
+    rows = sorted(re.findall(r'<details id="ws-(\d+)">(.*?)</details>', text, re.S),
+                  key=lambda row: len(row[1].encode()), reverse=True)[:3]
+    largest = ", ".join(f"WS-{n} {len(body.encode()) // 1024} KB" for n, body in rows)
+    return [Finding("warning", "size",
+                    f"roadmap reader: {size:,} of {limit:,} bytes, {state}; move finished entries to "
+                    f"{LOG_DIR}/archive/ (AGENTS.md, daily batch). Largest rows: {largest}")]
+
+
 # --------------------------------------------------------------------- main
 
 def run(root: Path, main_ref: str | None, receipts: Path | None, github: bool,
@@ -330,6 +361,7 @@ def run(root: Path, main_ref: str | None, receipts: Path | None, github: bool,
     findings += check_merged_branches(blocks, main, root)
     findings += check_production_phrases(blocks, production_line(text) is not None)
     findings += check_changelog(text, root)
+    findings += check_size(text, root)
     if receipts:
         findings += check_receipt(text, blocks, receipts)
     if github:

@@ -27,9 +27,13 @@ Larry, 2026-11-12 16:41:17 UTC, "Adopt the batch rule". Every open PR was editin
 
 1. **A PR does not edit status lines.** That means a plan's Progress log or dated progress entries, a `ROADMAP.md` row's Status, Remaining work, Next step and Updated lines, and checklist boxes.
 2. **A PR records its status in its own new file** under `docs/roadmap-log/`: date, system, row, PR, what changed, evidence, what is left and the next actor. It never edits another PR's log file.
-3. **Claude writes one batch PR to `main` each day.** It folds the log files merged since the last batch into the plans' progress logs and the `ROADMAP.md` rows, links each folded line to its log file, and changes nothing else. Larry merges it. A review by a system other than Claude is optional (`ROADMAP.md` §0 rule 14); a reviewer checks that every line traces to a merged log file.
+3. **Claude writes one batch PR to `main` each day.** It folds the log files merged since the last batch into the plans' progress logs and the `ROADMAP.md` rows, links each folded line to its log file, makes room as item 6 says, and changes nothing else. Larry merges it. A review by a system other than Claude is optional (`ROADMAP.md` §0 rule 14); a reviewer checks that every line traces to a merged log file.
 4. **These still go in their own PR**, because they are not status: rule, scope and design changes (for example `ORB_SPEC.md`), new rows Larry asks for, a claim (Owner and Where) when you take an item, §3 reservations and §4 conflict entries.
 5. **An open PR that already edits status lines** drops those edits and moves the text into its log file. Do not resolve the conflict by merging.
+6. **The batch keeps `ROADMAP.md` small** (Larry, 2026-12-30). The roadmap reader stops working at 1 MiB, and one batch has used 35 KB. So the same PR moves older finished entries out, until the reader has at least as much room as before the batch. While `python3 scripts/check_roadmap.py` gives its `size` warning, move more than that.
+   - Move text word for word to `docs/roadmap-log/archive/YYYY-MM-DD-roadmap-history.md`, with the lines it came from, and leave a pointer in its place. Start with the oldest dated entries in the longest Status lines; a Status line counts more than once in the reader.
+   - Never move an open claim, a scope lock, a checklist, a row's Next step or the newest entry of a row.
+   - Give the bytes left before and after in the PR body.
 
 ## When you finish a slice or open a PR
 
