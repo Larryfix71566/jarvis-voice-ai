@@ -2,7 +2,7 @@
 date: 2026-12-30
 system: claude
 rows: [WS-35]
-prs: []
+prs: [622]
 ---
 # WS-35: the memory-graph render test waits by the clock, with its neighbours' 20 s bound
 
