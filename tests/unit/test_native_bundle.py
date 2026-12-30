@@ -61,6 +61,8 @@ if name=='codesign':
             path.write_text("#!" + sys.executable + "\n" + boundary)
             path.chmod(0o755)
         self.app = self.package / ".build/MortimerHost.app"
+        # The new app is signed and verified here, then swapped into place.
+        self.staged = self.package / ".build/bundling/MortimerHost.app"
 
     def run_bundle(self, failure="", configuration="debug", **overrides):
         env = {**os.environ, "PATH": str(self.bin) + ":/usr/bin:/bin",
@@ -83,24 +85,23 @@ if name=='codesign':
         self.assertTrue((self.app / "Contents/MacOS/JarvisKit_JarvisKit.bundle/fixture.json").is_file())
         self.assertEqual(commands, [
             ["swift", "build", "-c", "debug"],
-            ["codesign", "--force", "--sign", "-", str(embedded)],
-            ["codesign", "--force", "--sign", "-", str(self.app)],
-            ["codesign", "--verify", "--deep", "--strict", str(self.app)],
+            ["codesign", "--force", "--sign", "-", str(self.staged / "Contents/MacOS/WebRTC.framework")],
+            ["codesign", "--force", "--sign", "-", str(self.staged)],
+            ["codesign", "--verify", "--deep", "--strict", str(self.staged)],
             ["open", str(self.app)],
         ])
 
     def test_local_signing_identity_is_used_when_the_keychain_has_one(self):
         result, commands = self.run_bundle(BUNDLE_TEST_IDENTITY="Mortimer Local Code Signing")
         self.assertEqual(result.returncode, 0, result.stderr)
-        embedded = self.app / "Contents/MacOS/WebRTC.framework"
-        self.assertIn(["codesign", "--force", "--sign", "Mortimer Local Code Signing", str(embedded)], commands)
-        self.assertIn(["codesign", "--force", "--sign", "Mortimer Local Code Signing", str(self.app)], commands)
+        self.assertIn(["codesign", "--force", "--sign", "Mortimer Local Code Signing", str(self.staged / "Contents/MacOS/WebRTC.framework")], commands)
+        self.assertIn(["codesign", "--force", "--sign", "Mortimer Local Code Signing", str(self.staged)], commands)
         self.assertNotIn("signing ad hoc", result.stderr)
 
     def test_without_an_identity_signing_falls_back_to_ad_hoc_with_a_note(self):
         result, commands = self.run_bundle()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(["codesign", "--force", "--sign", "-", str(self.app)], commands)
+        self.assertIn(["codesign", "--force", "--sign", "-", str(self.staged)], commands)
         self.assertIn("setup_signing_identity.sh", result.stderr)
 
     def test_release_provenance_is_embedded_without_launching_the_app(self):
@@ -112,7 +113,7 @@ if name=='codesign':
         self.assertEqual(info["MortimerCandidateFingerprint"], "b" * 64)
         self.assertEqual(info["MortimerBuildConfiguration"], "debug")
         self.assertNotIn("open", [command[0] for command in commands])
-        self.assertIn(["codesign", "--verify", "--deep", "--strict", str(self.app)], commands)
+        self.assertIn(["codesign", "--verify", "--deep", "--strict", str(self.staged)], commands)
 
     def test_build_sandbox_disablement_is_opt_in_and_explicit(self):
         result, commands = self.run_bundle(MORTIMER_SWIFT_BUILD_DISABLE_SANDBOX="1")
@@ -181,6 +182,54 @@ if name=='codesign':
         result, commands = self.run_bundle("verify")
         self.assertEqual(result.returncode, 62)
         self.assertNotIn("open", [command[0] for command in commands])
+
+    def install_current_app(self):
+        self.app.mkdir(parents=True)
+        (self.app / "current").write_text("the app in use")
+
+    def test_a_failed_bundle_leaves_the_current_app(self):
+        self.install_current_app()
+        for failure in ["build", "framework-sign", "app-sign", "verify"]:
+            with self.subTest(failure=failure):
+                result, _ = self.run_bundle(failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual([p.name for p in self.app.iterdir()], ["current"])
+
+    def test_a_bundle_killed_while_signing_leaves_the_current_app(self):
+        self.install_current_app()
+        fake = self.bin / "codesign"
+        fake.write_text("#!/bin/sh\nkill -9 $PPID\n")
+        result, _ = self.run_bundle()
+        self.assertEqual(result.returncode, -9)
+        self.assertEqual([p.name for p in self.app.iterdir()], ["current"])
+        fake.write_text("#!/bin/sh\n")   # and what it left behind does not stop the next one
+        result, _ = self.run_bundle()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.app / "Contents/MacOS/MortimerHost").is_file())
+
+    def test_the_new_app_replaces_the_current_one_in_one_step_or_not_at_all(self):
+        original = self.script.read_text()
+        for one_step in [True, False]:
+            with self.subTest(one_step=one_step):
+                self.script.write_text(original if one_step else original.replace("/usr/bin/python3", "false"))
+                subprocess.run(["rm", "-rf", str(self.app)], check=True)
+                self.install_current_app()
+                self.log.unlink(missing_ok=True)
+                result, commands = self.run_bundle()
+                self.assertEqual(result.returncode == 0, one_step, result.stderr)
+                self.assertEqual([p.name for p in self.app.iterdir()], ["Contents"] if one_step else ["current"])
+                self.assertEqual("open" in [c[0] for c in commands], one_step)
+                self.assertEqual(self.staged.exists(), not one_step)   # nothing lost either way
+
+    def test_a_bundle_killed_right_after_the_swap_leaves_the_new_app_and_retries(self):
+        self.install_current_app()
+        original = self.script.read_text()
+        self.script.write_text(original.replace('rm -rf "$HERE/.build/bundling"\nAPP=', 'kill -9 $$\nAPP='))
+        self.assertEqual(self.run_bundle()[0].returncode, -9)
+        self.assertTrue((self.app / "Contents/MacOS/MortimerHost").is_file())
+        self.script.write_text(original)
+        self.assertNotEqual(self.run_bundle("verify")[0].returncode, 0)
+        self.assertTrue((self.app / "Contents/MacOS/MortimerHost").is_file())
 
 
 if __name__ == "__main__":
