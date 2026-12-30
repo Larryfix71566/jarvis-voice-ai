@@ -779,6 +779,32 @@ def test_output_closed_while_an_install_is_undone_does_not_spoil_the_restore(mac
     mac.assert_untouched()
 
 
+HANGUP = '$([ ! -e "$FAULTS/hangup" ] || . "$FAULTS/hangup")'
+
+
+def test_hangup_as_the_output_closes_does_not_spoil_the_restore(mac):
+    """A closed window does both. The hang-up is handled first, before the failed write is."""
+    plain = 'builtin echo "$@"; '
+    text = mac.script.read_text()
+    assert text.count(plain) == 1
+    mac.script.write_text(text.replace(plain, f'builtin echo "$@"{HANGUP}; '))   # arrives just before the text is written
+    mac.fault("build", f'touch "{mac.tmp}/waiting"; /bin/sleep 1')
+    mac.fault("hangup", f"""if [ -n "${{BUILT:-}}" ] && [ ! -e "{mac.tmp}/hung" ]; then   # the first message after the build
+      for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # until the log writer is gone
+        /bin/echo . >&2 2>/dev/null || {{ touch "{mac.tmp}/hung"; kill -HUP $$; break; }}
+        /bin/sleep 0.1
+      done
+    fi""")
+    p = mac.start(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in p.stdout:
+        if "building app" in line:
+            break
+    p.stdout.close()
+    mac.rc, mac.out = p.wait(timeout=60), next(mac.home.glob("MortimerRollback/logs/deploy-main-*.log")).read_text()
+    assert (mac.tmp / "hung").exists() and "the output was closed" not in mac.out   # so it was the hang-up that was handled
+    mac.assert_untouched()
+
+
 @pytest.mark.parametrize("restarts", [True, False])
 def test_rollback_with_its_output_closed_tells_the_truth(mac, restarts):
     mac.write(mac.prod, {"docs/note.md": "earlier\n"})

@@ -711,6 +711,7 @@ sys.exit(0 if r == 0 else 1)
     # Nothing reads our output any more. Say so before anything is read into a
     # variable: this can run before the second line of echo.
     [ "$1" != PIPE ] || { exec >> "$LOG" 2>&1; echo "the output was closed; the rest is only in this log"; }
+    builtin echo > /dev/null   # another signal can be handled first, before PIPE
     case "$STAGE" in
       before)  die "interrupted ($1) -- nothing installed";;
       changed) undo "interrupted ($1)";;
