@@ -2,7 +2,7 @@
 date: 2026-12-30
 system: claude
 rows: [WS-18]
-prs: []
+prs: [620]
 ---
 # 2026-12-30: WS-18 claim for the audio shutdown order (Claude)
 
