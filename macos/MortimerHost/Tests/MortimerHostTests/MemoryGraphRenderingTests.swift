@@ -17,8 +17,16 @@ final class MemoryGraphRenderingTests: XCTestCase {
             let store = MemoryGraphStore()
             let graph = try count == 50 ? GraphFixture.clustered() : GraphFixture.make(count: count, edges: count == 500 ? 2000 : count * 2)
             store.load { _ in graph }
-            for _ in 0..<600 where store.loading { try await Task.sleep(nanoseconds: 5_000_000) }
-            XCTAssertFalse(store.loading)
+            // The same 20 s bound as MemoryGraphFrameTimeTests: this test checks
+            // that the graph renders, not how fast a CI runner lays it out.
+            let clock = ContinuousClock()
+            let started = clock.now
+            while store.loading, clock.now - started < .seconds(20) {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            let waited = clock.now - started
+            print("Synthetic graph load: \(count) nodes in \(waited)")
+            XCTAssertFalse(store.loading, "\(count)-node graph still loading after \(waited)")
             XCTAssertNil(store.error)
             let view = NSHostingView(rootView: MemoryGraphView(store: store, api: api)
                 .padding(16).background(AppTheme.bg).foregroundStyle(AppTheme.text).preferredColorScheme(.dark))
