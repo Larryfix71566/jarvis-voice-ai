@@ -1,6 +1,6 @@
 """Fault injection for scripts/deploy_main.sh.
 
-Each test runs the whole installer on Linux against throwaway repositories, with
+Each test runs the whole installer, on Linux or a Mac, against throwaway repositories, with
 stand-ins for every Mac command. It shows what the script decides. It is not
 evidence about macOS bash 3.2, real services, a real app or a real rollback.
 DEPLOY_CANDIDATE=<file> runs the same faults against another version.
@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 import pytest
@@ -58,7 +59,7 @@ FAKES = {
     "lsof": 'echo "n$PROD"',
     "launchctl": 'P="$FAULTS/../pid-${2##*/}"; case "$1" in kickstart) echo "$3" >> "$FAULTS/../restarted"; echo $((RANDOM + 100)) > "$FAULTS/../pid-${3##*/}";;'
                  ' print) echo "pid = $(cat "$P" 2>/dev/null || echo 42)";; esac',
-    "PlistBuddy": 'sed -n "s/.*<key>MortimerSourceRevision<.key><string>\\(.*\\)<.string>.*/\\1/p; t; /^[0-9a-z]*$/p" "$3"',
+    "PlistBuddy": 'sed -n -e "s/.*<key>MortimerSourceRevision<.key><string>\\(.*\\)<.string>.*/\\1/p" -e t -e "/^[0-9a-z]*$/p" "$3"',
     "codesign": "true", "security": "exit 1",
 }
 
@@ -204,9 +205,87 @@ class Mac:
         assert not self.unfinished.exists()
 
 
+def set_tag(path: Path) -> None:
+    """Give the file the attribute user.tag=mine. macOS Python has no os.setxattr; its xattr command does the same."""
+    if hasattr(os, "setxattr"):
+        os.setxattr(path, "user.tag", b"mine")
+    else:
+        subprocess.run(["xattr", "-w", "user.tag", "mine", str(path)], check=True)
+
+
+def tag(path: Path) -> bytes:
+    """The value of user.tag. A file without it is an error, never an empty answer."""
+    if hasattr(os, "getxattr"):
+        return os.getxattr(path, "user.tag")
+    return subprocess.run(["xattr", "-p", "user.tag", str(path)], check=True, capture_output=True).stdout.removesuffix(b"\n")
+
+
+# The cases mostly wait for other processes, so this file runs them in up to four
+# pytest processes at once. Every case still passes or fails under its own name.
+# A few selected cases, or FAULTS_WORKER=1, run right here.
+WORKERS = min(4, os.cpu_count() or 1)
+
+
+def run_beside(names: list[str], where: Path) -> dict[str, str | None]:
+    """Run these cases and return what went wrong with each, None for a pass. A case without a result is not in it."""
+    started, results = [], {}
+    try:
+        for n in range(WORKERS):
+            out = open(where / f"{n}.txt", "w")
+            started.append(subprocess.Popen(
+                [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", f"--rootdir={ROOT}",
+                 f"--basetemp={where / str(n)}", f"--junitxml={where / f'{n}.xml'}", *(f"{__file__}::{name}" for name in names[n::WORKERS])],
+                cwd=ROOT, env={**os.environ, "FAULTS_WORKER": "1"}, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT))
+            out.close()
+        end = time.monotonic() + 600
+        for p in started:
+            p.wait(timeout=max(1, end - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass   # what is missing then fails
+    finally:
+        for p in started:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)   # lets a case stop what it started
+        for p in started:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+    for report in where.glob("*.xml"):
+        for case in ElementTree.parse(report).iter("testcase"):
+            bad = "\n".join(f"{part.tag}: {part.get('message')}\n{part.text}" for part in case if part.tag in ("failure", "error", "skipped"))
+            results[case.get("name")] = "\n".join(filter(None, (results.get(case.get("name")), bad))) or None
+    return results
+
+
+@pytest.fixture(scope="module")
+def beside(request, tmp_path_factory):
+    names = [item.name for item in request.session.items if item.path == Path(__file__)]
+    if os.environ.get("FAULTS_WORKER") or WORKERS < 2 or len(names) < 2 * WORKERS:
+        return None
+    where = tmp_path_factory.mktemp("beside")
+    return where, run_beside(names, where)
+
+
+@pytest.fixture(autouse=True)
+def result_from_beside(request, beside):
+    if beside is None:
+        return
+    where, results = beside
+    name = request.node.name
+
+    def report(**_):
+        if name not in results:
+            pytest.fail("this case has no result\n" + "\n".join(f.read_text()[-2000:] for f in sorted(where.glob("*.txt"))), pytrace=False)
+        if results[name] is not None:
+            pytest.fail(results[name], pytrace=False)
+    request.node.obj = report
+
+
 @pytest.fixture
-def mac(tmp_path):
-    return Mac(tmp_path)
+def mac(tmp_path, beside):
+    return Mac(tmp_path) if beside is None else None
 
 
 EDIT = 'echo mine > "$PROD/{}"'
@@ -332,7 +411,7 @@ def test_backup_that_would_lose_an_own_file_or_attribute_stops_the_install(mac, 
     else:
         if name == "notes.local":
             mac.write(mac.prod, {name: "mine\n"})
-        os.setxattr(mac.prod / name, "user.tag", b"mine")
+        set_tag(mac.prod / name)
         # tar keeps core.py's, but git writes that file again
         mac.fault("tar", KEEP if name == "jarvis/core.py" else UNPACKED.format(LOSE.format(name)))
     done = mac.install()
@@ -344,14 +423,14 @@ def test_attributes_that_come_back_do_not_stop_the_install(mac):
     mac.write(mac.prod, {"docs/note.md": "mine\n", "notes.local": "mine\n"})
     names = ("docs/note.md", "notes.local", "jarvis/same.py")
     for name in names:
-        os.setxattr(mac.prod / name, "user.tag", b"mine")
+        set_tag(mac.prod / name)
     mac.fault("tar", KEEP)
     done = mac.install()
     assert mac.rc == 0 and "compared what a rollback restores" in done, done
     (mac.prod / "docs/note.md").unlink()
     (mac.prod / "notes.local").unlink()
     assert "creation times" in mac.rollback() and mac.rc == 0
-    assert [os.getxattr(mac.prod / name, "user.tag") for name in names] == [b"mine"] * 3
+    assert [tag(mac.prod / name) for name in names] == [b"mine"] * 3
 
 
 @pytest.mark.parametrize("kept", [True, False], ids=["kept by tar", "left out by tar"])
@@ -399,7 +478,8 @@ def test_permissions_git_would_not_put_back_stop_the_install(mac):
 
 LATE_CHANGE = {
     "edit": ("jarvis/core.py", 'echo mine > "$PROD/jarvis/core.py"'),
-    "attribute": ("jarvis/core.py", 'python3 -c "import os;os.setxattr(\'$PROD/jarvis/core.py\',\'user.tag\',b\'mine\')"'),
+    "attribute": ("jarvis/core.py", 'python3 -c "import os;os.setxattr(\'$PROD/jarvis/core.py\',\'user.tag\',b\'mine\')"'
+                  if hasattr(os, "setxattr") else 'xattr -w user.tag mine "$PROD/jarvis/core.py"'),
     "permissions": ("jarvis/core.py", 'chmod 600 "$PROD/jarvis/core.py"'),
     "own note": ("docs/note.md", 'echo mine > "$PROD/docs/note.md"'),
     "new swift file": (f"{SWIFT}/New.swift", EDIT.format(f"{SWIFT}/New.swift")),
@@ -421,7 +501,7 @@ def test_change_during_or_after_the_comparison_stops_the_install(mac, what, when
     assert mac.head == (mac.other if what == "commit" else mac.old)
     path = mac.prod / name
     if what == "attribute":
-        assert os.getxattr(path, "user.tag") == b"mine"
+        assert tag(path) == b"mine"
     elif what == "permissions":
         assert path.stat().st_mode & 0o777 == 0o600
     else:
@@ -682,6 +762,67 @@ def test_closed_output_does_not_stop_an_install_halfway(mac):
     mac.rc, mac.out = p.returncode, log.read_text()
     assert (mac.head, mac.app) in ((mac.new, mac.new), (mac.old, mac.old)), mac.out   # whole, one way or the other
     assert ("=== DONE" in mac.out) == (mac.app == mac.new) and not mac.unfinished.exists()
+
+
+def test_output_closed_while_an_install_is_undone_does_not_spoil_the_restore(mac):
+    """bash 3.2 keeps what it could not write and adds it to what it reads next, such as a checksum."""
+    mac.write(mac.prod, {"docs/note.md": "earlier\n"})
+    mac.fault("build-fails", "")
+    mac.fault("build", f'echo later > "$PROD/docs/note.md"; touch "{mac.tmp}/waiting"; /bin/sleep 1')   # makes the restore say something
+    p = mac.start(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in p.stdout:
+        if "building app" in line:
+            break
+    p.stdout.close()
+    mac.rc, mac.out = p.wait(timeout=60), "closed"
+    assert (mac.tmp / "waiting").exists() and mac.read("docs/note.md") == "later\n"
+    mac.assert_untouched()
+
+
+HANGUP = '$([ ! -e "$FAULTS/hangup" ] || . "$FAULTS/hangup")'
+
+
+def test_hangup_as_the_output_closes_does_not_spoil_the_restore(mac):
+    """A closed window does both. The hang-up is handled first, before the failed write is."""
+    plain = 'builtin echo "$@"; '
+    text = mac.script.read_text()
+    assert text.count(plain) == 1
+    mac.script.write_text(text.replace(plain, f'builtin echo "$@"{HANGUP}; '))   # arrives just before the text is written
+    mac.fault("build", f'touch "{mac.tmp}/waiting"; /bin/sleep 1')
+    mac.fault("hangup", f"""if [ -n "${{BUILT:-}}" ] && [ ! -e "{mac.tmp}/hung" ]; then   # the first message after the build
+      for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # until the log writer is gone
+        /bin/echo . >&2 2>/dev/null || {{ touch "{mac.tmp}/hung"; kill -HUP $$; break; }}
+        /bin/sleep 0.1
+      done
+    fi""")
+    p = mac.start(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in p.stdout:
+        if "building app" in line:
+            break
+    p.stdout.close()
+    mac.rc, mac.out = p.wait(timeout=60), next(mac.home.glob("MortimerRollback/logs/deploy-main-*.log")).read_text()
+    assert (mac.tmp / "hung").exists() and "the output was closed" not in mac.out   # so it was the hang-up that was handled
+    mac.assert_untouched()
+
+
+@pytest.mark.parametrize("restarts", [True, False])
+def test_rollback_with_its_output_closed_tells_the_truth(mac, restarts):
+    mac.write(mac.prod, {"docs/note.md": "earlier\n"})
+    mac.install()
+    assert mac.rc == 0, mac.out
+    mac.write(mac.prod, {"docs/note.md": "later\n"})   # makes the rollback say something before it checks the app
+    mac.clear()
+    if not restarts:   # accepted, but no process comes up
+        mac.fault("launchctl", '[ "$1" != print ] || exit 1')
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        mac.rc = subprocess.run(["bash", str(mac.backup / "ROLLBACK.sh")], env=mac.env, stdout=write, stderr=write, timeout=60).returncode
+    finally:
+        os.close(write)
+    assert (mac.head, mac.app, mac.restarted) == (mac.old, mac.old, True)
+    assert mac.unfinished.exists() == (not restarts)   # cleared only by a finished rollback
+    assert mac.rc == 1   # when it did finish, because its last line could not be written
 
 
 # ------------------------------------------------------------ speech reporting

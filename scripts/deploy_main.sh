@@ -510,6 +510,15 @@ PY_HELD
   (trap '' INT TERM HUP; exec tee -a "$LOG" < "$PIPE") & TEE_PID=$!
   exec > "$PIPE" 2>&1 || { rm -f "$PIPE"; echo "cannot start the log -- nothing changed"; exit 1; }
   rm -f "$PIPE"
+  # The Mac's bash 3.2 keeps text that it could not write, and puts it in front
+  # of what it writes next, even inside $( ). After a closed window that changed
+  # a checksum, and a good backup was refused. The second line takes such text
+  # away. Used here and, as the same text, in ROLLBACK.sh.
+  echo() {
+    builtin echo "$@"; local rc=$?
+    builtin echo > /dev/null
+    return $rc
+  }
   die() { echo; echo "STOPPED: $*"; echo "full log: $LOG"; exit 1; }
   say() { echo; echo "=== $* ==="; }
   REPORT=docs/acceptance/adaptive-interface/P2-latency.json   # the app rewrites it on every run
@@ -699,7 +708,10 @@ sys.exit(0 if r == 0 else 1)
   UNFINISHED="$RBROOT/unfinished-install"; STAGE=before
   interrupted() {   # $1 signal
     trap '' INT TERM HUP PIPE
-    [ "$1" != PIPE ] || exec >> "$LOG" 2>&1   # nothing reads our output any more
+    # Nothing reads our output any more. Say so before anything is read into a
+    # variable: this can run before the second line of echo.
+    [ "$1" != PIPE ] || { exec >> "$LOG" 2>&1; echo "the output was closed; the rest is only in this log"; }
+    builtin echo > /dev/null   # another signal can be handled first, before PIPE
     case "$STAGE" in
       before)  die "interrupted ($1) -- nothing installed";;
       changed) undo "interrupted ($1)";;
@@ -928,7 +940,7 @@ fi
 C="$C"; RB="$RB"; bad=""; UIDN=$UIDN; SERVICES="$SERVICES"
 umask $(umask)   # as when the backup was compared; git uses it for the files it writes
 LEASE="$RBROOT/.held-deploy.lock"; MARKER="$UNFINISHED"; OWN="\$RB/ROLLBACK.sh"
-$(declare -f inventory swap_names restart_services take_lease restore_files)
+$(declare -f echo inventory swap_names restart_services take_lease restore_files)
 trap '' INT TERM HUP PIPE   # finish what is started
 take_lease "\$LEASE" "\$MARKER" "\$OWN" || { echo "ROLLBACK NOT STARTED -- nothing was touched"; exit 1; }
 trap 'rm -f "\$LEASE/owner.json"; rmdir "\$LEASE" 2>/dev/null' EXIT

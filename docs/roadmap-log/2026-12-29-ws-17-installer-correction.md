@@ -9,6 +9,8 @@ prs: []
 
 Corrects `scripts/deploy_main.sh` and `macos/MortimerHost/scripts/bundle.sh` after faults were reproduced on the installer from #613. **Not cleared for use.** All evidence, on Linux and on a Mac, comes from throwaway files and stand-ins.
 
+> **Correction, 2026-12-30:** #619 was merged before the blocker below was cleared. A later Mac run found one more installer fault. The fixes, and the current next step, are in [the follow-up log](2026-12-30-ws-17-installer-closed-output.md), which replaces *Next actor* here.
+
 ## What changed
 
 - **Building:** the target's own `bundle.sh` runs unchanged in a private folder. Older versions delete the app beside them before they make the new one. `swift` still compiles in production, so the path compiled into the app stays the same. The finished app is checked and then exchanged with the installed one in one step.

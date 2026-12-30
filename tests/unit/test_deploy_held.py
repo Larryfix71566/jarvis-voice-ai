@@ -10,6 +10,8 @@ import types
 
 import pytest
 
+from tests.unit.test_deploy_faults import set_tag
+
 ROOT=Path(__file__).resolve().parents[2]
 SCRIPT=ROOT/'scripts/deploy_main.sh'
 TARGET='2'*40
@@ -298,7 +300,7 @@ def test_backup_is_compared_with_production_the_way_it_will_be_restored(held,cap
     x=held;(x.c/'note').write_bytes(b'note');(x.c/'note').chmod(0o755 if change=='executable' else 0o644);entries=[('./note',b'other' if change=='content' else b'note')]
     if change=='own file left out':(x.c/'._note').write_bytes(DOUBLE)
     if change=='extra':entries.append(('./extra',b''))
-    if change=='attribute':os.setxattr(x.c/'note','user.tag',b'mine')
+    if change=='attribute':set_tag(x.c/'note')
     if change=='stored attributes':entries.append(('./._note',DOUBLE))
     for p in x.c.rglob('*'):
         n='./'+str(p.relative_to(x.c))
@@ -318,7 +320,7 @@ def test_attributes_are_read_through_the_mac_calls(held,monkeypatch):
         return len(data)
     def listxattr(path,buf,size,options):assert options==1;return give(b''.join(n+b'\0' for n in stored),buf,size)
     def getxattr(path,name,buf,size,position,options):assert (position,options)==(0,1);return give(stored[name],buf,size)
-    monkeypatch.delattr(os,'listxattr');monkeypatch.setattr(held.m.ctypes,'CDLL',lambda _:types.SimpleNamespace(listxattr=listxattr,getxattr=getxattr))
+    monkeypatch.delattr(os,'listxattr',raising=False);monkeypatch.setattr(held.m.ctypes,'CDLL',lambda _:types.SimpleNamespace(listxattr=listxattr,getxattr=getxattr))
     assert held.m.attributes('/x')=={'com.apple.provenance':b'\x01\x00\x02','user.empty':b''}
     monkeypatch.setattr(held.m.ctypes,'CDLL',lambda _:types.SimpleNamespace(listxattr=lambda *a:-1,getxattr=getxattr))
     with pytest.raises(held.m.HeldError,match='cannot read'):held.m.attributes('/x')
