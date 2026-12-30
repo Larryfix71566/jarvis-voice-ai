@@ -67,6 +67,8 @@ final class NativeAudioTransportTests: XCTestCase {
         var startError: Error?
         var startEntered: DispatchSemaphore?
         var startGate: DispatchSemaphore?
+        /// How long `stop()` takes before it counts as stopped.
+        var stopDelay: TimeInterval = 0
         var started: Int { lock.withLock { _started } }
         var stopped: Int { lock.withLock { _stopped } }
         var flushes: Int { lock.withLock { _flushes } }
@@ -78,7 +80,10 @@ final class NativeAudioTransportTests: XCTestCase {
             if let startError { throw startError }
             lock.withLock { _started += 1 }
         }
-        func stop() { lock.withLock { _stopped += 1 } }
+        func stop() {
+            if stopDelay > 0 { Thread.sleep(forTimeInterval: stopDelay) }
+            lock.withLock { _stopped += 1 }
+        }
         func setCaptureEnabled(_ enabled: Bool) { lock.withLock { _capture.append(enabled) } }
         func play(pcm: Data, sampleRate: Double, channels: Int) { lock.withLock { _played.append((pcm, sampleRate, channels)) } }
         func flushPlayout() { lock.withLock { _flushes += 1 } }
@@ -128,7 +133,12 @@ final class NativeAudioTransportTests: XCTestCase {
                 self.sockets.append(s)
                 return s
             },
-            makeAudio: { [unowned self] in let a = StubAudio(); self.audios.append(a); return a },
+            makeAudio: { [unowned self] in
+                let a = StubAudio()
+                a.stopDelay = self.audioStopDelay
+                self.audios.append(a)
+                return a
+            },
             readyDeadline: readyDeadline, stallSeconds: stallSeconds, pingInterval: pingInterval)
         transport.delegate = recorder
         return transport
@@ -141,6 +151,8 @@ final class NativeAudioTransportTests: XCTestCase {
     private var socketAutoOpens = true
     private var socketAutoFirstFrame = true
     private var socketAnswersPings = true
+    /// How long the next stub engine takes to stop.
+    private var audioStopDelay: TimeInterval = 0
 
     /// Opens the stub AND delivers the frame `connect` waits for. A real
     /// server sends something unprompted when the session starts (measured:
@@ -576,6 +588,25 @@ final class NativeAudioTransportTests: XCTestCase {
         XCTAssertEqual(recorder.connects, 0, "it was never reported connected")
         XCTAssertEqual(recorder.disconnects.count, 0,
                        "a session that never started is a failed connect, not a drop")
+    }
+
+    /// `connect` throws only once the session is fully down. A real engine
+    /// takes time to stop, and a caller that heard about the failure first
+    /// could find it still running.
+    func testAFailedConnectIsReportedOnlyAfterTheEngineHasStopped() async throws {
+        socketAutoFirstFrame = false
+        socketAnswersPings = false
+        audioStopDelay = 0.5
+        let transport = makeTransport(readyDeadline: 0.2)
+        do {
+            try await transport.connect(config: config)
+            XCTFail("connect must not succeed when the bot never answers")
+        } catch {
+            XCTAssertEqual(audios[0].stopped, 1, "the engine has stopped by the time connect throws")
+            XCTAssertEqual(sockets[0].closedCount, 1, "and the socket is closed")
+            XCTAssertEqual(Self.message(error), "the bot did not start the session")
+        }
+        XCTAssertEqual(recorder.disconnects.count, 0, "it is still a failed connect, not a drop")
     }
 
     func testOnceEstablishedSilenceBeyondTheStallThresholdTearsTheSessionDown() async throws {
