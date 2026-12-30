@@ -691,7 +691,6 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
         // to be disconnected from: `connect` throws instead, the way a
         // refused /api/offer throws on the WebRTC path.
         let neverStarted = readyContinuation != nil
-        resumeReady(error ?? JarvisError.transport("the session ended before the bot started"))
         socket?.onOpen = nil; socket?.onClose = nil; socket?.onMessage = nil
         socket?.close()
         audio?.onCapturedPCM = nil; audio?.onPlayoutChanged = nil; audio?.onMonitorPCM = nil
@@ -713,6 +712,9 @@ final class NativeAudioTransport: RTVITransport, @unchecked Sendable {
         audioBytesSent = 0
         lastPongAt = .distantPast
         sessionCount += 1   // orphan any callback still in flight
+        // Last, so a caller that sees `connect` throw finds the engine
+        // stopped and the socket closed, not still going down.
+        resumeReady(error ?? JarvisError.transport("the session ended before the bot started"))
         if notify, hadSession, !neverStarted { delegate?.transportDidDisconnect(error: error) }
     }
 }
