@@ -2,7 +2,7 @@
 date: 2026-12-30
 system: claude
 rows: [WS-33]
-prs: []
+prs: [626]
 ---
 # 2026-12-30: WS-33 early warning before the roadmap reader's limit, and a batch rule that keeps the room (Claude)
 
