@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from mcp_servers.mcp_repo import logic as reader
+
 SPEC = importlib.util.spec_from_file_location(
     "check_roadmap", Path(__file__).resolve().parents[2] / "scripts" / "check_roadmap.py")
 cr = importlib.util.module_from_spec(SPEC)
@@ -303,6 +305,49 @@ def test_cli_exit_and_annotations_under_ci_policy(
         f"roadmap check: {int(missing_scope)} errors, {int(undefined_reference)} warnings"
         in result.stdout
     )
+
+
+# -------------------------------------------------------------------- size
+
+def snapshot_size(root: Path) -> int:
+    text = (root / "ROADMAP.md").read_text(encoding="utf-8")
+    source = reader._roadmap_snapshot(root, text)
+    return len(json.dumps(reader.expand_roadmap_snapshot(text, source)).encode())
+
+
+def test_size_warns_only_when_the_reader_is_short_of_room(repo, monkeypatch):
+    write(repo, roadmap(block("07"), block("08", Status="landed " + "x" * 5000)))
+    size = snapshot_size(repo)
+    slack = 200  # the snapshot holds a timestamp, so its size moves by a few bytes
+
+    monkeypatch.setattr(reader, "ROADMAP_SNAPSHOT_MAX_BYTES", size + cr.SNAPSHOT_WARN_ROOM + slack)
+    assert cr.run(repo, "main", None, False) == []
+
+    monkeypatch.setattr(reader, "ROADMAP_SNAPSHOT_MAX_BYTES", size + cr.SNAPSHOT_WARN_ROOM - slack)
+    findings = cr.run(repo, "main", None, False)
+    assert [f.level for f in findings] == ["warning"]
+    assert "bytes left" in findings[0].message
+    assert "Largest rows: WS-08" in findings[0].message
+
+
+def test_size_over_the_limit_is_still_a_warning(repo, monkeypatch, capsys):
+    write(repo, roadmap(block("07", Status="landed " + "x" * 5000)))
+    monkeypatch.setattr(reader, "ROADMAP_SNAPSHOT_MAX_BYTES", snapshot_size(repo) - 1000)
+    assert cr.main(["--root", str(repo), "--main", "main"]) == 0
+    out = capsys.readouterr().out
+    assert "bytes over" in out and "0 errors, 1 warnings" in out
+
+
+@pytest.mark.parametrize("error,expected", [
+    (ModuleNotFoundError("No module named 'yaml'", name="yaml"), "not checked: the roadmap reader needs yaml"),
+    (reader.RepoPathError("too many logs"), "the roadmap reader refuses this roadmap: too many logs"),
+])
+def test_size_says_when_it_could_not_measure(repo, monkeypatch, error, expected):
+    def fail(*_):
+        raise error
+    write(repo, roadmap(block("07")))
+    monkeypatch.setattr(reader, "_roadmap_snapshot", fail)
+    assert messages(cr.run(repo, "main", None, False), "warning") == [f"size: {expected}"]
 
 
 def test_the_real_roadmap_parses_into_complete_blocks():
