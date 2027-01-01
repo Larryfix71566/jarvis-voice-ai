@@ -2,7 +2,7 @@
 date: 2027-01-01
 system: claude
 rows: [WS-18]
-prs: []
+prs: [629]
 ---
 # 2027-01-01: WS-18 claim for the ping test that fails on slow machines (Claude)
 
