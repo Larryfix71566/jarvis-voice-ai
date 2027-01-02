@@ -1276,10 +1276,11 @@ Source: [native-audio plan, WS-18 progress](docs/plans/MORTIMER_NATIVE_AUDIO_TRA
 - **Implemented by:** Claude (Cowork)
 - **Remaining work / acceptance:** None for this bounded output-switch criterion. Preserve the separate native-audio and WS-11 requirements; this is not blanket audio acceptance.
 - **Model version:** not recorded; do not infer from system name.
-- **Where:** main (PR #144, `c2f0f49`). Shutdown order: `claude/ws18-teardown-order-20261230` into `next` (CX-51).
+- **Where:** main (PR #144, `c2f0f49`). Shutdown order: `claude/ws18-teardown-order-20261230` into `next` (CX-51). Ping test: `claude/ws18-ping-test-20270101` into `next`.
 - **Plan:** `docs/plans/MORTIMER_NATIVE_AUDIO_TRANSPORT_PLAN.md` (progress entry 2026-09-30)
 - **Scope:** `macos/JarvisKit/Sources/JarvisKit/AudioEngineIO.swift`, `macos/JarvisKit/Sources/JarvisKitObjC/`, `macos/JarvisKit/Package.swift` (new ObjC target), `JarvisFlags.outputIOWatchEnabled` in `JarvisConfig.swift`, `AudioEngineIOTests.swift`
   - Shutdown order (CX-51, claimed on merge, 2026-12-30): in `macos/JarvisKit/Sources/JarvisKit/NativeAudioTransport.swift`, only the order of steps in `teardown`, so a failed `connect` is reported after the audio engine has stopped. In `macos/JarvisKit/Tests/JarvisKitTests/NativeAudioTransportTests.swift`, a new regression test and the stand-in engine support it needs; existing tests unchanged. Not touched: hearing selection, capture continuity, timeouts, socket handling, `AudioEngineIO.swift`.
+  - Ping test (claimed on merge, 2027-01-01; Larry: "Yes"): in `NativeAudioTransportTests.swift`, only `testASilentServerIsGivenTheReadyDeadlineBeforeTheStallWatchdogExists`, so it waits for the pings it expects, up to a limit, instead of counting them after a fixed pause. No app code; every assertion stays.
 - **Next step:** codex: preserve the published exact-artifact receipt; larry/acceptance owners: continue the separate echo, wake/device and combined-load checks. The existing rollback flag remains available.
 - **Updated:** 12-31 (daily batch). Previous: 12-30 (daily batch). Previous: 10-17 (Larry physical acceptance; Codex evidence recording; implementation owner/scope unchanged)
 
