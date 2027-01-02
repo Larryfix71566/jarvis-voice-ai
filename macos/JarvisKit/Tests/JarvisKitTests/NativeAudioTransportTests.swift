@@ -551,13 +551,20 @@ final class NativeAudioTransportTests: XCTestCase {
         // stall > ping, as in production (6 s vs 1 s), scaled down.
         socketAnswersPings = false               // loop blocked: no pongs
         socketAutoFirstFrame = false             // and nothing sent yet
-        let transport = makeTransport(readyDeadline: 3.0, stallSeconds: 0.3, pingInterval: 0.05)
+        let transport = makeTransport(readyDeadline: 10.0, stallSeconds: 0.3, pingInterval: 0.05)
         let connecting = Task { try await transport.connect(config: self.config) }
         await awaitSocket(0)
         // Well past the stall threshold, nowhere near the ready deadline.
         try await Task.sleep(for: .milliseconds(700))
         XCTAssertEqual(recorder.disconnects.count, 0, "a server still starting up must not be torn down")
         XCTAssertEqual(recorder.connects, 0, "and it is not called connected while it starts")
+        // A repeating timer skips beats on a busy machine, so wait for the
+        // count instead of assuming how many fit in the sleep above.
+        let pingsDue = Date().addingTimeInterval(5)
+        while sockets[0].pings <= 5, Date() < pingsDue {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(recorder.disconnects.count, 0, "and it is still up while the pings go out")
         XCTAssertGreaterThan(sockets[0].pings, 5, "pings are sent throughout the wait")
         // A pong is NOT readiness any more, so answering pings changes
         // nothing; the session becomes ready when the server sends a frame.
